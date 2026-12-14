@@ -290,6 +290,13 @@ test("failedChecks returns latest failing Actions jobs with stripped logs and de
           description: "deploy broke",
           target_url: "https://g.example/o/r/actions/runs/30/jobs/0",
         },
+        // Shares a name with job "unit" in run 3 but isn't an inspected Actions run
+        {
+          context: "unit",
+          status: "failure",
+          description: "external unit failed",
+          target_url: "https://ci.example/build/7",
+        },
       ],
     },
   });
@@ -310,5 +317,6 @@ test("failedChecks returns latest failing Actions jobs with stripped logs and de
       summary: "deploy broke",
       url: "https://g.example/o/r/actions/runs/30/jobs/0",
     },
+    { name: "unit", summary: "external unit failed", url: "https://ci.example/build/7" },
   ]);
 });

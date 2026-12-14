@@ -257,7 +257,7 @@ export class Gitea implements Forge {
 
   async failedChecks(sha: string): Promise<FailedCheck[]> {
     // Collect failing Actions jobs and their logs, falling back gracefully on older Gitea servers
-    const { checks, seen, coveredRuns } = await this.#failedActionsJobs(sha);
+    const { checks, coveredRuns } = await this.#failedActionsJobs(sha);
 
     // Add failing commit statuses that aren't already represented by an Actions run
     const combined = await this.#json<RawCombinedStatus>(
@@ -267,11 +267,7 @@ export class Gitea implements Forge {
     for (const item of combined.statuses ?? []) {
       const url = item.target_url || undefined;
       const runUrl = actionsRunUrl(url);
-      if (
-        isOwnCheck(item.context, url) ||
-        seen.has(item.context) ||
-        (runUrl !== undefined && coveredRuns.has(runUrl))
-      ) {
+      if (isOwnCheck(item.context, url) || (runUrl !== undefined && coveredRuns.has(runUrl))) {
         continue;
       }
       if (item.status === "failure" || item.status === "error") {
@@ -288,9 +284,8 @@ export class Gitea implements Forge {
   /** Failing Gitea Actions jobs for a commit, keeping only the latest run per workflow. */
   async #failedActionsJobs(
     sha: string,
-  ): Promise<{ checks: FailedCheck[]; seen: Set<string>; coveredRuns: Set<string> }> {
+  ): Promise<{ checks: FailedCheck[]; coveredRuns: Set<string> }> {
     const checks: FailedCheck[] = [];
-    const seen = new Set<string>();
     // Run URLs use the repository's run number, not the API's run ID, so match statuses by URL
     const coveredRuns = new Set<string>();
 
@@ -302,7 +297,7 @@ export class Gitea implements Forge {
         `${this.#repo}/actions/runs?head_sha=${encodeURIComponent(sha)}&page=${page}&limit=${PAGE}`,
       );
       if (response.status === 404) {
-        return { checks, seen, coveredRuns };
+        return { checks, coveredRuns };
       }
       await this.#check("GET", `${this.#repo}/actions/runs`, response);
       const batch = ((await response.json()) as WorkflowRunPage).workflow_runs ?? [];
@@ -335,7 +330,6 @@ export class Gitea implements Forge {
         if (isOwnCheck(job.name, job.html_url)) {
           continue;
         }
-        seen.add(job.name);
         if (!isFailed(job.status, job.conclusion)) {
           continue;
         }
@@ -343,7 +337,7 @@ export class Gitea implements Forge {
         checks.push({ name: job.name, output, url: job.html_url || run.html_url || undefined });
       }
     }
-    return { checks, seen, coveredRuns };
+    return { checks, coveredRuns };
   }
 
   /** Fetch every page of jobs for one workflow run. */
