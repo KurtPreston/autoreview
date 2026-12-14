@@ -5,15 +5,24 @@ name: Autoreview
 on:
   pull_request:
     types: [opened, labeled, synchronize, reopened, ready_for_review]
+  # A CI workflow failed; wake up so autofix can repair failing checks (Gitea 1.25+)
+  workflow_run:
+    types: [completed]
 
 # One run per pull request at a time; a newer one waits rather than cancelling
 concurrency:
-  group: autoreview-${{ github.event.pull_request.number }}
+  group: autoreview-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   autoreview:
+    # On workflow_run, the tool checks labels and skips pull requests without autofix
     if: >-
+      (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'failure' &&
+        github.event.workflow.name != 'Autoreview' &&
+        (github.event.pull_request.number != null ||
+          github.event.workflow_run.pull_requests[0] != null)) ||
       (contains(github.event.pull_request.labels.*.name, 'autoreview') ||
         contains(github.event.pull_request.labels.*.name, 'autofix'))
     runs-on: {{runsOn}}

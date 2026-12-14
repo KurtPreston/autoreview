@@ -24,7 +24,7 @@ Each step runs only when its role's label is on.
 3. **Fix.** For each open thread, whoever opened it, the fixer answers `fix`, `reply` or `defer`. It may dismiss another bot's or person's comment with a reason. When it agrees with one but the fix would materially change the pull request's structure or behaviour, it defers, and mentions the person who commented (never a bot). A fix or reply that rests on a judgement call carries a `decision`: what was chosen, and the main alternative. A fix must pass the root config's `checks`, and those of the [folder configs](#folder-configs) over the files it changes. It gets one retry with the failure in hand; if it still fails, it is dropped and the thread deferred, with the output. Each fix is its own commit, prefixed with the branch name. Fixes are pushed (never forced) before the replies that cite them are posted.
 4. **Verify.** The reviewer gives every answered thread a verdict: `resolved` (the thread is resolved, unless a person opened it, who resolves it themselves), `follow-up` (back to the fixer) or `defer`. It may raise new findings, but only on lines that round changed.
 5. Rounds repeat up to `maxRounds`. A thread whose agents still disagree after `maxExchanges` answers is deferred in blocking mode. In best-effort mode the reviewer decides it instead: it accepts the fixer's answer as a decision, or rules its own way, and the fixer carries out the ruling. A ruling that is still disputed is deferred, and so is anything open at the round cap, in either mode.
-6. **Failing CI checks.** When `autofix` and `fixChecks` are on, the fixer inspects any failed CI checks on the pull request's head (with GitHub Actions job logs where available), fixes the failure, checks and pushes the commit, and posts a top-level comment. After two consecutive autofix attempts that still fail CI, it defers to the author until a new commit lands.
+6. **Failing CI checks.** When `autofix` and `fixChecks` are on, the fixer inspects any failed CI checks on the pull request's head (with Actions job logs where available), fixes the failure, checks and pushes the commit, and posts a top-level comment. After two consecutive autofix attempts that still fail CI, it defers to the author until a new commit lands.
 7. **Summary.** A comment lists what is left for you to decide, what was decided for you to review, what was answered and left open for the commenter, the commits, and the agent calls by model. It sets the labels to match: `needs-author` while any thread or CI failure is deferred, `author-review` while any decision is unreviewed.
 
 Rules that keep a deliberation from running away:
@@ -102,7 +102,7 @@ This writes `.gitea/workflows/autoreview.yml`, creates the labels, including `au
 
 Without the bot secrets, both roles post with the workflow's built-in token, as one identity. Pushes made with that token don't start workflows; list checks in `dispatch` to start them after a fix (Gitea 1.23 or later).
 
-On Gitea, runs start on pull request events only, not reviews, so the fixer answers others' comments on the next push or label change.
+On Gitea, runs start on pull request events and on failed CI workflows (`workflow_run`, Gitea 1.25+), not reviews, so the fixer answers others' comments on the next push or label change.
 
 ### `add.sh` options
 

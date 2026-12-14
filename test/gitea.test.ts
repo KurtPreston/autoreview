@@ -202,3 +202,86 @@ test("failedChecks returns failing and errored commit statuses, skipping autorev
   ]);
   assert.deepEqual(await forge.failedChecks("empty"), []);
 });
+
+test("failedChecks returns latest failing Actions jobs with stripped logs and deduplicates statuses", async () => {
+  const { forge } = stub({
+    "GET /repos/o/r/actions/runs": {
+      workflow_runs: [
+        // Earlier failure superseded by a passing rerun on the same workflow path
+        { id: 1, path: ".gitea/workflows/lint.yml", status: "completed", conclusion: "failure" },
+        { id: 2, path: ".gitea/workflows/lint.yml", status: "completed", conclusion: "success" },
+        // Latest run failed
+        {
+          id: 3,
+          path: ".gitea/workflows/checks.yml",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://g.example/o/r/actions/runs/3",
+        },
+        // Autoreview's own workflow is excluded
+        {
+          id: 4,
+          path: ".gitea/workflows/autoreview.yml",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ],
+    },
+    "GET /repos/o/r/actions/runs/3/jobs": {
+      jobs: [
+        { id: 30, name: "unit", status: "completed", conclusion: "success" },
+        {
+          id: 31,
+          name: "integration",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://g.example/o/r/actions/runs/3/jobs/1",
+        },
+        {
+          id: 32,
+          name: "e2e",
+          status: "completed",
+          conclusion: "timed_out",
+        },
+      ],
+    },
+    "GET /repos/o/r/actions/jobs/31/logs":
+      "\u001b[31mFAIL\u001b[0m spec/a.test.ts: expected 4, got 2",
+    "GET /repos/o/r/commits/abc/status": {
+      statuses: [
+        // Covered by Actions run 3 (different context format than job name)
+        {
+          context: "Checks / integration (pull_request)",
+          status: "failure",
+          description: "failed",
+          target_url: "https://g.example/o/r/actions/runs/3/jobs/1",
+        },
+        // Run 30 is NOT run 3 (prefix must not falsely match)
+        {
+          context: "external/deploy",
+          status: "failure",
+          description: "deploy broke",
+          target_url: "https://g.example/o/r/actions/runs/30/jobs/0",
+        },
+      ],
+    },
+  });
+
+  assert.deepEqual(await forge.failedChecks("abc"), [
+    {
+      name: "integration",
+      output: "FAIL spec/a.test.ts: expected 4, got 2",
+      url: "https://g.example/o/r/actions/runs/3/jobs/1",
+    },
+    {
+      name: "e2e",
+      output: undefined,
+      url: "https://g.example/o/r/actions/runs/3",
+    },
+    {
+      name: "external/deploy",
+      summary: "deploy broke",
+      url: "https://g.example/o/r/actions/runs/30/jobs/0",
+    },
+  ]);
+});
