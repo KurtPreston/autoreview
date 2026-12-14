@@ -471,7 +471,7 @@ function isOwnRun(run: RawWorkflowRun): boolean {
   if (runId && String(run.id) === runId) {
     return true;
   }
-  return Boolean(run.path && /(^|\/)autoreview\.ya?ml$/i.test(run.path));
+  return Boolean(run.path && /(^|\/)autoreview\.ya?ml(@|$)/i.test(run.path));
 }
 
 /** Whether a job or commit status belongs to autoreview itself. */

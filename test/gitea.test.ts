@@ -211,14 +211,14 @@ test("failedChecks returns latest failing Actions jobs with stripped logs and de
         // Earlier failure superseded by a passing rerun on the same workflow path
         {
           id: 101,
-          path: ".gitea/workflows/lint.yml",
+          path: ".gitea/workflows/lint.yml@refs/pull/7/head",
           status: "completed",
           conclusion: "failure",
           html_url: "https://g.example/o/r/actions/runs/1",
         },
         {
           id: 102,
-          path: ".gitea/workflows/lint.yml",
+          path: ".gitea/workflows/lint.yml@refs/pull/7/head",
           status: "completed",
           conclusion: "success",
           html_url: "https://g.example/o/r/actions/runs/2",
@@ -226,7 +226,7 @@ test("failedChecks returns latest failing Actions jobs with stripped logs and de
         // Latest run failed
         {
           id: 103,
-          path: ".gitea/workflows/checks.yml",
+          path: ".gitea/workflows/checks.yml@refs/pull/7/head",
           status: "completed",
           conclusion: "failure",
           html_url: "https://g.example/o/r/actions/runs/3",
@@ -234,7 +234,7 @@ test("failedChecks returns latest failing Actions jobs with stripped logs and de
         // Autoreview's own workflow is excluded
         {
           id: 104,
-          path: ".gitea/workflows/autoreview.yml",
+          path: ".gitea/workflows/autoreview.yml@refs/pull/7/head",
           status: "completed",
           conclusion: "failure",
           html_url: "https://g.example/o/r/actions/runs/4",
