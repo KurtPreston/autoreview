@@ -177,3 +177,66 @@ test("cancelling the Deliberate step signals the tool, not only its shell", asyn
   await exited;
   assert.ok(existsSync(mark), "node didn't receive the signal");
 });
+
+/** Run workflowrun.ts on a Gitea 1.25 workflow_run event, against stub open pull requests. */
+async function pullRequestOf(run: object): Promise<string> {
+  const server = createServer((request, response) => {
+    const ok =
+      request.url?.startsWith("/api/v1/repos/o/r/pulls?") &&
+      request.headers.authorization === "token t";
+    const pulls = [
+      { number: 3, head: { sha: "aaa" } },
+      { number: 4, head: { sha: "bbb" } },
+    ];
+    response.writeHead(ok ? 200 : 404).end(ok ? JSON.stringify(pulls) : "");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // Gitea 1.25's payload has no pull_request, and its run no pull_requests
+  const dir = mkdtempSync(join(tmpdir(), "autoreview-action-"));
+  const event = join(dir, "event.json");
+  writeFileSync(
+    event,
+    JSON.stringify({
+      action: "completed",
+      workflow: { name: "CI" },
+      workflow_run: run,
+    }),
+  );
+  const env = {
+    ...process.env,
+    GITHUB_EVENT_PATH: event,
+    GITHUB_SERVER_URL: url,
+    GITHUB_REPOSITORY: "o/r",
+    GITEA_TOKEN: "t",
+  };
+  try {
+    const { stdout } = await promisify(execFile)("node", [join(HERE, "src/workflowrun.ts")], {
+      env,
+    });
+    return stdout.trim();
+  } finally {
+    server.close();
+  }
+}
+
+test("a failed Gitea workflow run is traced to the pull request it tested", async () => {
+  // A pull request's run carries the pull's ref in its path, and no head branch
+  const pullRun = {
+    conclusion: "failure",
+    path: "ci.yml@refs/pull/9/head",
+    head_sha: "aaa",
+  };
+  assert.equal(await pullRequestOf(pullRun), "9");
+
+  // A push's run is matched to the open pull request at the commit it tested
+  const pushRun = {
+    conclusion: "failure",
+    path: "ci.yml@refs/heads/feature",
+    head_branch: "feature",
+    head_sha: "bbb",
+  };
+  assert.equal(await pullRequestOf(pushRun), "4");
+  assert.equal(await pullRequestOf({ ...pushRun, head_sha: "ccc" }), "");
+});

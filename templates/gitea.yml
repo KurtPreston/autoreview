@@ -5,17 +5,42 @@ name: Autoreview
 on:
   pull_request:
     types: [opened, labeled, synchronize, reopened, ready_for_review]
-
-# One run per pull request at a time; a newer one waits rather than cancelling
-concurrency:
-  group: autoreview-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
+  # A CI workflow failed; wake up so autofix can repair failing checks (Gitea 1.25+)
+  workflow_run:
+    types: [completed]
 
 jobs:
-  autoreview:
+  # Gitea's workflow_run names no pull request; find the one the failed run tested, so its
+  # deliberation below shares that pull request's concurrency group
+  pr:
     if: >-
-      (contains(github.event.pull_request.labels.*.name, 'autoreview') ||
-        contains(github.event.pull_request.labels.*.name, 'autofix'))
+      github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'failure' &&
+        github.event.workflow.name != 'Autoreview'
+    runs-on: {{runsOn}}
+    outputs:
+      number: ${{ steps.find.outputs.pr }}
+    steps:
+      # For a vendored action, which lives in the checkout
+      - uses: actions/checkout@v4
+      - id: find
+        uses: {{uses}}
+        with:
+          deliberate: "false"
+
+  autoreview:
+    needs: pr
+    # always(), since the job above is skipped on pull request events; on workflow_run the tool
+    # then checks labels and skips pull requests without autofix
+    if: >-
+      always() &&
+        (needs.pr.outputs.number != '' ||
+          contains(github.event.pull_request.labels.*.name, 'autoreview') ||
+          contains(github.event.pull_request.labels.*.name, 'autofix'))
+    # One run per pull request at a time, whatever started it; a newer one waits rather than cancelling
+    concurrency:
+      group: autoreview-${{ github.event.pull_request.number || needs.pr.outputs.number }}
+      cancel-in-progress: false
     runs-on: {{runsOn}}
     timeout-minutes: 120
     steps:
@@ -27,6 +52,7 @@ jobs:
       # Deliberate: review, fix and reply, and defer what's for the author
       - uses: {{uses}}
         with:
+          pr: ${{ github.event.pull_request.number || needs.pr.outputs.number }}
           copilot-token: ${{ secrets.COPILOT_GITHUB_TOKEN }}
           reviewer-token: ${{ secrets.AUTOREVIEW_REVIEWER_TOKEN }}
           fixer-token: ${{ secrets.AUTOREVIEW_FIXER_TOKEN }}

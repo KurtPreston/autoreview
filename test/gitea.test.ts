@@ -202,3 +202,121 @@ test("failedChecks returns failing and errored commit statuses, skipping autorev
   ]);
   assert.deepEqual(await forge.failedChecks("empty"), []);
 });
+
+test("failedChecks returns latest failing Actions jobs with stripped logs and deduplicates statuses", async () => {
+  const { forge } = stub({
+    "GET /repos/o/r/actions/runs": {
+      // API run IDs differ from the run numbers in their URLs
+      workflow_runs: [
+        // Earlier failure superseded by a passing rerun on the same workflow path
+        {
+          id: 101,
+          path: ".gitea/workflows/lint.yml@refs/pull/7/head",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://g.example/o/r/actions/runs/1",
+        },
+        {
+          id: 102,
+          path: ".gitea/workflows/lint.yml@refs/pull/7/head",
+          status: "completed",
+          conclusion: "success",
+          html_url: "https://g.example/o/r/actions/runs/2",
+        },
+        // Latest run failed
+        {
+          id: 103,
+          path: ".gitea/workflows/checks.yml@refs/pull/7/head",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://g.example/o/r/actions/runs/3",
+        },
+        // Autoreview's own workflow is excluded
+        {
+          id: 104,
+          path: ".gitea/workflows/autoreview.yml@refs/pull/7/head",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://g.example/o/r/actions/runs/4",
+        },
+      ],
+    },
+    "GET /repos/o/r/actions/runs/103/jobs": {
+      jobs: [
+        { id: 30, name: "unit", status: "completed", conclusion: "success" },
+        {
+          id: 31,
+          name: "integration",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://g.example/o/r/actions/runs/3/jobs/1",
+        },
+        {
+          id: 32,
+          name: "e2e",
+          status: "completed",
+          conclusion: "timed_out",
+        },
+      ],
+    },
+    "GET /repos/o/r/actions/jobs/31/logs":
+      "\u001b[31mFAIL\u001b[0m spec/a.test.ts: expected 4, got 2",
+    "GET /repos/o/r/commits/abc/status": {
+      statuses: [
+        // Covered by Actions run 3 (different context format than job name)
+        {
+          context: "Checks / integration (pull_request)",
+          status: "failure",
+          description: "failed",
+          target_url: "https://g.example/o/r/actions/runs/3/jobs/1",
+        },
+        // Covered by the superseded lint run and by autoreview's own run, with relative URLs
+        {
+          context: "Lint / lint (pull_request)",
+          status: "failure",
+          description: "failed",
+          target_url: "/o/r/actions/runs/1/jobs/0",
+        },
+        {
+          context: "Autoreview / review (pull_request)",
+          status: "failure",
+          description: "failed",
+          target_url: "/o/r/actions/runs/4/jobs/0",
+        },
+        // Run 30 is NOT run 3 (prefix must not falsely match)
+        {
+          context: "external/deploy",
+          status: "failure",
+          description: "deploy broke",
+          target_url: "https://g.example/o/r/actions/runs/30/jobs/0",
+        },
+        // Shares a name with job "unit" in run 3 but isn't an inspected Actions run
+        {
+          context: "unit",
+          status: "failure",
+          description: "external unit failed",
+          target_url: "https://ci.example/build/7",
+        },
+      ],
+    },
+  });
+
+  assert.deepEqual(await forge.failedChecks("abc"), [
+    {
+      name: "integration",
+      output: "FAIL spec/a.test.ts: expected 4, got 2",
+      url: "https://g.example/o/r/actions/runs/3/jobs/1",
+    },
+    {
+      name: "e2e",
+      output: undefined,
+      url: "https://g.example/o/r/actions/runs/3",
+    },
+    {
+      name: "external/deploy",
+      summary: "deploy broke",
+      url: "https://g.example/o/r/actions/runs/30/jobs/0",
+    },
+    { name: "unit", summary: "external unit failed", url: "https://ci.example/build/7" },
+  ]);
+});

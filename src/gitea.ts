@@ -69,8 +69,32 @@ interface RawCombinedStatus {
       }[]
     | null;
 }
+interface RawWorkflowRun {
+  id: number;
+  path?: string;
+  display_title?: string;
+  status: string;
+  conclusion?: string;
+  html_url?: string;
+}
+interface WorkflowRunPage {
+  workflow_runs: RawWorkflowRun[] | null;
+}
+interface RawWorkflowJob {
+  id: number;
+  name: string;
+  status: string;
+  conclusion?: string;
+  html_url?: string;
+}
+interface WorkflowJobPage {
+  jobs: RawWorkflowJob[] | null;
+}
 
 const PAGE = 50;
+const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "action_required"]);
+/** Maximum tail characters kept from a Gitea Actions job log. */
+const LOG_TAIL = 12_000;
 
 export class Gitea implements Forge {
   readonly options: GiteaOptions;
@@ -107,6 +131,12 @@ export class Gitea implements Forge {
       baseRef: raw.base.ref,
       baseSha: raw.base.sha,
     };
+  }
+
+  /** The open pull request whose head is this commit, if any. */
+  async openPullRequestAt(sha: string): Promise<number | undefined> {
+    const pulls = await this.#pages<RawPull>(`${this.#repo}/pulls`);
+    return pulls.find((pull) => pull.head.sha === sha)?.number;
   }
 
   async diff(number: number): Promise<string> {
@@ -226,24 +256,126 @@ export class Gitea implements Forge {
   }
 
   async failedChecks(sha: string): Promise<FailedCheck[]> {
+    // Collect failing Actions jobs and their logs, falling back gracefully on older Gitea servers
+    const { checks, coveredRuns } = await this.#failedActionsJobs(sha);
+
+    // Add failing commit statuses that aren't already represented by an Actions run
     const combined = await this.#json<RawCombinedStatus>(
       "GET",
       `${this.#repo}/commits/${sha}/status`,
     );
-    const checks: FailedCheck[] = [];
     for (const item of combined.statuses ?? []) {
-      if (item.context === STATUS_CONTEXT || item.context.toLowerCase() === "autoreview") {
+      const url = item.target_url || undefined;
+      const runUrl = actionsRunUrl(url, this.options.url);
+      if (
+        isOwnCheck(item.context, url, this.options.url) ||
+        (runUrl !== undefined && coveredRuns.has(runUrl))
+      ) {
         continue;
       }
       if (item.status === "failure" || item.status === "error") {
         checks.push({
           name: item.context,
           summary: item.description || undefined,
-          url: item.target_url || undefined,
+          url,
         });
       }
     }
     return checks;
+  }
+
+  /** Failing Gitea Actions jobs for a commit, keeping only the latest run per workflow. */
+  async #failedActionsJobs(
+    sha: string,
+  ): Promise<{ checks: FailedCheck[]; coveredRuns: Set<string> }> {
+    const checks: FailedCheck[] = [];
+    // Run URLs use the repository's run number, not the API's run ID, so match statuses by URL
+    const coveredRuns = new Set<string>();
+
+    // List workflow runs for the commit; older Gitea versions return 404 here
+    const latest = new Map<string, RawWorkflowRun>();
+    for (let page = 1; ; page++) {
+      const response = await this.#send(
+        "GET",
+        `${this.#repo}/actions/runs?head_sha=${encodeURIComponent(sha)}&page=${page}&limit=${PAGE}`,
+      );
+      if (response.status === 404) {
+        return { checks, coveredRuns };
+      }
+      await this.#check("GET", `${this.#repo}/actions/runs`, response);
+      const batch = ((await response.json()) as WorkflowRunPage).workflow_runs ?? [];
+      for (const run of batch) {
+        const runUrl = actionsRunUrl(run.html_url, this.options.url);
+        if (runUrl !== undefined) {
+          coveredRuns.add(runUrl);
+        }
+        if (isOwnRun(run)) {
+          continue;
+        }
+        const key = run.path || String(run.id);
+        const prev = latest.get(key);
+        if (!prev || run.id > prev.id) {
+          latest.set(key, run);
+        }
+      }
+      if (batch.length < PAGE) {
+        break;
+      }
+    }
+
+    // Fetch jobs and logs for each latest workflow run that failed
+    for (const run of latest.values()) {
+      if (!isFailed(run.status, run.conclusion)) {
+        continue;
+      }
+      const jobs = await this.#runJobs(run.id);
+      for (const job of jobs) {
+        if (isOwnCheck(job.name, job.html_url, this.options.url)) {
+          continue;
+        }
+        if (!isFailed(job.status, job.conclusion)) {
+          continue;
+        }
+        const output = await this.#jobLog(job.id);
+        checks.push({ name: job.name, output, url: job.html_url || run.html_url || undefined });
+      }
+    }
+    return { checks, coveredRuns };
+  }
+
+  /** Fetch every page of jobs for one workflow run. */
+  async #runJobs(runId: number): Promise<RawWorkflowJob[]> {
+    const all: RawWorkflowJob[] = [];
+    for (let page = 1; ; page++) {
+      const batch =
+        (
+          await this.#json<WorkflowJobPage>(
+            "GET",
+            `${this.#repo}/actions/runs/${runId}/jobs?page=${page}&limit=${PAGE}`,
+          )
+        ).jobs ?? [];
+      all.push(...batch);
+      if (batch.length < PAGE) {
+        return all;
+      }
+    }
+  }
+
+  /** Fetch the tail of a Gitea Actions job log, returning undefined when unavailable. */
+  async #jobLog(jobId: number): Promise<string | undefined> {
+    try {
+      const response = await this.#send("GET", `${this.#repo}/actions/jobs/${jobId}/logs`);
+      if (!response.ok) {
+        return undefined;
+      }
+      const text = stripAnsi(await response.text()).trim();
+      if (!text) {
+        return undefined;
+      }
+      return text.length > LOG_TAIL ? `…\n${text.slice(-LOG_TAIL)}` : text;
+    } catch {
+      return undefined;
+    }
   }
 
   /** Create a repository label unless it exists. Used when enabling a repository. */
@@ -305,7 +437,11 @@ export class Gitea implements Forge {
 
   /** Call the API, throwing with the server's message on failure. */
   async #request(method: string, path: string, body?: unknown): Promise<Response> {
-    const response = await this.#fetch(`${this.options.url}/api/v1${path}`, {
+    return this.#check(method, path, await this.#send(method, path, body));
+  }
+
+  async #send(method: string, path: string, body?: unknown): Promise<Response> {
+    return this.#fetch(`${this.options.url}/api/v1${path}`, {
       method,
       headers: {
         Authorization: `token ${this.options.token}`,
@@ -314,9 +450,63 @@ export class Gitea implements Forge {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+  }
+
+  async #check(method: string, path: string, response: Response): Promise<Response> {
     if (!response.ok) {
       throw new Error(`Gitea ${method} ${path}: ${response.status} ${await response.text()}`);
     }
     return response;
   }
+}
+
+/** Whether a workflow run or job finished in a failed state. */
+function isFailed(status: string, conclusion: string | undefined): boolean {
+  if (conclusion) {
+    return status === "completed" && FAILED_CONCLUSIONS.has(conclusion);
+  }
+  return FAILED_CONCLUSIONS.has(status);
+}
+
+/** Whether a workflow run belongs to autoreview itself. */
+function isOwnRun(run: RawWorkflowRun): boolean {
+  const runId = process.env.GITHUB_RUN_ID;
+  if (runId && String(run.id) === runId) {
+    return true;
+  }
+  return Boolean(run.path && /(^|\/)autoreview\.ya?ml(@|$)/i.test(run.path));
+}
+
+/** Whether a job or commit status belongs to autoreview itself. */
+function isOwnCheck(name: string, url: string | undefined, server: string): boolean {
+  if (name === STATUS_CONTEXT || name.toLowerCase() === "autoreview") {
+    return true;
+  }
+  // Gitea Actions URLs carry the run number, while GITHUB_RUN_ID is the API's run ID
+  const runNumber = process.env.GITHUB_RUN_NUMBER;
+  return Boolean(runNumber && actionsRunUrl(url, server)?.endsWith(`/actions/runs/${runNumber}`));
+}
+
+/**
+ * The absolute URL of the Gitea Actions run a URL points to, without any job or query suffix.
+ * Relative URLs, which Gitea writes in commit statuses, are resolved against the server.
+ */
+function actionsRunUrl(url: string | undefined, server: string): string | undefined {
+  if (!url) {
+    return undefined;
+  }
+  let absolute: string;
+  try {
+    absolute = new URL(url, server).href;
+  } catch {
+    return undefined;
+  }
+  const match = /^(.*\/actions\/runs\/\d+)(?:[/?#]|$)/.exec(absolute);
+  return match ? match[1] : undefined;
+}
+
+/** Remove ANSI terminal escape sequences from CI logs. */
+function stripAnsi(text: string): string {
+  // oxlint-disable-next-line no-control-regex
+  return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
