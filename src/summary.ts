@@ -1,6 +1,6 @@
 import type { PullRequest } from "./forge.ts";
 import type { Outcome, Run } from "./loop.ts";
-import { compose, plainText, type Marker } from "./markers.ts";
+import { compose, plainText, readMarker, type Marker } from "./markers.ts";
 import { openDecision, status } from "./status.ts";
 import { forAuthor, involved, voice } from "./threads.ts";
 
@@ -31,6 +31,24 @@ export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Pr
       // Answered, and left for whoever opened it to settle
       outcome.waiting++;
       waiting.push(`- ${where}: ${first}`);
+    }
+  }
+
+  // Include active CI-fix deferrals and decisions recorded for this head
+  for (const comment of await run.reviewer.comments(run.number)) {
+    const marker = readMarker(comment.body);
+    if (marker?.kind !== "ci-fix" || marker.head !== pr.headSha) {
+      continue;
+    }
+    if (marker.deferred) {
+      const first = plainText(comment.body).split("\n")[0];
+      outcome.deferred++;
+      deferred.push(`- CI checks: ${first}`);
+    } else if (marker.decision) {
+      outcome.decided++;
+      decided.push(
+        `- CI checks: ${marker.decision.chose} Alternative: ${marker.decision.alternative}`,
+      );
     }
   }
 

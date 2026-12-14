@@ -1,5 +1,13 @@
 import { readFile } from "node:fs/promises";
-import type { Comment, CommitStatus, Forge, NewComment, PullRequest, Thread } from "./forge.ts";
+import type {
+  Comment,
+  CommitStatus,
+  FailedCheck,
+  Forge,
+  NewComment,
+  PullRequest,
+  Thread,
+} from "./forge.ts";
 import { STATUS_CONTEXT, threadKey } from "./forge.ts";
 
 /** Where a repository lives on GitHub, and who is asking. */
@@ -65,8 +73,32 @@ interface ThreadPage {
     };
   };
 }
+interface RawCheckRun {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  html_url?: string | null;
+  details_url?: string | null;
+  app?: { slug?: string } | null;
+  output?: { title?: string | null; summary?: string | null; text?: string | null } | null;
+}
+interface CheckRunPage {
+  check_runs: RawCheckRun[];
+}
+interface RawCombinedStatus {
+  statuses: {
+    context: string;
+    state: string;
+    description: string | null;
+    target_url: string | null;
+  }[];
+}
 
 const PAGE = 100;
+const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "action_required"]);
+/** Maximum tail characters kept from a GitHub Actions job log. */
+const LOG_TAIL = 12_000;
 const QUERIES = new URL("./queries/", import.meta.url);
 
 export class GitHub implements Forge {
@@ -219,6 +251,88 @@ export class GitHub implements Forge {
     });
   }
 
+  async failedChecks(sha: string): Promise<FailedCheck[]> {
+    // Keep only the latest check run per name, so a re-run that passed hides an earlier failure
+    const latest = new Map<string, RawCheckRun>();
+    for (let page = 1; ; page++) {
+      const batch = await this.#json<CheckRunPage>(
+        "GET",
+        `${this.#repo}/commits/${sha}/check-runs?per_page=${PAGE}&page=${page}`,
+      );
+      for (const run of batch.check_runs) {
+        const prev = latest.get(run.name);
+        if (!prev || run.id > prev.id) {
+          latest.set(run.name, run);
+        }
+      }
+      if (batch.check_runs.length < PAGE) {
+        break;
+      }
+    }
+
+    // Collect failing check runs, fetching Actions job logs where available
+    const checks: FailedCheck[] = [];
+    const seen = new Set<string>();
+    for (const run of latest.values()) {
+      const url = run.html_url || run.details_url || undefined;
+      if (isOwnCheck(run.name, url)) {
+        continue;
+      }
+      seen.add(run.name);
+      if (
+        run.status !== "completed" ||
+        !run.conclusion ||
+        !FAILED_CONCLUSIONS.has(run.conclusion)
+      ) {
+        continue;
+      }
+      const summary =
+        [run.output?.title, run.output?.summary].filter(Boolean).join("\n\n") || undefined;
+      const isActions =
+        run.app?.slug === "github-actions" ||
+        (run.details_url?.includes("/actions/runs/") ?? false);
+      const output =
+        (isActions ? await this.#jobLog(run.id) : undefined) ?? (run.output?.text || undefined);
+      checks.push({ name: run.name, summary, output, url });
+    }
+
+    // Add failing commit statuses that aren't already represented as check runs
+    const combined = await this.#json<RawCombinedStatus>(
+      "GET",
+      `${this.#repo}/commits/${sha}/status`,
+    );
+    for (const item of combined.statuses) {
+      if (isOwnCheck(item.context, item.target_url ?? undefined) || seen.has(item.context)) {
+        continue;
+      }
+      if (item.state === "failure" || item.state === "error") {
+        checks.push({
+          name: item.context,
+          summary: item.description || undefined,
+          url: item.target_url || undefined,
+        });
+      }
+    }
+    return checks;
+  }
+
+  /** Fetch the tail of a GitHub Actions job log, returning undefined when unavailable. */
+  async #jobLog(jobId: number): Promise<string | undefined> {
+    try {
+      const response = await this.#send("GET", `${this.#repo}/actions/jobs/${jobId}/logs`);
+      if (!response.ok) {
+        return undefined;
+      }
+      const text = stripAnsi(await response.text()).trim();
+      if (!text) {
+        return undefined;
+      }
+      return text.length > LOG_TAIL ? `…\n${text.slice(-LOG_TAIL)}` : text;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Create a repository label unless it exists. */
   async ensureLabel(name: string): Promise<void> {
     if (this.#labels.has(name)) {
@@ -305,6 +419,21 @@ export class GitHub implements Forge {
     }
     return response;
   }
+}
+
+/** Whether a check run or commit status belongs to autoreview itself. */
+function isOwnCheck(name: string, url: string | undefined): boolean {
+  if (name === STATUS_CONTEXT || name.toLowerCase() === "autoreview") {
+    return true;
+  }
+  const runId = process.env.GITHUB_RUN_ID;
+  return Boolean(runId && url?.includes(`/actions/runs/${runId}/`));
+}
+
+/** Remove ANSI terminal escape sequences from CI logs. */
+function stripAnsi(text: string): string {
+  // oxlint-disable-next-line no-control-regex
+  return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 
 /** A GraphQL thread as the forge's thread. Outdated threads keep their original line. */

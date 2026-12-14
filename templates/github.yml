@@ -9,28 +9,35 @@ on:
   # Another bot or person reviewed; reviews posted with the workflow's token start no runs
   pull_request_review:
     types: [submitted]
+  # A CI check suite failed; wake up so autofix can repair failing checks
+  check_suite:
+    types: [completed]
 
-# Push fixes, post reviews, labels and statuses, start checks after a fix, and call the Copilot CLI
+# Push fixes, post reviews, labels and statuses, read checks, start checks after a fix, and call the Copilot CLI
 permissions:
   contents: write
   pull-requests: write
   issues: write
   actions: write
+  checks: read
   statuses: write
   copilot-requests: write
 
 # One run per pull request at a time; a newer one waits rather than cancelling
 concurrency:
-  group: autoreview-${{ github.event.pull_request.number }}
+  group: autoreview-${{ github.event.pull_request.number || github.event.check_suite.pull_requests[0].number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   autoreview:
-    # Skip forks, whose heads the workflow's token can't push to
+    # Skip forks, whose heads the workflow's token can't push to; on check_suite, the tool checks labels and forks
     if: >-
-      (contains(github.event.pull_request.labels.*.name, 'autoreview') ||
+      (github.event_name == 'check_suite' &&
+        github.event.check_suite.conclusion == 'failure' &&
+        github.event.check_suite.pull_requests[0] != null) ||
+      ((contains(github.event.pull_request.labels.*.name, 'autoreview') ||
         contains(github.event.pull_request.labels.*.name, 'autofix')) &&
-      github.event.pull_request.head.repo.full_name == github.repository
+        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: {{runsOn}}
     timeout-minutes: 120
     steps:
