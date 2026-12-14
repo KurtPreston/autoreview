@@ -168,9 +168,9 @@ const githubOptions = {
 test("on GitHub, the workflow uses the workflow's token, and checks are started after fixes", async () => {
   const { repo, calls, fetch } = githubProject({
     "package.json": JSON.stringify(scripts),
-    ".github/workflows/ci.yml": "on:\n  pull_request:\n  workflow_dispatch:\n",
+    ".github/workflows/ci.yml": "name: CI\non:\n  pull_request:\n  workflow_dispatch:\n",
     ".github/workflows/lint.yml": "on: [pull_request]\n",
-    ".github/workflows/release.yml": "on:\n  workflow_dispatch:\n",
+    ".github/workflows/release.yml": "name: Release\non:\n  workflow_dispatch:\n",
   });
   const log: string[] = [];
   await add({ ...githubOptions, repo, log: (message) => log.push(message), fetch });
@@ -179,6 +179,10 @@ test("on GitHub, the workflow uses the workflow's token, and checks are started 
   const workflow = readFileSync(join(repo, ".github/workflows/autoreview.yml"), "utf8");
   assert.ok(workflow.includes(`uses: ${new URL(ACTION).pathname.slice(1)}@v1\n`));
   assert.match(workflow, /copilot-requests: write/);
+  assert.match(
+    workflow,
+    /workflow_run:\n {4}workflows: \["CI", "\.github\/workflows\/lint\.yml"\]/,
+  );
   assert.match(workflow, /head\.repo\.full_name == github\.repository/);
   assert.match(workflow, /'autoreview'\) \|\|\n\s+contains\([^)]*'autofix'\)/);
   assert.doesNotMatch(workflow, /\{\{\w+\}\}/);
