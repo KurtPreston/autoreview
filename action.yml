@@ -20,12 +20,22 @@ inputs:
   pr:
     description: The pull request to deliberate.
     default: ${{ github.event.pull_request.number || github.event.check_suite.pull_requests[0].number || github.event.workflow_run.pull_requests[0].number }}
+  deliberate:
+    description: >-
+      Set to "false" to only find the pull request, as the pr output, such as in a job that
+      resolves it before the deliberating job picks its concurrency group.
+    default: "true"
   heavy:
     description: Also run the config's heavyChecks, on a runner that can afford them.
     default: "false"
   copilot-version:
     description: The @github/copilot npm package version to install.
     default: latest
+
+outputs:
+  pr:
+    description: The pull request to deliberate, or empty when there's none.
+    value: ${{ steps.find.outputs.pr }}
 
 runs:
   using: composite
@@ -35,10 +45,28 @@ runs:
       with:
         node-version: 22
 
+    # Gitea's workflow_run names no pull request; find the one the failed run tested
+    - name: Find the pull request
+      id: find
+      shell: bash
+      env:
+        GITEA_TOKEN: ${{ inputs.token }}
+        PR: ${{ inputs.pr }}
+      run: |
+        pr="$PR"
+        if [[ -z "$pr" && "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
+          pr="$(node --use-system-ca "$GITHUB_ACTION_PATH/src/workflowrun.ts")"
+          if [[ -z "$pr" ]]; then
+            echo "autoreview: the failed workflow ran for no open pull request"
+          fi
+        fi
+        echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
     # Install the Copilot CLI; it reads instructions from COPILOT_HOME, which earlier steps may set.
     # Install it into the job's own temp directory, not globally: a runner's tool cache is shared
     # by concurrent jobs, and one job reinstalling it there unlinks `copilot` under another.
     - name: Set up the Copilot CLI
+      if: inputs.deliberate != 'false' && steps.find.outputs.pr != ''
       shell: bash
       env:
         COPILOT_VERSION: ${{ inputs.copilot-version }}
@@ -49,6 +77,7 @@ runs:
 
     # Let the posting identity fetch and push, and sign commits as it
     - name: Set up git
+      if: inputs.deliberate != 'false' && steps.find.outputs.pr != ''
       shell: bash
       env:
         PUSH_TOKEN: ${{ inputs.fixer-token || inputs.token }}
@@ -56,6 +85,7 @@ runs:
 
     # Deliberate; the tool skips pull requests without either label, and its own pushes
     - name: Deliberate
+      if: inputs.deliberate != 'false' && steps.find.outputs.pr != ''
       shell: bash
       env:
         COPILOT_GITHUB_TOKEN: ${{ inputs.copilot-token }}
@@ -64,7 +94,7 @@ runs:
         GITEA_TOKEN: ${{ inputs.token }}
         GITHUB_TOKEN: ${{ inputs.token }}
         AUTOREVIEW_EVENT: ${{ github.event.action }}
-        PR: ${{ inputs.pr }}
+        PR: ${{ steps.find.outputs.pr }}
         HEAVY: ${{ inputs.heavy }}
       run: |
         # Run a copy, since a vendored action lives in the checkout the run moves to the head
@@ -72,17 +102,7 @@ runs:
         rm -rf "$tool" && mkdir -p "$tool"
         cp -R "$GITHUB_ACTION_PATH/src" "$GITHUB_ACTION_PATH/prompts" "$GITHUB_ACTION_PATH/package.json" "$tool/"
 
-        # Gitea's workflow_run names no pull request; find the one the failed run tested
-        pr="$PR"
-        if [[ -z "$pr" && "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
-          pr="$(node --use-system-ca "$tool/src/workflowrun.ts")"
-          if [[ -z "$pr" ]]; then
-            echo "autoreview: the failed workflow ran for no open pull request"
-            exit 0
-          fi
-        fi
-
-        args=(run --pr "$pr" --checkout "$GITHUB_WORKSPACE")
+        args=(run --pr "$PR" --checkout "$GITHUB_WORKSPACE")
         if [[ "$HEAVY" == "true" ]]; then args+=(--heavy); fi
         # exec, so the runner's cancellation signals reach node rather than stopping only bash
         exec node --use-system-ca "$tool/src/autoreview.ts" "${args[@]}"

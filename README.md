@@ -102,7 +102,7 @@ This writes `.gitea/workflows/autoreview.yml`, creates the labels, including `au
 
 Without the bot secrets, both roles post with the workflow's built-in token, as one identity. Pushes made with that token don't start workflows; list checks in `dispatch` to start them after a fix (Gitea 1.23 or later).
 
-On Gitea, runs start on pull request events and on failed CI workflows (`workflow_run`, Gitea 1.25+), not reviews, so the fixer answers others' comments on the next push or label change.
+On Gitea, runs start on pull request events and on failed CI workflows (`workflow_run`, Gitea 1.25+), not reviews, so the fixer answers others' comments on the next push or label change. A failed workflow's run first finds the pull request it tested, in a small job, so its deliberation waits for that pull request's other runs where Gitea honours job `concurrency`.
 
 ### `add.sh` options
 
