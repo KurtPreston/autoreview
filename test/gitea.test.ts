@@ -206,13 +206,26 @@ test("failedChecks returns failing and errored commit statuses, skipping autorev
 test("failedChecks returns latest failing Actions jobs with stripped logs and deduplicates statuses", async () => {
   const { forge } = stub({
     "GET /repos/o/r/actions/runs": {
+      // API run IDs differ from the run numbers in their URLs
       workflow_runs: [
         // Earlier failure superseded by a passing rerun on the same workflow path
-        { id: 1, path: ".gitea/workflows/lint.yml", status: "completed", conclusion: "failure" },
-        { id: 2, path: ".gitea/workflows/lint.yml", status: "completed", conclusion: "success" },
+        {
+          id: 101,
+          path: ".gitea/workflows/lint.yml",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://g.example/o/r/actions/runs/1",
+        },
+        {
+          id: 102,
+          path: ".gitea/workflows/lint.yml",
+          status: "completed",
+          conclusion: "success",
+          html_url: "https://g.example/o/r/actions/runs/2",
+        },
         // Latest run failed
         {
-          id: 3,
+          id: 103,
           path: ".gitea/workflows/checks.yml",
           status: "completed",
           conclusion: "failure",
@@ -220,14 +233,15 @@ test("failedChecks returns latest failing Actions jobs with stripped logs and de
         },
         // Autoreview's own workflow is excluded
         {
-          id: 4,
+          id: 104,
           path: ".gitea/workflows/autoreview.yml",
           status: "completed",
           conclusion: "failure",
+          html_url: "https://g.example/o/r/actions/runs/4",
         },
       ],
     },
-    "GET /repos/o/r/actions/runs/3/jobs": {
+    "GET /repos/o/r/actions/runs/103/jobs": {
       jobs: [
         { id: 30, name: "unit", status: "completed", conclusion: "success" },
         {
@@ -255,6 +269,19 @@ test("failedChecks returns latest failing Actions jobs with stripped logs and de
           status: "failure",
           description: "failed",
           target_url: "https://g.example/o/r/actions/runs/3/jobs/1",
+        },
+        // Covered by the superseded lint run and by autoreview's own run
+        {
+          context: "Lint / lint (pull_request)",
+          status: "failure",
+          description: "failed",
+          target_url: "https://g.example/o/r/actions/runs/1/jobs/0",
+        },
+        {
+          context: "Autoreview / review (pull_request)",
+          status: "failure",
+          description: "failed",
+          target_url: "https://g.example/o/r/actions/runs/4/jobs/0",
         },
         // Run 30 is NOT run 3 (prefix must not falsely match)
         {

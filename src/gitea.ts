@@ -266,11 +266,11 @@ export class Gitea implements Forge {
     );
     for (const item of combined.statuses ?? []) {
       const url = item.target_url || undefined;
-      const runId = actionsRunId(url);
+      const runUrl = actionsRunUrl(url);
       if (
         isOwnCheck(item.context, url) ||
         seen.has(item.context) ||
-        (runId !== undefined && coveredRuns.has(runId))
+        (runUrl !== undefined && coveredRuns.has(runUrl))
       ) {
         continue;
       }
@@ -288,10 +288,11 @@ export class Gitea implements Forge {
   /** Failing Gitea Actions jobs for a commit, keeping only the latest run per workflow. */
   async #failedActionsJobs(
     sha: string,
-  ): Promise<{ checks: FailedCheck[]; seen: Set<string>; coveredRuns: Set<number> }> {
+  ): Promise<{ checks: FailedCheck[]; seen: Set<string>; coveredRuns: Set<string> }> {
     const checks: FailedCheck[] = [];
     const seen = new Set<string>();
-    const coveredRuns = new Set<number>();
+    // Run URLs use the repository's run number, not the API's run ID, so match statuses by URL
+    const coveredRuns = new Set<string>();
 
     // List workflow runs for the commit; older Gitea versions return 404 here
     const latest = new Map<string, RawWorkflowRun>();
@@ -306,7 +307,10 @@ export class Gitea implements Forge {
       await this.#check("GET", `${this.#repo}/actions/runs`, response);
       const batch = ((await response.json()) as WorkflowRunPage).workflow_runs ?? [];
       for (const run of batch) {
-        coveredRuns.add(run.id);
+        const runUrl = actionsRunUrl(run.html_url);
+        if (runUrl !== undefined) {
+          coveredRuns.add(runUrl);
+        }
         if (isOwnRun(run)) {
           continue;
         }
@@ -481,14 +485,15 @@ function isOwnCheck(name: string, url: string | undefined): boolean {
   if (name === STATUS_CONTEXT || name.toLowerCase() === "autoreview") {
     return true;
   }
-  const runId = process.env.GITHUB_RUN_ID;
-  return Boolean(runId && String(actionsRunId(url)) === runId);
+  // Gitea Actions URLs carry the run number, while GITHUB_RUN_ID is the API's run ID
+  const runNumber = process.env.GITHUB_RUN_NUMBER;
+  return Boolean(runNumber && actionsRunUrl(url)?.endsWith(`/actions/runs/${runNumber}`));
 }
 
-/** Extract the workflow run ID from a Gitea Actions URL, if it points to one. */
-function actionsRunId(url: string | undefined): number | undefined {
-  const match = url ? /\/actions\/runs\/(\d+)(?:\/|$)/.exec(url) : null;
-  return match ? Number(match[1]) : undefined;
+/** The URL of the Gitea Actions run a URL points to, without any job or query suffix. */
+function actionsRunUrl(url: string | undefined): string | undefined {
+  const match = url ? /^(.*\/actions\/runs\/\d+)(?:[/?#]|$)/.exec(url) : null;
+  return match ? match[1] : undefined;
 }
 
 /** Remove ANSI terminal escape sequences from CI logs. */
