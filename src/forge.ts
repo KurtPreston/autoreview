@@ -56,6 +56,18 @@ export interface CommitStatus {
   url?: string;
 }
 
+/** A CI check on a commit that failed. */
+export interface FailedCheck {
+  /** The check's name or status context, such as `Checks / test`. */
+  name: string;
+  /** Short summary or description, when the forge provides one. */
+  summary?: string;
+  /** Output or clipped log from the failed check, when available. */
+  output?: string;
+  /** Where to view the failing check, when known. */
+  url?: string;
+}
+
 /** The name autoreview's commit status goes by. */
 export const STATUS_CONTEXT = "autoreview/deliberation";
 
@@ -83,6 +95,8 @@ export interface Forge {
   removeLabel(number: number, name: string): Promise<void>;
   /** Set autoreview's status on a commit, replacing the one it set before. */
   setStatus(sha: string, status: CommitStatus): Promise<void>;
+  /** Failed CI checks on a commit, excluding autoreview's own status and workflow. */
+  failedChecks?(sha: string): Promise<FailedCheck[]>;
   /** Start a workflow by file name on a branch, where the forge can. */
   dispatch?(workflow: string, ref: string): Promise<void>;
 }

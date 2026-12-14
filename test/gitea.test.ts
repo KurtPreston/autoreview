@@ -182,3 +182,23 @@ test("a commit status is set under autoreview's context, its description cut to 
     target_url: "u",
   });
 });
+
+test("failedChecks returns failing and errored commit statuses, skipping autoreview", async () => {
+  const { forge } = stub({
+    "GET /repos/o/r/commits/abc/status": {
+      statuses: [
+        { context: "autoreview/deliberation", status: "error", description: "err", target_url: "" },
+        { context: "checks/test", status: "failure", description: "2 failed", target_url: "u1" },
+        { context: "checks/lint", status: "error", description: "crashed", target_url: "" },
+        { context: "checks/build", status: "success", description: "ok", target_url: "" },
+      ],
+    },
+    "GET /repos/o/r/commits/empty/status": { statuses: null },
+  });
+
+  assert.deepEqual(await forge.failedChecks("abc"), [
+    { name: "checks/test", summary: "2 failed", url: "u1" },
+    { name: "checks/lint", summary: "crashed", url: undefined },
+  ]);
+  assert.deepEqual(await forge.failedChecks("empty"), []);
+});

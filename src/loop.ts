@@ -5,6 +5,7 @@ import { contextFor, type Convention } from "./context.ts";
 import type { Forge, PullRequest } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
 import { instructionsFor, type Instruction } from "./instructions.ts";
+import { fixCi } from "./ci.ts";
 import { fixRound } from "./fix.ts";
 import { folderContext, FolderConfigs } from "./folders.ts";
 import { postNotice } from "./notice.ts";
@@ -280,8 +281,14 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
   }
 
+  // Notice and repair failing CI checks on the pull request's head
+  const ci = await fixCi(run, pr, outcome);
+  if (ci.stopped) {
+    return { ...outcome, stopped: ci.stopped };
+  }
+
   // A run with nothing to do posts nothing, so unrelated events stay quiet
-  if (!reviewed && rounds === 0) {
+  if (!reviewed && rounds === 0 && !ci.acted) {
     return { ...outcome, skipped: "nothing new to review, and no open threads" };
   }
 

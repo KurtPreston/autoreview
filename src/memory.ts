@@ -1,4 +1,12 @@
-import type { Comment, CommitStatus, Forge, NewComment, PullRequest, Thread } from "./forge.ts";
+import type {
+  Comment,
+  CommitStatus,
+  FailedCheck,
+  Forge,
+  NewComment,
+  PullRequest,
+  Thread,
+} from "./forge.ts";
 import { threadKey } from "./forge.ts";
 import type { Checkout } from "./git.ts";
 
@@ -12,6 +20,8 @@ export interface Store {
   comments: Comment[];
   /** Autoreview's latest status on each commit. */
   statuses?: Record<string, CommitStatus>;
+  /** Failed CI checks on each commit. */
+  failedChecks?: Record<string, FailedCheck[]>;
   nextId: number;
   /** Called with a description of every write, for dry runs. */
   onWrite?: (author: string, action: string, detail: string) => void;
@@ -19,11 +29,21 @@ export interface Store {
 
 /** Seed a store from a real forge's current state. */
 export async function snapshot(forge: Forge, number: number): Promise<Store> {
+  const pr = await forge.pullRequest(number);
+  let failedChecks: Record<string, FailedCheck[]> | undefined;
+  if (forge.failedChecks) {
+    try {
+      failedChecks = { [pr.headSha]: await forge.failedChecks(pr.headSha) };
+    } catch {
+      // Best effort: a token without checks:read still lets a dry run proceed
+    }
+  }
   return {
-    pr: await forge.pullRequest(number),
+    pr,
     diff: await forge.diff(number),
     threads: await forge.threads(number),
     comments: await forge.comments(number),
+    failedChecks,
     nextId: 1_000_000_000,
   };
 }
@@ -148,6 +168,10 @@ export class MemoryForge implements Forge {
     this.store.statuses ??= {};
     this.store.statuses[sha] = { ...status };
     this.#log(`status ${sha.slice(0, 7)}`, `${status.state}: ${status.description}`);
+  }
+
+  async failedChecks(sha: string): Promise<FailedCheck[]> {
+    return structuredClone(this.store.failedChecks?.[sha] ?? []);
   }
 
   #thread(thread: Thread): Thread {

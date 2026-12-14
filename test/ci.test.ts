@@ -1,0 +1,217 @@
+import "./scratch.ts";
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { compose, readMarker } from "../src/markers.ts";
+import { FILE, fix, git, setup } from "./harness.ts";
+
+const CI_FAILURE = {
+  name: "Checks / test",
+  summary: "1 test failed",
+  output: "AssertionError: expected 4, got 2",
+  url: "https://ci.example/runs/1",
+};
+
+test("autofix notices failing CI checks, commits and pushes a fix, and posts a ci-fix comment", async () => {
+  const tasks: string[] = [];
+  const env = setup(
+    {
+      fix: [
+        (dir, task) => {
+          tasks.push(task);
+          return fix("n * 4")(dir);
+        },
+      ],
+    },
+    {
+      seed: (store) => {
+        // Autofix-only run with no open threads and one failing CI check
+        store.pr.labels = ["autofix"];
+        store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+      },
+    },
+  );
+
+  const outcome = await env.run();
+  assert.equal(outcome.skipped, undefined);
+  assert.equal(outcome.commits.length, 1);
+  assert.equal(env.calls.fix, 1);
+  assert.match(tasks[0], /Checks \/ test/);
+  assert.match(tasks[0], /AssertionError: expected 4, got 2/);
+
+  // The fix commit was pushed to origin and recorded with a ci-fix marker
+  assert.equal(git(env.origin, "rev-parse", "ferns"), outcome.commits[0]);
+  const ciComment = env.store.comments.find((c) => readMarker(c.body)?.kind === "ci-fix");
+  assert.ok(ciComment);
+  assert.equal(readMarker(ciComment.body)?.value, "fix");
+  assert.equal(readMarker(ciComment.body)?.head, env.store.pr.headSha);
+});
+
+test("CI failures on an already-handled head are skipped", async () => {
+  const env = setup(
+    {},
+    {
+      seed: (store) => {
+        store.pr.labels = ["autofix"];
+        store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+        store.comments.push({
+          id: 10,
+          author: "fixer-bot",
+          body: compose("Autoreview fixer", "Already handled.", {
+            role: "fixer",
+            kind: "ci-fix",
+            value: "reply",
+            head: store.pr.headSha,
+          }),
+          createdAt: "",
+        });
+      },
+    },
+  );
+
+  const outcome = await env.run();
+  assert.ok(outcome.skipped);
+  assert.equal(env.calls.fix, 0);
+});
+
+test("after 2 consecutive CI-fix attempts, autoreview defers to the author and sets needs-author", async () => {
+  const env = setup(
+    {
+      fix: [fix("n * 3"), fix("n * 4")],
+    },
+    {
+      seed: (store) => {
+        store.pr.labels = ["autofix"];
+        store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+      },
+    },
+  );
+
+  // Attempt 1 fixes CI and moves the PR head to the fixer's commit
+  const first = await env.run();
+  assert.equal(first.commits.length, 1);
+  env.store.pr.headSha = first.commits[0];
+  env.store.failedChecks = { [first.commits[0]]: [CI_FAILURE] };
+
+  // Attempt 2 tries once more
+  const second = await env.run();
+  assert.equal(second.commits.length, 1);
+  env.store.pr.headSha = second.commits[0];
+  env.store.failedChecks = { [second.commits[0]]: [CI_FAILURE] };
+
+  // Attempt 3 hits the 2-attempt cap and defers without calling the fixer
+  const third = await env.run();
+  assert.equal(env.calls.fix, 2);
+  assert.equal(third.commits.length, 0);
+  assert.equal(third.deferred, 1);
+  assert.ok(env.store.pr.labels.includes("needs-author"));
+
+  const deferrals = env.store.comments.filter((c) => readMarker(c.body)?.deferred === true);
+  assert.equal(deferrals.length, 1);
+  assert.match(deferrals[0].body, /2 consecutive autofix attempts/);
+
+  // An author commit pushed on top of origin/ferns resets the consecutive attempt cap
+  git(env.work, "checkout", "--quiet", "-B", "ferns", "origin/ferns");
+  writeFileSync(join(env.work, "a.ts"), FILE.replace("n * 2", "n * 5"));
+  git(env.work, "commit", "--quiet", "-am", "Author's change");
+  git(env.work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(env.work, "checkout", "--quiet", "--detach");
+  env.store.pr.headSha = git(env.work, "rev-parse", "HEAD");
+  env.store.diff = git(env.work, "diff", "main...HEAD");
+  env.store.failedChecks = { [env.store.pr.headSha]: [CI_FAILURE] };
+  env.agents.fix = async () => fix("n * 6")(env.work);
+  const fourth = await env.run();
+  assert.equal(fourth.stopped, undefined);
+  assert.equal(fourth.commits.length, 1);
+  assert.equal(fourth.deferred, 0);
+  assert.ok(!env.store.pr.labels.includes("needs-author"));
+});
+
+test("fixChecks: false disables CI-failure autofixing", async () => {
+  const env = setup(
+    {},
+    {
+      config: { fixChecks: false },
+      seed: (store) => {
+        store.pr.labels = ["autofix"];
+        store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+      },
+    },
+  );
+
+  const outcome = await env.run();
+  assert.ok(outcome.skipped);
+  assert.equal(env.calls.fix, 0);
+});
+
+test("autoreview alone (without autofix) ignores failing CI checks", async () => {
+  const env = setup(
+    {
+      review: [{ summary: "Fine.", findings: [] }],
+    },
+    {
+      seed: (store) => {
+        store.pr.labels = ["autoreview"];
+        store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+      },
+    },
+  );
+
+  const outcome = await env.run();
+  assert.equal(outcome.commits.length, 0);
+  assert.equal(env.calls.fix, 0);
+});
+
+test("a CI fix that fails local checks retries once, then discards and defers to the author", async () => {
+  const env = setup(
+    {
+      fix: [fix("n * 3"), fix("n * 4")],
+    },
+    {
+      config: { checks: ["false"] },
+      seed: (store) => {
+        store.pr.labels = ["autofix"];
+        store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+      },
+    },
+  );
+
+  const outcome = await env.run();
+  assert.equal(env.calls.fix, 2);
+  assert.equal(outcome.commits.length, 0);
+  assert.equal(outcome.deferred, 1);
+  assert.ok(env.store.pr.labels.includes("needs-author"));
+});
+
+test("a CI fix carrying a decision flags author-review", async () => {
+  const env = setup(
+    {
+      fix: [
+        (dir) => {
+          writeFileSync(join(dir, "a.ts"), FILE.replace("n * 2", "n * 4"));
+          return {
+            action: "fix",
+            body: "Updated grow() to match the test.",
+            commit: "Match expected multiplier",
+            decision: {
+              chose: "Changed grow() to multiply by 4.",
+              alternative: "Update the test expectation to 2 instead.",
+            },
+          };
+        },
+      ],
+    },
+    {
+      seed: (store) => {
+        store.pr.labels = ["autofix"];
+        store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+      },
+    },
+  );
+
+  const outcome = await env.run();
+  assert.equal(outcome.commits.length, 1);
+  assert.equal(outcome.decided, 1);
+  assert.ok(env.store.pr.labels.includes("author-review"));
+});

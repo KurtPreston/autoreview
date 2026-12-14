@@ -19,7 +19,7 @@ inputs:
     default: ${{ github.token }}
   pr:
     description: The pull request to deliberate.
-    default: ${{ github.event.pull_request.number }}
+    default: ${{ github.event.pull_request.number || github.event.check_suite.pull_requests[0].number }}
   heavy:
     description: Also run the config's heavyChecks, on a runner that can afford them.
     default: "false"

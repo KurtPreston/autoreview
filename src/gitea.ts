@@ -1,4 +1,12 @@
-import type { Comment, CommitStatus, Forge, NewComment, PullRequest, Thread } from "./forge.ts";
+import type {
+  Comment,
+  CommitStatus,
+  FailedCheck,
+  Forge,
+  NewComment,
+  PullRequest,
+  Thread,
+} from "./forge.ts";
 import { STATUS_CONTEXT, threadKey } from "./forge.ts";
 
 /** Where a repository lives on a Gitea server, and who is asking. */
@@ -50,6 +58,16 @@ interface RawComment {
 interface RawLabel {
   id: number;
   name: string;
+}
+interface RawCombinedStatus {
+  statuses:
+    | {
+        context: string;
+        status: string;
+        description: string;
+        target_url: string;
+      }[]
+    | null;
 }
 
 const PAGE = 50;
@@ -205,6 +223,27 @@ export class Gitea implements Forge {
       context: STATUS_CONTEXT,
       target_url: status.url,
     });
+  }
+
+  async failedChecks(sha: string): Promise<FailedCheck[]> {
+    const combined = await this.#json<RawCombinedStatus>(
+      "GET",
+      `${this.#repo}/commits/${sha}/status`,
+    );
+    const checks: FailedCheck[] = [];
+    for (const item of combined.statuses ?? []) {
+      if (item.context === STATUS_CONTEXT || item.context.toLowerCase() === "autoreview") {
+        continue;
+      }
+      if (item.status === "failure" || item.status === "error") {
+        checks.push({
+          name: item.context,
+          summary: item.description || undefined,
+          url: item.target_url || undefined,
+        });
+      }
+    }
+    return checks;
   }
 
   /** Create a repository label unless it exists. Used when enabling a repository. */

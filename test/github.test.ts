@@ -238,3 +238,92 @@ test("a commit status is set under autoreview's context, its description cut to 
     target_url: "u",
   });
 });
+
+test("failedChecks returns latest failing check runs with job logs and failing statuses, skipping autoreview", async () => {
+  const { forge } = stub({
+    "GET /repos/o/r/commits/abc/check-runs?per_page=100&page=1": {
+      check_runs: [
+        // Re-run passed: earlier failure must be ignored
+        { id: 1, name: "lint", status: "completed", conclusion: "failure" },
+        { id: 2, name: "lint", status: "completed", conclusion: "success" },
+        // Failing Actions job with log
+        {
+          id: 10,
+          name: "test",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://github.com/o/r/runs/10",
+          app: { slug: "github-actions" },
+          output: { title: "Tests failed", summary: "1 test failed", text: "fallback" },
+        },
+        // Failing non-Actions check uses output.text
+        {
+          id: 11,
+          name: "typecheck",
+          status: "completed",
+          conclusion: "timed_out",
+          output: { summary: "Timed out", text: "tsc hung" },
+        },
+        // Autoreview's own job is excluded
+        { id: 12, name: "autoreview", status: "completed", conclusion: "failure" },
+      ],
+    },
+    "GET /repos/o/r/actions/jobs/10/logs": "\u001b[31mFAIL\u001b[0m a.test.ts: expected 4, got 2",
+    "GET /repos/o/r/commits/abc/status": {
+      statuses: [
+        { context: "autoreview/deliberation", state: "error", description: "bad", target_url: "" },
+        { context: "test", state: "failure", description: "dup", target_url: "" },
+        {
+          context: "ci/build",
+          state: "failure",
+          description: "Build broke",
+          target_url: "https://ci.example/1",
+        },
+        { context: "ci/ok", state: "success", description: "ok", target_url: "" },
+      ],
+    },
+  });
+
+  const failed = await forge.failedChecks("abc");
+  assert.deepEqual(failed, [
+    {
+      name: "test",
+      summary: "Tests failed\n\n1 test failed",
+      output: "FAIL a.test.ts: expected 4, got 2",
+      url: "https://github.com/o/r/runs/10",
+    },
+    {
+      name: "typecheck",
+      summary: "Timed out",
+      output: "tsc hung",
+      url: undefined,
+    },
+    {
+      name: "ci/build",
+      summary: "Build broke",
+      url: "https://ci.example/1",
+    },
+  ]);
+});
+
+test("failedChecks falls back to check output text when job logs can't be read", async () => {
+  const { forge } = stub({
+    "GET /repos/o/r/commits/abc/check-runs?per_page=100&page=1": {
+      check_runs: [
+        {
+          id: 10,
+          name: "test",
+          status: "completed",
+          conclusion: "failure",
+          app: { slug: "github-actions" },
+          output: { text: "summary output" },
+        },
+      ],
+    },
+    "GET /repos/o/r/actions/jobs/10/logs": new Response("forbidden", { status: 403 }),
+    "GET /repos/o/r/commits/abc/status": { statuses: [] },
+  });
+  const failed = await forge.failedChecks("abc");
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].output, "summary output");
+});

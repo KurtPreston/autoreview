@@ -96,3 +96,9 @@ test("workflows to start after a fix are listed by file name", () => {
   assert.deepEqual(parseConfig({ dispatch: ["checks.yml"] }).dispatch, ["checks.yml"]);
   assert.throws(() => parseConfig({ dispatch: "checks.yml" }), ConfigError);
 });
+
+test("fixChecks defaults to true and can be disabled", () => {
+  assert.equal(DEFAULTS.fixChecks, true);
+  assert.equal(parseConfig({ fixChecks: false }).fixChecks, false);
+  assert.throws(() => parseConfig({ fixChecks: "yes" }), ConfigError);
+});
