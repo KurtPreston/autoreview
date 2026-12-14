@@ -11,18 +11,17 @@ on:
 
 # One run per pull request at a time; a newer one waits rather than cancelling
 concurrency:
-  group: autoreview-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  group: autoreview-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   autoreview:
-    # On workflow_run, the tool checks labels and skips pull requests without autofix
+    # Gitea's workflow_run names no pull request, so the action finds the one the failed run
+    # tested; the tool then checks labels and skips pull requests without autofix
     if: >-
       (github.event_name == 'workflow_run' &&
         github.event.workflow_run.conclusion == 'failure' &&
-        github.event.workflow.name != 'Autoreview' &&
-        (github.event.pull_request.number != null ||
-          github.event.workflow_run.pull_requests[0] != null)) ||
+        github.event.workflow.name != 'Autoreview') ||
       (contains(github.event.pull_request.labels.*.name, 'autoreview') ||
         contains(github.event.pull_request.labels.*.name, 'autofix'))
     runs-on: {{runsOn}}

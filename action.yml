@@ -72,7 +72,17 @@ runs:
         rm -rf "$tool" && mkdir -p "$tool"
         cp -R "$GITHUB_ACTION_PATH/src" "$GITHUB_ACTION_PATH/prompts" "$GITHUB_ACTION_PATH/package.json" "$tool/"
 
-        args=(run --pr "$PR" --checkout "$GITHUB_WORKSPACE")
+        # Gitea's workflow_run names no pull request; find the one the failed run tested
+        pr="$PR"
+        if [[ -z "$pr" && "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
+          pr="$(node --use-system-ca "$tool/src/workflowrun.ts")"
+          if [[ -z "$pr" ]]; then
+            echo "autoreview: the failed workflow ran for no open pull request"
+            exit 0
+          fi
+        fi
+
+        args=(run --pr "$pr" --checkout "$GITHUB_WORKSPACE")
         if [[ "$HEAVY" == "true" ]]; then args+=(--heavy); fi
         # exec, so the runner's cancellation signals reach node rather than stopping only bash
         exec node --use-system-ca "$tool/src/autoreview.ts" "${args[@]}"

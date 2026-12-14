@@ -133,6 +133,12 @@ export class Gitea implements Forge {
     };
   }
 
+  /** The open pull request whose head is this commit, if any. */
+  async openPullRequestAt(sha: string): Promise<number | undefined> {
+    const pulls = await this.#pages<RawPull>(`${this.#repo}/pulls`);
+    return pulls.find((pull) => pull.head.sha === sha)?.number;
+  }
+
   async diff(number: number): Promise<string> {
     const response = await this.#request("GET", `${this.#repo}/pulls/${number}.diff`);
     return response.text();
