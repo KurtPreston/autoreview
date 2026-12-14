@@ -31,10 +31,11 @@ jobs:
   autoreview:
     needs: pr
     # always(), since the job above is skipped on pull request events; on workflow_run the tool
-    # then checks labels and skips pull requests without autofix
+    # then checks labels and skips pull requests without autofix. Check needs.pr.result too, since
+    # Gitea leaves a skipped job's output as its literal ${{ ... }} expression rather than empty.
     if: >-
       always() &&
-        (needs.pr.outputs.number != '' ||
+        ((needs.pr.result == 'success' && needs.pr.outputs.number != '') ||
           contains(github.event.pull_request.labels.*.name, 'autoreview') ||
           contains(github.event.pull_request.labels.*.name, 'autofix'))
     # One run per pull request at a time, whatever started it; a newer one waits rather than cancelling
