@@ -266,8 +266,11 @@ export class Gitea implements Forge {
     );
     for (const item of combined.statuses ?? []) {
       const url = item.target_url || undefined;
-      const runUrl = actionsRunUrl(url);
-      if (isOwnCheck(item.context, url) || (runUrl !== undefined && coveredRuns.has(runUrl))) {
+      const runUrl = actionsRunUrl(url, this.options.url);
+      if (
+        isOwnCheck(item.context, url, this.options.url) ||
+        (runUrl !== undefined && coveredRuns.has(runUrl))
+      ) {
         continue;
       }
       if (item.status === "failure" || item.status === "error") {
@@ -302,7 +305,7 @@ export class Gitea implements Forge {
       await this.#check("GET", `${this.#repo}/actions/runs`, response);
       const batch = ((await response.json()) as WorkflowRunPage).workflow_runs ?? [];
       for (const run of batch) {
-        const runUrl = actionsRunUrl(run.html_url);
+        const runUrl = actionsRunUrl(run.html_url, this.options.url);
         if (runUrl !== undefined) {
           coveredRuns.add(runUrl);
         }
@@ -327,7 +330,7 @@ export class Gitea implements Forge {
       }
       const jobs = await this.#runJobs(run.id);
       for (const job of jobs) {
-        if (isOwnCheck(job.name, job.html_url)) {
+        if (isOwnCheck(job.name, job.html_url, this.options.url)) {
           continue;
         }
         if (!isFailed(job.status, job.conclusion)) {
@@ -475,18 +478,30 @@ function isOwnRun(run: RawWorkflowRun): boolean {
 }
 
 /** Whether a job or commit status belongs to autoreview itself. */
-function isOwnCheck(name: string, url: string | undefined): boolean {
+function isOwnCheck(name: string, url: string | undefined, server: string): boolean {
   if (name === STATUS_CONTEXT || name.toLowerCase() === "autoreview") {
     return true;
   }
   // Gitea Actions URLs carry the run number, while GITHUB_RUN_ID is the API's run ID
   const runNumber = process.env.GITHUB_RUN_NUMBER;
-  return Boolean(runNumber && actionsRunUrl(url)?.endsWith(`/actions/runs/${runNumber}`));
+  return Boolean(runNumber && actionsRunUrl(url, server)?.endsWith(`/actions/runs/${runNumber}`));
 }
 
-/** The URL of the Gitea Actions run a URL points to, without any job or query suffix. */
-function actionsRunUrl(url: string | undefined): string | undefined {
-  const match = url ? /^(.*\/actions\/runs\/\d+)(?:[/?#]|$)/.exec(url) : null;
+/**
+ * The absolute URL of the Gitea Actions run a URL points to, without any job or query suffix.
+ * Relative URLs, which Gitea writes in commit statuses, are resolved against the server.
+ */
+function actionsRunUrl(url: string | undefined, server: string): string | undefined {
+  if (!url) {
+    return undefined;
+  }
+  let absolute: string;
+  try {
+    absolute = new URL(url, server).href;
+  } catch {
+    return undefined;
+  }
+  const match = /^(.*\/actions\/runs\/\d+)(?:[/?#]|$)/.exec(absolute);
   return match ? match[1] : undefined;
 }
 

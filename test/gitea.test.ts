@@ -270,18 +270,18 @@ test("failedChecks returns latest failing Actions jobs with stripped logs and de
           description: "failed",
           target_url: "https://g.example/o/r/actions/runs/3/jobs/1",
         },
-        // Covered by the superseded lint run and by autoreview's own run
+        // Covered by the superseded lint run and by autoreview's own run, with relative URLs
         {
           context: "Lint / lint (pull_request)",
           status: "failure",
           description: "failed",
-          target_url: "https://g.example/o/r/actions/runs/1/jobs/0",
+          target_url: "/o/r/actions/runs/1/jobs/0",
         },
         {
           context: "Autoreview / review (pull_request)",
           status: "failure",
           description: "failed",
-          target_url: "https://g.example/o/r/actions/runs/4/jobs/0",
+          target_url: "/o/r/actions/runs/4/jobs/0",
         },
         // Run 30 is NOT run 3 (prefix must not falsely match)
         {
