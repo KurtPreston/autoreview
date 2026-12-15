@@ -70,6 +70,28 @@ test("a disagreement defers after the exchange cap, and labels the pull request"
   assert.ok(store.pr.labels.includes("needs-author"));
 });
 
+test("a thread keeps its fixer session when its line moves between rounds", async () => {
+  // Both threads move down a line after the first round, so one takes the other's old key
+  const shift = (): Answer => {
+    for (const thread of store.threads) {
+      thread.line += 1;
+      thread.key = `a.ts:+${thread.line}`;
+    }
+    return reply();
+  };
+  const { store, sessions, run } = setup({
+    review: [{ summary: "Two problems.", findings: [{ ...finding, line: 1 }, finding] }],
+    fix: [reply, shift, reply, reply],
+    verify: [verdict("follow-up"), verdict("resolved")],
+  });
+  await run();
+  assert.equal(sessions.length, 4);
+  assert.equal(sessions[0], sessions[2]);
+  assert.equal(sessions[1], sessions[3]);
+  assert.notEqual(sessions[0], sessions[1]);
+  assert.ok(!sessions.includes("ci"));
+});
+
 test("a fix that keeps failing the checks is dropped and deferred with the output", async () => {
   const { store, work, calls, run } = setup(
     {
