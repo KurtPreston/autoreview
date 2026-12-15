@@ -13,7 +13,9 @@ import {
   type AgentCall,
   agentEnv,
 } from "../src/agent.ts";
+import { copilotAgents } from "../src/agents.ts";
 import { DEFAULTS } from "../src/config.ts";
+import { Checkout } from "../src/git.ts";
 import { validateAnswer, type Answer } from "../src/schemas.ts";
 
 const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
@@ -71,7 +73,7 @@ test("a valid answer comes back typed, and the call is counted", async () => {
   ]);
 });
 
-test("an invalid answer is retried once with the problem, then accepted", async () => {
+test("an invalid answer is retried once in the same session with only the problem", async () => {
   const { log } = await fake([
     { stdout: '{"action":"maybe"}' },
     { stdout: JSON.stringify(answer) },
@@ -79,6 +81,38 @@ test("an invalid answer is retried once with the problem, then accepted", async 
   assert.deepEqual(await runAgent(call(), {}), answer);
   const calls = await log();
   assert.match(calls[1].task, /\$\.action must be one of fix, reply, defer/);
+  assert.doesNotMatch(calls[1].task, /Do the thing\./);
+  const id = (args: string[]) => args[args.indexOf("--session-id") + 1];
+  assert.match(id(calls[0].args), /^[0-9a-f-]{36}$/);
+  assert.equal(id(calls[1].args), id(calls[0].args));
+});
+
+test("copilotAgents reuses one session per role across calls", async () => {
+  const { log } = await fake([
+    { stdout: JSON.stringify({ summary: "ok", findings: [] }) },
+    {
+      stdout: JSON.stringify({
+        threads: [{ key: "a.ts:+1", verdict: "resolved", body: "ok" }],
+        findings: [],
+      }),
+    },
+    { stdout: JSON.stringify(answer) },
+    { stdout: JSON.stringify(answer) },
+  ]);
+  const agents = copilotAgents({
+    config: DEFAULTS,
+    checkout: new Checkout(tmpdir()),
+    usage: {},
+  });
+  await agents.review("review");
+  await agents.verify("verify", ["a.ts:+1"]);
+  await agents.fix("fix a");
+  await agents.fix("fix b");
+
+  const ids = (await log()).map(({ args }) => args[args.indexOf("--session-id") + 1]);
+  assert.equal(ids[0], ids[1], "review and verify share the reviewer session");
+  assert.equal(ids[2], ids[3], "fixer calls share the fixer session");
+  assert.notEqual(ids[0], ids[2], "reviewer and fixer have distinct sessions");
 });
 
 test("each call logs when it starts, retries, and how it ended", async () => {

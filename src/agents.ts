@@ -1,4 +1,5 @@
 /** Agents backed by the Copilot CLI. */
+import { randomUUID } from "node:crypto";
 import { fixerPermissions, reviewerPermissions, runAgent } from "./agent.ts";
 import type { Agents, Deliberation } from "./loop.ts";
 import {
@@ -24,6 +25,11 @@ export function copilotAgents({
     log,
     signal,
   };
+
+  // Reuse one session per role across the run so follow-up turns and retries keep their context
+  const reviewerSession = randomUUID();
+  const fixerSession = randomUUID();
+
   return {
     review: (task) =>
       runAgent(
@@ -32,6 +38,7 @@ export function copilotAgents({
           name: "reviewer",
           role: config.reviewer,
           task,
+          sessionId: reviewerSession,
           validate: validateReview,
           permissions: reviewerPermissions(),
         },
@@ -44,6 +51,7 @@ export function copilotAgents({
           name: "fixer",
           role: config.fixer,
           task,
+          sessionId: fixerSession,
           validate: validateAnswer,
           permissions: fixerPermissions(deny),
         },
@@ -56,6 +64,7 @@ export function copilotAgents({
           name: "verifier",
           role: config.reviewer,
           task,
+          sessionId: reviewerSession,
           validate: (value) => covering(validateVerification(value), keys),
           permissions: reviewerPermissions(),
         },

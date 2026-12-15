@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +26,8 @@ export interface AgentCall<T> {
   validate: Validator<T>;
   permissions: Permissions;
   timeoutMs: number;
+  /** Copilot CLI session UUID to create or resume; a fresh UUID is created when omitted. */
+  sessionId?: string;
   /** Progress lines, such as for the Actions log. */
   log?: (message: string) => void;
   /** Stops the CLI when aborted, as when the job is cancelled. */
@@ -104,6 +107,9 @@ export function copilotArgs(call: AgentCall<unknown>, taskFile: string, runDir: 
     "--add-dir",
     runDir,
   );
+  if (call.sessionId) {
+    args.push("--session-id", call.sessionId);
+  }
 
   // Tool permissions: denials win over allowances
   if (call.permissions.allowAll) {
@@ -125,8 +131,9 @@ export function copilotArgs(call: AgentCall<unknown>, taskFile: string, runDir: 
 export async function runAgent<T>(call: AgentCall<T>, usage: Usage): Promise<T> {
   const bin = process.env.AUTOREVIEW_COPILOT ?? "copilot";
   const runDir = await mkdtemp(join(tmpdir(), `autoreview-${call.name}-`));
+  const sessionId = call.sessionId ?? randomUUID();
 
-  // First attempt, then one retry quoting the problem
+  // First attempt, then one retry in the same session quoting the problem
   let task = call.task;
   for (let attempt = 1; ; attempt++) {
     call.signal?.throwIfAborted();
@@ -134,7 +141,7 @@ export async function runAgent<T>(call: AgentCall<T>, usage: Usage): Promise<T> 
     await writeFile(taskFile, task);
     usage[call.role.model] = (usage[call.role.model] ?? 0) + 1;
     const output = await logged(call, attempt, () =>
-      run(bin, copilotArgs(call, taskFile, runDir), call),
+      run(bin, copilotArgs({ ...call, sessionId }, taskFile, runDir), call),
     );
     await writeFile(join(runDir, `answer-${attempt}.txt`), output);
     try {
@@ -148,7 +155,7 @@ export async function runAgent<T>(call: AgentCall<T>, usage: Usage): Promise<T> 
         );
       }
       call.log?.(`${call.name}: invalid answer (${error.message}); retrying`);
-      task = retryTask(call.task, output, error.message);
+      task = retryTask(output, error.message);
     }
   }
 }
@@ -191,10 +198,9 @@ export function elapsed(since: number, now = Date.now()): string {
   return minutes > 0 ? `${minutes}m ${rest}s` : `${rest}s`;
 }
 
-/** The task again, with the rejected answer and why it was rejected. */
-function retryTask(task: string, answer: string, problem: string): string {
+/** The rejection note for a retry in the same session. */
+function retryTask(answer: string, problem: string): string {
   return [
-    task,
     "## Your previous answer was rejected",
     `Problem: ${problem}`,
     "Any file changes you made are still in place; don't redo them. Answer again with only the JSON object.",
