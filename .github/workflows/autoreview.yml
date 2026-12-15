@@ -12,6 +12,10 @@ on:
   # A CI check suite failed; wake up so autofix can repair failing checks
   check_suite:
     types: [completed]
+  # A GitHub Actions CI workflow failed; GitHub suppresses check_suite for its own workflows
+  workflow_run:
+    workflows: ["Checks"]
+    types: [completed]
 
 # Push fixes, post reviews, labels and statuses, read checks, start checks after a fix, and call the Copilot CLI
 permissions:
@@ -25,16 +29,19 @@ permissions:
 
 # One run per pull request at a time; a newer one waits rather than cancelling
 concurrency:
-  group: autoreview-${{ github.event.pull_request.number || github.event.check_suite.pull_requests[0].number || github.run_id }}
+  group: autoreview-${{ github.event.pull_request.number || github.event.check_suite.pull_requests[0].number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   autoreview:
-    # Skip forks, whose heads the workflow's token can't push to; on check_suite, the tool checks labels and forks
+    # Skip forks, whose heads the workflow's token can't push to; on check_suite/workflow_run, the tool checks labels and forks
     if: >-
       (github.event_name == 'check_suite' &&
         github.event.check_suite.conclusion == 'failure' &&
         github.event.check_suite.pull_requests[0] != null) ||
+      (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'failure' &&
+        github.event.workflow_run.pull_requests[0] != null) ||
       ((contains(github.event.pull_request.labels.*.name, 'autoreview') ||
         contains(github.event.pull_request.labels.*.name, 'autofix')) &&
         github.event.pull_request.head.repo.full_name == github.repository)

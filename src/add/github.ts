@@ -46,6 +46,15 @@ export async function addGitHub(remote: Remote, options: AddOptions): Promise<vo
     log(`copied the action to ${VENDORED}; rerun with --vendor to update it`);
   }
 
+  // Inspect the project's pull request workflows for workflow_run triggers and post-fix dispatch
+  const { dispatch, workflows } = await inspectPrWorkflows(repo, log);
+  const workflowRun = workflows.length
+    ? `  # A GitHub Actions CI workflow failed; GitHub suppresses check_suite for its own workflows\n` +
+      `  workflow_run:\n` +
+      `    workflows: [${workflows.map((name) => JSON.stringify(name)).join(", ")}]\n` +
+      `    types: [completed]\n`
+    : "";
+
   // The workflow, with the project's setup when it uses npm
   const npm = existsSync(join(repo, "package-lock.json"));
   await writeNew(
@@ -53,6 +62,7 @@ export async function addGitHub(remote: Remote, options: AddOptions): Promise<vo
     fill(await template("github.yml"), {
       runsOn: options.runsOn,
       uses,
+      workflowRun,
       setup: npm ? await template("npm-setup.yml") : "",
       setupActions: setupSteps(options.setupActions ?? []),
     }),
@@ -60,7 +70,6 @@ export async function addGitHub(remote: Remote, options: AddOptions): Promise<vo
   );
 
   // The config, when there are checks to guess or workflows to start after a fix
-  const dispatch = await guessDispatch(repo, log);
   await writeConfig(repo, { ...(await guessConfig(repo)), ...nonEmpty({ dispatch }) }, log);
 
   // Labels; the workflow's token posts, so there are no bots or secrets to set up
@@ -84,20 +93,43 @@ export async function addGitHub(remote: Remote, options: AddOptions): Promise<vo
  * a fix (its pushes start none). Says which can't, since they won't see fixes.
  */
 export async function guessDispatch(repo: string, log: AddOptions["log"]): Promise<string[]> {
+  return (await inspectPrWorkflows(repo, log)).dispatch;
+}
+
+/**
+ * Inspect pull request workflows for their display names (for workflow_run triggers) and
+ * whether they accept workflow_dispatch (so autoreview can re-run them after pushing a fix).
+ */
+async function inspectPrWorkflows(
+  repo: string,
+  log: AddOptions["log"],
+): Promise<{ dispatch: string[]; workflows: string[] }> {
   let files: string[];
   try {
     files = await readdir(join(repo, WORKFLOWS));
   } catch {
-    return [];
+    return { dispatch: [], workflows: [] };
   }
 
   // Sort the project's pull request workflows by whether they take workflow_dispatch
   const dispatch: string[] = [];
   const missing: string[] = [];
+  const workflows: string[] = [];
   for (const file of files.filter((name) => /\.ya?ml$/.test(name)).sort()) {
     const text = await readFile(join(repo, WORKFLOWS, file), "utf8");
     if (file === "autoreview.yml" || !/\bpull_request\b/.test(text)) {
       continue;
+    }
+    const nameMatch =
+      /^name:\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s#][^\r\n#]*?))\s*(?:#.*)?$/m.exec(text);
+    const workflowName = (
+      nameMatch?.[1] ??
+      nameMatch?.[2] ??
+      nameMatch?.[3] ??
+      `${WORKFLOWS}/${file}`
+    ).trim();
+    if (!workflows.includes(workflowName)) {
+      workflows.push(workflowName);
     }
     (/\bworkflow_dispatch\b/.test(text) ? dispatch : missing).push(file);
   }
@@ -107,5 +139,5 @@ export async function guessDispatch(repo: string, log: AddOptions["log"]): Promi
         `and list them in ${CONFIG_FILE}'s dispatch`,
     );
   }
-  return dispatch;
+  return { dispatch, workflows };
 }
