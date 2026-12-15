@@ -80,9 +80,9 @@ export async function fixCi(run: Run, pr: PullRequest, outcome: Outcome): Promis
     checks: checksList(runnable(run, sets)),
     failures: formatFailures(failed),
   });
-  let answer = await run.agents.fix(task, { deny, session: "ci" });
+  let answer = await run.agents.fix(task, deny);
   if (answer.action === "fix") {
-    answer = await checked(run, { answer, deny, session: "ci" });
+    answer = await checked(run, { answer, deny });
   } else {
     await run.checkout.discard();
   }

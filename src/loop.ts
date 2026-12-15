@@ -21,19 +21,11 @@ export { copilotAgents, covering } from "./agents.ts";
 export { status, type Status } from "./status.ts";
 export { describe } from "./threads.ts";
 
-/** Options for a fixer call. */
-export interface FixOptions {
-  /** Shell commands the fixer may not run, such as heavy checks. */
-  deny?: string[];
-  /** Logical session key so retries and follow-ups on the same work resume one session. */
-  session?: string;
-}
-
 /** The three judgements a deliberation asks for, whoever makes them. */
 export interface Agents {
   review(task: string): Promise<Review>;
   /** May edit files in the checkout, but not run the `deny` commands. */
-  fix(task: string, options?: FixOptions): Promise<Answer>;
+  fix(task: string, deny?: string[]): Promise<Answer>;
   /** Must give a verdict for every key. */
   verify(task: string, keys: string[]): Promise<Verification>;
 }

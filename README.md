@@ -15,7 +15,7 @@ Both agents run through the Copilot CLI. Each has its own label, and a run start
 
 ## How it works
 
-A deterministic loop (`src/loop.ts`) does all the git and forge work, through a `Forge` interface (`src/forge.ts`) with GitHub and Gitea implementations. Each agent call is one `copilot -p` run that answers with a JSON verdict, which is checked against a schema (`src/schemas.ts`) and retried once if invalid. Within a run, the reviewer reuses one CLI session across review, recheck and verify turns, and the fixer reuses one per thread (and across retries) so each keeps its context. Agents never post, push or resolve anything themselves.
+A deterministic loop (`src/loop.ts`) does all the git and forge work, through a `Forge` interface (`src/forge.ts`) with GitHub and Gitea implementations. Each agent call is one `copilot -p` run that answers with a JSON verdict, which is checked against a schema (`src/schemas.ts`) and retried once if invalid. Within a run, each role reuses one CLI session across turns and retries so it keeps its context. Agents never post, push or resolve anything themselves.
 
 Each step runs only when its role's label is on.
 

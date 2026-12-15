@@ -42,11 +42,9 @@ export async function fixRound(
       thread: describe(thread),
       excerpt: await run.checkout.excerpt(thread.path, thread.line),
     });
-    // Key the session by the forge's ID, which survives lines moving, unlike the thread's key
-    const session = `thread:${thread.id}`;
-    let answer = await run.agents.fix(task, { deny, session });
+    let answer = await run.agents.fix(task, deny);
     if (answer.action === "fix") {
-      answer = await checked(run, { answer, deny, session });
+      answer = await checked(run, { answer, deny });
     } else {
       await run.checkout.discard();
     }
@@ -84,7 +82,7 @@ export async function fixRound(
  */
 export async function checked(
   run: Run,
-  { answer, deny, session }: { answer: Answer; deny: string[]; session?: string },
+  { answer, deny }: { answer: Answer; deny: string[] },
 ): Promise<Answer> {
   let failure = await failingCheck(run);
   if (!failure) {
@@ -101,7 +99,7 @@ export async function checked(
       failure,
       "```",
     ].join("\n\n"),
-    { deny, session },
+    deny,
   );
   if (retry.action === "fix") {
     failure = await failingCheck(run);

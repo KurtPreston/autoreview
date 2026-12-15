@@ -26,21 +26,9 @@ export function copilotAgents({
     signal,
   };
 
-  // Reuse one reviewer session across review, recheck and verify turns, and one fixer session
-  // per logical key (such as a thread) so retries and follow-up rounds keep their context
+  // Reuse one session per role across the run so follow-up turns and retries keep their context
   const reviewerSession = randomUUID();
-  const fixerSessions = new Map<string, string>();
-  const fixerSession = (key: string | undefined): string | undefined => {
-    if (!key) {
-      return undefined;
-    }
-    let id = fixerSessions.get(key);
-    if (!id) {
-      id = randomUUID();
-      fixerSessions.set(key, id);
-    }
-    return id;
-  };
+  const fixerSession = randomUUID();
 
   return {
     review: (task) =>
@@ -56,14 +44,14 @@ export function copilotAgents({
         },
         usage,
       ),
-    fix: (task, { deny, session } = {}) =>
+    fix: (task, deny) =>
       runAgent(
         {
           ...base,
           name: "fixer",
           role: config.fixer,
           task,
-          sessionId: fixerSession(session),
+          sessionId: fixerSession,
           validate: validateAnswer,
           permissions: fixerPermissions(deny),
         },
