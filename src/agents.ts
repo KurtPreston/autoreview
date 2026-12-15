@@ -1,4 +1,5 @@
 /** Agents backed by the Copilot CLI. */
+import { randomUUID } from "node:crypto";
 import { fixerPermissions, reviewerPermissions, runAgent } from "./agent.ts";
 import type { Agents, Deliberation } from "./loop.ts";
 import {
@@ -24,6 +25,23 @@ export function copilotAgents({
     log,
     signal,
   };
+
+  // Reuse one reviewer session across review, recheck and verify turns, and one fixer session
+  // per logical key (such as a thread) so retries and follow-up rounds keep their context
+  const reviewerSession = randomUUID();
+  const fixerSessions = new Map<string, string>();
+  const fixerSession = (key: string | undefined): string | undefined => {
+    if (!key) {
+      return undefined;
+    }
+    let id = fixerSessions.get(key);
+    if (!id) {
+      id = randomUUID();
+      fixerSessions.set(key, id);
+    }
+    return id;
+  };
+
   return {
     review: (task) =>
       runAgent(
@@ -32,18 +50,20 @@ export function copilotAgents({
           name: "reviewer",
           role: config.reviewer,
           task,
+          sessionId: reviewerSession,
           validate: validateReview,
           permissions: reviewerPermissions(),
         },
         usage,
       ),
-    fix: (task, deny) =>
+    fix: (task, { deny, session } = {}) =>
       runAgent(
         {
           ...base,
           name: "fixer",
           role: config.fixer,
           task,
+          sessionId: fixerSession(session),
           validate: validateAnswer,
           permissions: fixerPermissions(deny),
         },
@@ -56,6 +76,7 @@ export function copilotAgents({
           name: "verifier",
           role: config.reviewer,
           task,
+          sessionId: reviewerSession,
           validate: (value) => covering(validateVerification(value), keys),
           permissions: reviewerPermissions(),
         },

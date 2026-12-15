@@ -111,7 +111,7 @@ export function setup(
       reviews.push(task);
       return script.review?.[calls.review++] ?? { summary: "Looks fine.", findings: [] };
     },
-    fix: async (task, deny = []) => {
+    fix: async (task, { deny = [] } = {}) => {
       denied.push(deny);
       const step = script.fix?.[calls.fix++];
       assert.ok(step, "unexpected fixer call");

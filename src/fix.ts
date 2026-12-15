@@ -42,9 +42,9 @@ export async function fixRound(
       thread: describe(thread),
       excerpt: await run.checkout.excerpt(thread.path, thread.line),
     });
-    let answer = await run.agents.fix(task, deny);
+    let answer = await run.agents.fix(task, { deny, session: thread.key });
     if (answer.action === "fix") {
-      answer = await checked(run, { task, answer, deny });
+      answer = await checked(run, { answer, deny, session: thread.key });
     } else {
       await run.checkout.discard();
     }
@@ -77,23 +77,29 @@ export async function fixRound(
 }
 
 /**
- * Run the checks on a fix; a failing fix gets one more try, then is dropped and deferred. The
- * retry may not run the `deny` commands either.
+ * Run the checks on a fix; a failing fix gets one more try in the same session, then is
+ * dropped and deferred. The retry may not run the `deny` commands either.
  */
 export async function checked(
   run: Run,
-  { task, answer, deny }: { task: string; answer: Answer; deny: string[] },
+  { answer, deny, session }: { answer: Answer; deny: string[]; session?: string },
 ): Promise<Answer> {
   let failure = await failingCheck(run);
   if (!failure) {
     return answer;
   }
 
-  // Retry with the failure in hand
+  // Retry in the same session with the failure in hand
   run.log("a fix failed the checks; retrying");
   const retry = await run.agents.fix(
-    `${task}\n\n## Your fix failed the checks\n\nYour changes are still in place. Fix what the checks report, or answer \`defer\`.\n\n\`\`\`\n${failure}\n\`\`\``,
-    deny,
+    [
+      "## Your fix failed the checks",
+      "Your changes are still in place. Fix what the checks report, or answer `defer`. Answer with only the JSON object.",
+      "```",
+      failure,
+      "```",
+    ].join("\n\n"),
+    { deny, session },
   );
   if (retry.action === "fix") {
     failure = await failingCheck(run);
