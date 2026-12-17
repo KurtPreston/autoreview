@@ -59,7 +59,7 @@ test("a valid answer comes back typed, and the call is counted", async () => {
   ]);
   const usage = {};
   assert.deepEqual(await runAgent(call(), usage), answer);
-  assert.deepEqual(usage, { "claude-opus-5.5": 1 });
+  assert.deepEqual(usage, { "gemini-4-neon": 1 });
 
   // The prompt points at a task file holding the instructions
   const [{ args, task }] = await log();
@@ -67,7 +67,7 @@ test("a valid answer comes back typed, and the call is counted", async () => {
   assert.equal(task, "Do the thing.");
   assert.deepEqual(args.slice(args.indexOf("--model"), args.indexOf("--model") + 4), [
     "--model",
-    "claude-opus-5.5",
+    "gemini-4-neon",
     "--reasoning-effort",
     "high",
   ]);
@@ -109,7 +109,12 @@ test("copilotAgents reuses one session per role across calls", async () => {
   await agents.fix("fix a");
   await agents.fix("fix b");
 
-  const ids = (await log()).map(({ args }) => args[args.indexOf("--session-id") + 1]);
+  const calls = await log();
+  assert.deepEqual(
+    calls.map(({ args }) => args[args.indexOf("--model") + 1]),
+    ["gpt-6.3-astra", "gpt-6.3-astra", "gemini-4-neon", "gemini-4-neon"],
+  );
+  const ids = calls.map(({ args }) => args[args.indexOf("--session-id") + 1]);
   assert.equal(ids[0], ids[1], "review and verify share the reviewer session");
   assert.equal(ids[2], ids[3], "fixer calls share the fixer session");
   assert.notEqual(ids[0], ids[2], "reviewer and fixer have distinct sessions");
@@ -121,16 +126,16 @@ test("each call logs when it starts, retries, and how it ended", async () => {
   const lines: string[] = [];
   await runAgent(call({ log: (line) => lines.push(line) }), {});
   assert.equal(lines.length, 5);
-  assert.equal(lines[0], "fixer (claude-opus-5.5, high) started");
-  assert.match(lines[1], /^fixer \(claude-opus-5\.5, high\) answered in \d+s$/);
+  assert.equal(lines[0], "fixer (gemini-4-neon, high) started");
+  assert.match(lines[1], /^fixer \(gemini-4-neon, high\) answered in \d+s$/);
   assert.match(lines[2], /^fixer: invalid answer \(.*\); retrying$/);
-  assert.equal(lines[3], "fixer (claude-opus-5.5, high) started, retry");
+  assert.equal(lines[3], "fixer (gemini-4-neon, high) started, retry");
 
   // A failed run says so
   await fake([{ stdout: "Authentication failed", exit: 1 }]);
   lines.length = 0;
   await assert.rejects(runAgent(call({ log: (line) => lines.push(line) }), {}));
-  assert.match(lines[1], /^fixer \(claude-opus-5\.5, high\) failed after \d+s$/);
+  assert.match(lines[1], /^fixer \(gemini-4-neon, high\) failed after \d+s$/);
 });
 
 test("elapsed time reads as seconds, then minutes and seconds", () => {
