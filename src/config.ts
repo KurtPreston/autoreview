@@ -59,8 +59,8 @@ export interface Config {
 export const CONFIG_FILE = ".autoreview.json";
 
 export const DEFAULTS: Config = {
-  reviewer: { model: "gpt-6-astra", effort: "high" },
-  fixer: { model: "claude-opus-5.5", effort: "high" },
+  reviewer: { model: "gpt-6.3-astra", effort: "high" },
+  fixer: { model: "gemini-4-neon", effort: "high" },
   checks: [],
   heavyChecks: [],
   visual: false,
