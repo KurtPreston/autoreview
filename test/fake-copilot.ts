@@ -9,10 +9,16 @@ import assert from "node:assert/strict";
 if (process.argv[2] === "--version") {
   process.exit(0);
 }
+if (process.argv[2] === "--check") {
+  assert.equal(process.env.COPILOT_GITHUB_TOKEN, undefined);
+  const expected = readFileSync("value", "utf8");
+  assert.ok(readFileSync("../a.ts", "utf8").includes(expected));
+  process.exit(0);
+}
 if (process.env.FAKE_COPILOT === "/tmp/autoreview/steps.json") {
   assert.equal(process.env.COPILOT_GITHUB_TOKEN, "synthetic-copilot");
   assert.equal(process.env.GITHUB_TOKEN, undefined);
-  assert.equal(process.env.COPILOT_HOME, "/tmp/autoreview/home");
+  assert.equal(process.env.COPILOT_HOME, "/tmp/autoreview-home");
 }
 
 interface Step {

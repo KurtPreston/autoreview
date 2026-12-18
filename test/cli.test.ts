@@ -28,6 +28,7 @@ interface Write {
 async function pullRequest(
   config: object,
   pr: object = {},
+  files: Record<string, string> = {},
 ): Promise<{
   url: string;
   origin: string;
@@ -35,6 +36,9 @@ async function pullRequest(
   writes: Write[];
 }> {
   const { origin, work } = repository();
+  for (const [file, contents] of Object.entries(files)) {
+    writeFileSync(join(work, file), contents);
+  }
   writeFileSync(join(work, ".autoreview.json"), JSON.stringify(config));
   git(work, "add", "-A");
   git(work, "commit", "--quiet", "-m", "Configure autoreview");
@@ -256,6 +260,15 @@ test("a trusted CLI run takes its config from the base and posts the notice once
   const notices = posts().filter((post) => post.body?.body?.startsWith("Pilot."));
   assert.equal(notices.length, 1, run.log());
   assert.equal(notices[0].path, "/repos/o/r/issues/7/comments");
+});
+
+test("a broken dev container declaration has no effect on a host run", async () => {
+  const { url, work, origin } = await pullRequest({}, {}, { ".devcontainer.json": "invalid" });
+  const head = branch(origin);
+  const run = start(url, work, { steps: [fixed] });
+  await until(() => branch(origin) !== head, { what: "host fix", log: run.log });
+  run.child.kill("SIGTERM");
+  await within(run.exited, 6000, "stopping");
 });
 
 test("container mode cannot run untrusted setup with --trusted-config", async () => {

@@ -77,6 +77,7 @@ export class DevContainer implements Execution {
   #workspace?: string;
   #copilot?: string;
   #token?: string;
+  #closing?: Promise<void>;
 
   constructor(dir: string) {
     this.dir = dir;
@@ -135,7 +136,24 @@ export class DevContainer implements Execution {
         signal,
         env: containerEnv(),
       });
+      // Keep session files inside the container, not in a root-owned tree on the host.
+      await run(
+        this.dir,
+        this.execArgs(["cp", "-R", `${this.tasks.guest}/home`, "/tmp/autoreview-home"]),
+        signal,
+      );
       await run(this.dir, this.execArgs([this.#copilot, "--version"]), signal);
+      // A slow status update must not postpone stopping the agent past the job's grace period.
+      signal.throwIfAborted();
+      options.signal?.addEventListener(
+        "abort",
+        () => {
+          this.close().catch((error) =>
+            options.log(`dev container cleanup failed: ${error.message}`),
+          );
+        },
+        { once: true },
+      );
       options.log("dev container ready");
     } catch (error) {
       const reason = timeout.aborted ? "timed out after 15 minutes" : (error as Error).message;
@@ -204,7 +222,7 @@ export class DevContainer implements Execution {
           "-c",
           'IFS= read -r COPILOT_GITHUB_TOKEN || exit 1; export COPILOT_GITHUB_TOKEN; export COPILOT_HOME="$1"; shift; exec "$@"',
           "sh",
-          `${this.tasks.guest}/home`,
+          "/tmp/autoreview-home",
           this.#copilot,
           ...command.args,
         ]
@@ -232,7 +250,11 @@ export class DevContainer implements Execution {
     return { code: Number(status[1]), stderr: stderr.slice(0, status.index) };
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return (this.#closing ??= this.#remove());
+  }
+
+  async #remove(): Promise<void> {
     if (!this.#started) {
       return;
     }

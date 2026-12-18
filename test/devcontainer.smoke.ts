@@ -19,7 +19,7 @@ const image = "node:22-bookworm";
 const options = { log: console.log, usesToken: () => false };
 process.env.COPILOT_GITHUB_TOKEN = "synthetic-copilot";
 process.env.COPILOT_HOME = join(tmpdir(), "test-home");
-process.env.AUTOREVIEW_COPILOT = "./.devcontainer/fake-copilot.ts";
+process.env.AUTOREVIEW_COPILOT = "/tmp/fixture-tool.ts";
 process.env.GITHUB_TOKEN = "synthetic-forge";
 
 async function fixture(t: TestContext, config: object) {
@@ -27,7 +27,17 @@ async function fixture(t: TestContext, config: object) {
   const folder = join(work, ".devcontainer");
   mkdirSync(folder);
   const remoteEnv = { FAKE_COPILOT: "/tmp/autoreview/steps.json" };
-  writeFileSync(join(folder, "devcontainer.json"), JSON.stringify({ remoteEnv, ...config }));
+  const onCreateCommand =
+    "test ! -e /tmp/fixture-tool.ts && cp .devcontainer/fake-copilot.ts /tmp/fixture-tool.ts";
+  writeFileSync(
+    join(folder, "devcontainer.json"),
+    JSON.stringify({ remoteEnv, onCreateCommand, ...config }),
+  );
+  mkdirSync(join(work, "nested"));
+  writeFileSync(
+    join(work, "nested/.autoreview.json"),
+    JSON.stringify({ checks: ["/tmp/fixture-tool.ts --check"] }),
+  );
   copyFileSync(new URL("fake-copilot.ts", import.meta.url), join(folder, "fake-copilot.ts"));
   writeFileSync(join(folder, "Dockerfile"), `FROM ${image}\n`);
   git(work, "add", ".");
@@ -106,7 +116,7 @@ for (const push of [true, false]) {
     } else {
       followCheckout(store, checkout);
     }
-    const config = parseConfig({ checks: ["grep -q guarded a.ts"], heavyChecks: ["false"] });
+    const config = parseConfig({ checks: ["test -f a.ts"], heavyChecks: ["false"] });
     const usage = {};
     const review = { summary: "Overflow", findings: [finding] };
     const fix = { action: "fix", body: "Guarded.", commit: "Guard" };
@@ -116,7 +126,7 @@ for (const push of [true, false]) {
     };
     const steps = [
       { stdout: JSON.stringify(review) },
-      { write: { "a.ts": "broken" }, stdout: JSON.stringify(fix) },
+      { write: { "a.ts": "broken", "nested/value": "guarded" }, stdout: JSON.stringify(fix) },
       { write: { "a.ts": "one\ntwo\nthree\nguarded\n" }, stdout: JSON.stringify(fix) },
       { stdout: JSON.stringify(verify) },
       { stdout: JSON.stringify({ action: "reply", body: "Checked." }) },
@@ -161,7 +171,7 @@ for (const push of [true, false]) {
       sessions[1],
       sessions[0],
     ]);
-    assert.match(calls[2].task, /grep -q guarded/);
+    assert.match(calls[2].task, /in nested.*fixture-tool\.ts --check/);
     assert.ok(calls[1].args.includes("shell(false)"));
   });
 }
@@ -184,4 +194,27 @@ test("only agents get the dedicated token and can read their task files", async 
     ok: true,
     output: "",
   });
+});
+
+test("cancelling a check and removing its environment leaves a concurrent run intact", async (t) => {
+  const first = await fixture(t, { image });
+  const second = await fixture(t, { image });
+  const stop = new AbortController();
+  await Promise.all([
+    first.container.start(first.checkout, { ...options, signal: stop.signal }),
+    second.container.start(second.checkout, options),
+  ]);
+  const timer = setInterval(() => {
+    if (existsSync(join(first.checkout.dir, "started"))) {
+      stop.abort(new Error("cancelled check"));
+    }
+  }, 100);
+  t.after(() => clearInterval(timer));
+  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)]);
+  await assert.rejects(
+    first.checkout.check("touch started && sleep 60", { signal }),
+    /cancelled check/,
+  );
+  await first.container.close();
+  assert.deepEqual(await second.checkout.check("test ! -e started"), { ok: true, output: "" });
 });

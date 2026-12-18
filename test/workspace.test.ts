@@ -53,3 +53,17 @@ test("missing or conflicting definitions fail before running any tools", async (
   writeFileSync(join(work, ".devcontainer/devcontainer.json"), "{}");
   await assert.rejects(start, /expected exactly one/);
 });
+
+test("missing Docker is an environment error, not a project check failure", async () => {
+  const { work } = repository();
+  const checkout = new Checkout(work);
+  const container = new DevContainer(work);
+  writeFileSync(join(work, ".devcontainer.json"), '{"image":"example"}');
+  delete process.env.DOCKER_CONTEXT;
+  process.env.DOCKER_HOST = `unix://${work}/missing.sock`;
+  process.env.COPILOT_GITHUB_TOKEN = "separate";
+  await assert.rejects(
+    container.start(checkout, { log: () => {}, usesToken: () => false }),
+    /dev container setup failed: .*docker/i,
+  );
+});

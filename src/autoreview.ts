@@ -145,7 +145,7 @@ async function main(): Promise<void> {
         signal,
         stopGraceMs: STOP_GRACE_MS - 1000,
         log,
-      }),
+      }).finally(() => container?.close()),
     );
     console.error(`autoreview: ${JSON.stringify(outcome)}`);
 
@@ -159,11 +159,7 @@ async function main(): Promise<void> {
       });
     }
   } finally {
-    try {
-      await container?.close();
-    } finally {
-      await cleanup();
-    }
+    await cleanup();
   }
 }
 

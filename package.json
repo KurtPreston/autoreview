@@ -11,7 +11,8 @@
     "lint": "oxlint",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
-    "test": "node --test 'test/**/*.test.ts'"
+    "test": "node --test 'test/**/*.test.ts'",
+    "test:devcontainer": "node --test --test-reporter=spec test/devcontainer.smoke.ts"
   },
   "devDependencies": {
     "@devcontainers/cli": "0.93.0",
