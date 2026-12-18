@@ -12,6 +12,9 @@ design rules when changing the code.
   deliberation, for example with `KurtPreston/dotagents`' action, which exports `COPILOT_HOME`.
   Don't hard-code a preferences source in `action.yml` or the loop. `add.sh --setup-action`
   writes those steps into a workflow.
+- **Projects own their toolchains; operators choose where to run them.** Keep language-specific
+  setup in the project's workflow or dev container, not the loop. A repository file alone must
+  not opt a runner into executing container setup, which can run commands on the host.
 - **The loop doesn't know which forge it's on.** Talk to the host only through the `Forge`
   interface (`src/forge.ts`). Host specifics stay in `src/github.ts`, `src/gitea.ts`,
   `src/forges.ts` (which picks one), `src/add/` and the templates.
@@ -26,6 +29,8 @@ design rules when changing the code.
 npm ci
 npm run typecheck && npm run lint && npm run format:check && npm test
 ```
+
+For changes to the execution environment, also run `npm run test:devcontainer` with local Docker.
 
 ## Pull requests
 
