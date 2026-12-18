@@ -2,23 +2,39 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Checkout } from "../src/git.ts";
+import { copilotAgents } from "../src/agents.ts";
+import { DEFAULTS, parseConfig } from "../src/config.ts";
+import { deliberate } from "../src/loop.ts";
+import { readMarker } from "../src/markers.ts";
+import { followCheckout, MemoryForge } from "../src/memory.ts";
 import { projectWorkspace } from "../src/workspace.ts";
-import { git, repository } from "./harness.ts";
+import { finding, git, key, setup, verdict } from "./harness.ts";
 
 const image = "node:22-bookworm";
+const options = { log: console.log, usesToken: () => false };
+process.env.COPILOT_GITHUB_TOKEN = "synthetic-copilot";
+process.env.COPILOT_HOME = join(tmpdir(), "test-home");
+process.env.AUTOREVIEW_COPILOT = "./.devcontainer/fake-copilot.ts";
+process.env.GITHUB_TOKEN = "synthetic-forge";
 
 async function fixture(t: TestContext, config: object) {
-  const { work } = repository();
+  const { work, origin, store } = setup({});
   const folder = join(work, ".devcontainer");
   mkdirSync(folder);
-  writeFileSync(join(folder, "devcontainer.json"), JSON.stringify(config));
+  const remoteEnv = { FAKE_COPILOT: "/tmp/autoreview/steps.json" };
+  writeFileSync(join(folder, "devcontainer.json"), JSON.stringify({ remoteEnv, ...config }));
+  copyFileSync(new URL("fake-copilot.ts", import.meta.url), join(folder, "fake-copilot.ts"));
   writeFileSync(join(folder, "Dockerfile"), `FROM ${image}\n`);
   git(work, "add", ".");
   git(work, "commit", "-m", "Add dev container");
+  store.pr.headSha = git(work, "rev-parse", "HEAD");
+  store.diff = git(work, "diff", "main...HEAD");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
   const { checkout, container, cleanup } = await projectWorkspace(
     new Checkout(work),
     git(work, "rev-parse", "HEAD"),
@@ -29,7 +45,7 @@ async function fixture(t: TestContext, config: object) {
     const ids = execFileSync("docker", ["ps", "-aq", "--filter", `label=${container.label}`]);
     assert.equal(ids.length, 0);
   });
-  return { container, checkout };
+  return { container, checkout, origin, store };
 }
 
 for (const config of [{ image }, { build: { dockerfile: "Dockerfile" } }]) {
@@ -38,8 +54,9 @@ for (const config of [{ image }, { build: { dockerfile: "Dockerfile" } }]) {
       ...config,
       postCreateCommand: "touch /tmp/ready",
     });
-    await container.start(checkout, { log: t.diagnostic.bind(t) });
+    await container.start(checkout, options);
     execFileSync("devcontainer", container.execArgs(["test", "-f", "/tmp/ready"]));
+    assert.deepEqual(await checkout.check("test -e /tmp/ready"), { ok: true, output: "" });
   });
 }
 
@@ -49,12 +66,12 @@ test("rejects Compose before startup", async (t) => {
     service: "app",
     workspaceFolder: "/app",
   });
-  await assert.rejects(container.start(checkout, { log: console.log }), /Compose/);
+  await assert.rejects(container.start(checkout, options), /Compose/);
 });
 
 test("removes a container even when setup fails before returning its ID", async (t) => {
   const { checkout, container } = await fixture(t, { image, postCreateCommand: "exit 17" });
-  await assert.rejects(container.start(checkout, { log: console.log }), /postCreateCommand/);
+  await assert.rejects(container.start(checkout, options), /postCreateCommand/);
 });
 
 test("cancelling a lifecycle command cleans up the running container", async (t) => {
@@ -70,10 +87,7 @@ test("cancelling a lifecycle command cleans up the running container", async (t)
   }, 100);
   t.after(() => clearInterval(timer));
   const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(20_000)]);
-  await assert.rejects(
-    container.start(checkout, { log: console.log, signal }),
-    /cancelled during setup/,
-  );
+  await assert.rejects(container.start(checkout, { ...options, signal }), /cancelled during setup/);
 });
 
 test("setup cannot leave files for the fixer to commit", async (t) => {
@@ -81,5 +95,93 @@ test("setup cannot leave files for the fixer to commit", async (t) => {
     image,
     postCreateCommand: "touch unexpected",
   });
-  await assert.rejects(container.start(checkout, { log: console.log }), /clean checkout/);
+  await assert.rejects(container.start(checkout, options), /clean checkout/);
+});
+
+for (const push of [true, false]) {
+  test(`a fix, retry and verification share the environment (${push ? "push" : "dry run"})`, async (t) => {
+    const { checkout, container, origin, store } = await fixture(t, { image });
+    if (push) {
+      store.liveDiff = async () => git(origin, "diff", "main...ferns");
+    } else {
+      followCheckout(store, checkout);
+    }
+    const config = parseConfig({ checks: ["grep -q guarded a.ts"], heavyChecks: ["false"] });
+    const usage = {};
+    const review = { summary: "Overflow", findings: [finding] };
+    const fix = { action: "fix", body: "Guarded.", commit: "Guard" };
+    const verify = {
+      ...verdict("resolved")([key]),
+      findings: [{ ...finding, line: 4, body: "Double check the guard." }],
+    };
+    const steps = [
+      { stdout: JSON.stringify(review) },
+      { write: { "a.ts": "broken" }, stdout: JSON.stringify(fix) },
+      { write: { "a.ts": "one\ntwo\nthree\nguarded\n" }, stdout: JSON.stringify(fix) },
+      { stdout: JSON.stringify(verify) },
+      { stdout: JSON.stringify({ action: "reply", body: "Checked." }) },
+      { stdout: JSON.stringify(verdict("resolved")(["a.ts:+4"])) },
+    ];
+    const script = join(container.tasks.host, "steps.json");
+    const result = await deliberate({
+      number: 7,
+      checkout,
+      usage,
+      config,
+      push,
+      heavy: false,
+      force: false,
+      reviewer: new MemoryForge(store, "reviewer"),
+      fixer: new MemoryForge(store, "fixer"),
+      agents: copilotAgents({ checkout, usage, config }),
+      prepareEnvironment: async () => {
+        await container.start(checkout, options);
+        writeFileSync(script, JSON.stringify(steps));
+      },
+      log: console.log,
+    });
+    const updated = await checkout.head();
+    assert.deepEqual(result.commits, [updated]);
+    assert.equal(result.resolved, 2);
+    const expected = push ? updated : store.pr.headSha;
+    assert.equal(git(origin, "rev-parse", "ferns"), expected);
+    assert.equal(readMarker(store.comments.at(-1)?.body ?? "")?.head, expected);
+
+    const calls = readFileSync(`${script}.log`, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const sessions = calls.map(({ args }) => args[args.indexOf("--session-id") + 1]);
+    assert.notEqual(sessions[0], sessions[1]);
+    assert.deepEqual(sessions, [
+      sessions[0],
+      sessions[1],
+      sessions[1],
+      sessions[0],
+      sessions[1],
+      sessions[0],
+    ]);
+    assert.match(calls[2].task, /grep -q guarded/);
+    assert.ok(calls[1].args.includes("shell(false)"));
+  });
+}
+
+test("only agents get the dedicated token and can read their task files", async (t) => {
+  const { checkout, container } = await fixture(t, {
+    image,
+    postCreateCommand: 'test -z "$COPILOT_GITHUB_TOKEN$GITHUB_TOKEN"',
+  });
+  await container.start(checkout, options);
+  const script = join(container.tasks.host, "steps.json");
+  const answer = { action: "reply", body: "OK" };
+  writeFileSync(script, JSON.stringify([{ stdout: JSON.stringify(answer) }]));
+  const agents = copilotAgents({ checkout, config: DEFAULTS, usage: {} });
+  assert.deepEqual(await agents.fix("Read the task"), answer);
+  const call = JSON.parse(readFileSync(`${script}.log`, "utf8"));
+  assert.equal(call.task, "Read the task");
+  assert.ok(!call.args.join(" ").includes("synthetic-copilot"));
+  assert.deepEqual(await checkout.check('test -z "$GITHUB_TOKEN$COPILOT_GITHUB_TOKEN"'), {
+    ok: true,
+    output: "",
+  });
 });

@@ -155,12 +155,24 @@ export class Checkout {
       // Settle once the command and anything holding its output have stopped
       child.on("error", (error) => {
         settled();
+        if (this.execution.checkResult) {
+          reject(error);
+          return;
+        }
         resolve({ ok: false, output: tail(error.message) });
       });
       child.on("close", (code) => {
         settled();
         if (signal?.aborted) {
           reject(signal.reason);
+          return;
+        }
+        try {
+          if (this.execution.checkResult) {
+            ({ code, stderr } = this.execution.checkResult(code, stderr));
+          }
+        } catch (error) {
+          reject(error);
           return;
         }
         const output = tail(stdout + stderr);

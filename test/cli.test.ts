@@ -108,7 +108,7 @@ function start(url: string, work: string, run: { steps: object[]; flags?: string
   writeFileSync(script, JSON.stringify(steps));
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (!/^(AUTOREVIEW_|GITHUB_|GITEA_|GH_)/.test(name)) {
+    if (!/^(AUTOREVIEW_|GITHUB_|GITEA_|GH_|COPILOT_)/.test(name)) {
       env[name] = value;
     }
   }
@@ -258,13 +258,30 @@ test("a trusted CLI run takes its config from the base and posts the notice once
   assert.equal(notices[0].path, "/repos/o/r/issues/7/comments");
 });
 
+test("container mode cannot run untrusted setup with --trusted-config", async () => {
+  const { url, work, writes } = await pullRequest({});
+  const run = start(url, work, { steps: [], flags: ["--trusted-config", "--devcontainer"] });
+  assert.notEqual(await run.exited, 0);
+  assert.match(run.log(), /cannot be used with --trusted-config/);
+  assert.deepEqual(writes, []);
+});
+
+test("a missing container definition fails the status instead of running on the host", async () => {
+  const { url, work, writes } = await pullRequest({});
+  const run = start(url, work, { steps: [fixed], flags: ["--devcontainer"] });
+  assert.notEqual(await run.exited, 0);
+  assert.match(run.log(), /expected exactly one/);
+  assert.equal(writes.at(-1)?.body?.state, "error");
+  assert.ok(!existsSync(join(work, "..", "steps.json.log")));
+});
+
 for (const [what, pr] of [
   ["an unlabelled", { labels: [] }],
   ["a closed", { state: "closed" }],
 ] as const) {
   test(`a CLI run skipping ${what} pull request posts no notice`, async () => {
     const { url, work, writes } = await pullRequest({}, pr);
-    const run = start(url, work, { steps: [], flags: ["--notice", "Pilot."] });
+    const run = start(url, work, { steps: [], flags: ["--notice", "Pilot.", "--devcontainer"] });
     assert.equal(await within(run.exited, 20_000, "the run"), 0, run.log());
     assert.match(run.log(), /"skipped"/);
     assert.deepEqual(writes, [], run.log());

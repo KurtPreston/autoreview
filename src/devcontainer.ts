@@ -3,10 +3,11 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, posix, relative } from "node:path";
 import { promisify } from "node:util";
 import type { Checkout } from "./git.ts";
-import { spawnGroup, stopGroup } from "./processes.ts";
+import { spawnGroup, stopGroup, type Execution } from "./processes.ts";
+import { copilotToken, stageCopilot } from "./container-copilot.ts";
 
 const exec = promisify(execFile);
 const SETUP_MS = 15 * 60_000;
@@ -67,20 +68,29 @@ async function run(dir: string, args: string[], signal: AbortSignal): Promise<st
   }
 }
 
-export class DevContainer {
+export class DevContainer implements Execution {
   readonly label = `autoreview.run=${randomUUID()}`;
   readonly tasks: { host: string; guest: string };
   readonly dir: string;
   #id?: string;
   #started = false;
   #workspace?: string;
+  #copilot?: string;
+  #token?: string;
 
   constructor(dir: string) {
     this.dir = dir;
     this.tasks = { host: join(dirname(dir), "tasks"), guest: "/tmp/autoreview" };
   }
 
-  async start(checkout: Checkout, options: { signal?: AbortSignal; log: (text: string) => void }) {
+  async start(
+    checkout: Checkout,
+    options: {
+      signal?: AbortSignal;
+      log: (text: string) => void;
+      usesToken: (value: string) => boolean;
+    },
+  ) {
     const timeout = AbortSignal.timeout(SETUP_MS);
     const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
     const started = Date.now();
@@ -91,8 +101,10 @@ export class DevContainer {
     }, 30_000);
     try {
       options.log("checking dev container definition");
+      const config = definition(this.dir);
+      this.#token = copilotToken(options.usesToken);
       const sha = await checkout.head();
-      const workspace = await this.#up(signal);
+      const workspace = await this.#up(config, signal);
       // A bind mount can have a different owner than the image's default user.
       await run(
         this.dir,
@@ -108,6 +120,22 @@ export class DevContainer {
         this.execArgs(["sh", "-c", 'test -w . && test -w "$1"', "sh", this.tasks.guest]),
         signal,
       );
+      const platform = await run(
+        this.dir,
+        this.execArgs([
+          "sh",
+          "-c",
+          "uname -m; if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then echo musl; else echo glibc; fi",
+        ]),
+        signal,
+      );
+      this.#copilot = await stageCopilot({
+        tasks: this.tasks,
+        platform,
+        signal,
+        env: containerEnv(),
+      });
+      await run(this.dir, this.execArgs([this.#copilot, "--version"]), signal);
       options.log("dev container ready");
     } catch (error) {
       const reason = timeout.aborted ? "timed out after 15 minutes" : (error as Error).message;
@@ -117,8 +145,11 @@ export class DevContainer {
     }
   }
 
-  async #up(signal: AbortSignal) {
-    const config = definition(this.dir);
+  async #up(config: string, signal: AbortSignal) {
+    await exec("docker", ["info", "--format", "{{.ServerVersion}}"], {
+      signal,
+      env: containerEnv(),
+    });
     const common = ["--workspace-folder", this.dir, "--config", config, "--id-label", this.label];
     const raw = await run(this.dir, ["read-configuration", ...common], signal);
     const { configuration } = JSON.parse(raw);
@@ -158,6 +189,47 @@ export class DevContainer {
       throw new Error("dev container is not running");
     }
     return ["exec", "--container-id", this.#id, "--workspace-folder", this.dir, ...args];
+  }
+
+  launch(command: Parameters<Execution["launch"]>[0]) {
+    if (!this.#workspace || !this.#copilot || !this.#token) {
+      throw new Error("dev container is not ready");
+    }
+    const cwd = posix.join(this.#workspace, relative(this.dir, command.cwd));
+    const agent = command.kind === "agent";
+    // Send the credential over stdin, never in an argument or in the container's environment.
+    const args = agent
+      ? [
+          "sh",
+          "-c",
+          'IFS= read -r COPILOT_GITHUB_TOKEN || exit 1; export COPILOT_GITHUB_TOKEN; export COPILOT_HOME="$1"; shift; exec "$@"',
+          "sh",
+          `${this.tasks.guest}/home`,
+          this.#copilot,
+          ...command.args,
+        ]
+      : [
+          "sh",
+          "-c",
+          'cd "$1" || exit 1; shift; "$@"; printf "\\nautoreview-exit:%s\\n" "$?" >&2',
+          "sh",
+          cwd,
+          command.bin,
+          ...command.args,
+        ];
+    return spawnGroup("devcontainer", this.execArgs(args), {
+      cwd: this.dir,
+      env: containerEnv(),
+      input: agent ? `${this.#token}\n` : undefined,
+    });
+  }
+
+  checkResult(code: number | null, stderr: string) {
+    const status = /\nautoreview-exit:(\d+)\s*$/.exec(stderr);
+    if (code !== 0 || !status) {
+      throw new Error(`dev container check could not run: ${stderr.trim()}`);
+    }
+    return { code: Number(status[1]), stderr: stderr.slice(0, status.index) };
   }
 
   async close(): Promise<void> {

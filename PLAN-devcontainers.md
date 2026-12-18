@@ -184,6 +184,8 @@ require a new installer in the deliberation loop.
 - Phase 2: a Docker VM could not mount the system temporary directory. Use a
   private, disposable directory under the user's home on macOS and mount only
   its checkout and task subdirectories.
+- Phase 3: npm rejected installation of a Linux binary on a different host OS.
+  Fetch the platform's package with `npm pack` and extract the executable instead.
 
 ## Found bugs
 

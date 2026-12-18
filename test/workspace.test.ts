@@ -4,9 +4,19 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DevContainer } from "../src/devcontainer.ts";
+import { copilotToken } from "../src/container-copilot.ts";
 import { Checkout } from "../src/git.ts";
 import { projectWorkspace } from "../src/workspace.ts";
 import { git, repository } from "./harness.ts";
+
+test("container authentication rejects implicit, shared and locally resolved forge tokens", () => {
+  const usesToken = (value: string) => value === "local-forge";
+  process.env.GITHUB_TOKEN = "workflow";
+  for (const value of ["", "workflow", "local-forge"]) {
+    process.env.COPILOT_GITHUB_TOKEN = value;
+    assert.throws(() => copilotToken(usesToken), /separate Copilot-only/);
+  }
+});
 
 test("a disposable checkout pushes via the host without sharing its origin or moving its HEAD", async (t) => {
   const { work, origin } = repository();
@@ -36,7 +46,7 @@ test("missing or conflicting definitions fail before running any tools", async (
   const { work } = repository();
   const checkout = new Checkout(work);
   const container = new DevContainer(work);
-  const start = () => container.start(checkout, { log: () => {} });
+  const start = () => container.start(checkout, { log: () => {}, usesToken: () => false });
   await assert.rejects(start, /expected exactly one/);
   writeFileSync(join(work, ".devcontainer.json"), "{}");
   mkdirSync(join(work, ".devcontainer"));

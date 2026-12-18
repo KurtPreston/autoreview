@@ -8,8 +8,8 @@ import { DevContainer } from "./devcontainer.ts";
 class ProjectCheckout extends Checkout {
   readonly #source: Checkout;
 
-  constructor(dir: string, source: Checkout) {
-    super(dir);
+  constructor(container: DevContainer, source: Checkout) {
+    super(container.dir, container);
     this.#source = source;
   }
 
@@ -28,7 +28,7 @@ export async function projectWorkspace(source: Checkout, sha: string) {
   const cleanup = () => rm(root, { recursive: true, force: true });
   const dir = join(root, "repo");
   const container = new DevContainer(dir);
-  const checkout = new ProjectCheckout(dir, source);
+  const checkout = new ProjectCheckout(container, source);
   try {
     // Fetch the head and its history without a remote, shared objects or linked worktree.
     await mkdir(checkout.dir);
@@ -36,8 +36,10 @@ export async function projectWorkspace(source: Checkout, sha: string) {
     await checkout.git("fetch", "--quiet", "--no-write-fetch-head", resolve(source.dir), sha);
     await checkout.git("checkout", "--quiet", "--detach", sha);
     for (const key of ["user.name", "user.email"]) {
-      const value = (await source.git("config", "--get", key)).trim();
-      await checkout.git("config", key, value);
+      const value = (await source.git("config", "--default", "", "--get", key)).trim();
+      if (value) {
+        await checkout.git("config", key, value);
+      }
     }
     return { checkout, container, cleanup };
   } catch (error) {

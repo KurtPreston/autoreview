@@ -13,10 +13,12 @@ import { copilotAgents, deliberate } from "./loop.ts";
 import { followCheckout, MemoryForge, snapshot, type Store } from "./memory.ts";
 import { parseRemote, type Remote } from "./remote.ts";
 import { dispatchAfterPush, ownPush } from "./trigger.ts";
+import { projectWorkspace } from "./workspace.ts";
+import type { DevContainer } from "./devcontainer.ts";
 
 const USAGE = `usage:
   autoreview run --pr <n> [--repo <dir>] [--checkout <dir>] [--dry-run] [--heavy] [--force]
-                 [--trusted-config] [--config <file>] [--notice <text>]
+                 [--trusted-config | --devcontainer] [--config <file>] [--notice <text>]
   autoreview threads --pr <n> [--repo <dir>]
 
   --repo      a clone of the repository (default: .), whose origin names the server
@@ -24,6 +26,8 @@ const USAGE = `usage:
   --dry-run   print what would be posted, and push nothing
   --heavy     also run heavyChecks: the machine can afford them
   --force     deliberate even without a label (as both roles), or on a closed pull request
+  --devcontainer
+              require the trusted head's dev container for agents and checks
   --trusted-config
               read .autoreview.json files from the pull request's base, not its head, so
               the pull request can't change the commands run on its behalf
@@ -45,6 +49,7 @@ async function main(): Promise<void> {
       "dry-run": { type: "boolean", default: false },
       heavy: { type: "boolean", default: false },
       force: { type: "boolean", default: false },
+      devcontainer: { type: "boolean", default: false },
       "trusted-config": { type: "boolean", default: false },
       config: { type: "string" },
       notice: { type: "string" },
@@ -58,8 +63,11 @@ async function main(): Promise<void> {
     console.error(USAGE);
     process.exit(2);
   }
+  if (values.devcontainer && values["trusted-config"]) {
+    throw new Error("--devcontainer runs PR setup and cannot be used with --trusted-config");
+  }
   const remote = findRemote(values.repo);
-  const { reviewer, fixer } = await forges(remote);
+  const { reviewer, fixer, usesToken } = await forges(remote);
 
   // Listing threads only reads
   if (command === "threads") {
@@ -87,11 +95,12 @@ async function main(): Promise<void> {
 
   // Deliberate in a checkout at the pull request's head
   const head = await roles.reviewer.pullRequest(pr);
-  const { checkout, cleanup } = await prepare({
+  const { checkout, cleanup, container } = await prepare({
     repo: values.repo,
     dir: values.checkout,
     number: pr,
     sha: head.headSha,
+    devcontainer: values.devcontainer,
   });
   // A dry run's fixes are committed but never pushed, so its diff follows the checkout
   if (store) {
@@ -123,6 +132,9 @@ async function main(): Promise<void> {
         checkout,
         ...roles,
         agents: copilotAgents({ config, checkout, usage, log, signal }),
+        prepareEnvironment: container
+          ? () => container.start(checkout, { signal, log, usesToken })
+          : undefined,
         usage,
         push: !dryRun,
         heavy: values.heavy,
@@ -147,7 +159,11 @@ async function main(): Promise<void> {
       });
     }
   } finally {
-    await cleanup();
+    try {
+      await container?.close();
+    } finally {
+      await cleanup();
+    }
   }
 }
 
@@ -209,7 +225,8 @@ async function prepare(options: {
   dir?: string;
   number: number;
   sha: string;
-}): Promise<{ checkout: Checkout; cleanup: () => Promise<void> }> {
+  devcontainer: boolean;
+}): Promise<{ checkout: Checkout; cleanup: () => Promise<void>; container?: DevContainer }> {
   // Fetch the head through its pull ref, which exists even if the branch is gone
   const { repo, dir, number, sha } = options;
   const source = new Checkout(dir ?? repo);
@@ -219,7 +236,9 @@ async function prepare(options: {
     "origin",
     `+refs/pull/${number}/head:refs/remotes/origin/pull/${number}`,
   );
-  if (dir) {
+  if (options.devcontainer) {
+    return projectWorkspace(source, sha);
+  } else if (dir) {
     await source.git("checkout", "--quiet", "--detach", sha);
     return { checkout: source, cleanup: async () => {} };
   }

@@ -40,6 +40,8 @@ export interface Deliberation {
   reviewer: Forge;
   fixer: Forge;
   agents: Agents;
+  /** Prepare the project environment only after the pull request passes the skip checks. */
+  prepareEnvironment?: () => Promise<void>;
   /** Agent calls per model, for the summary. */
   usage: Usage;
   /** Push fixes to the branch; off for dry runs. */
@@ -183,6 +185,10 @@ async function deliberateFrom(
   await progress.working(roles.review ? "Reviewing" : "Answering threads");
   if ((await checkout.head()) !== pr.headSha || (await checkout.dirty())) {
     throw new Error(`the checkout must be clean at the pull request's head ${pr.headSha}`);
+  }
+  if (setUp.prepareEnvironment) {
+    await progress.working("Preparing project environment");
+    await setUp.prepareEnvironment();
   }
 
   // Add convention files found in, or listed by, the folders the pull request changes, and the
