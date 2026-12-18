@@ -1,11 +1,10 @@
 // Enable autoreview on a Gitea repository: write its workflow and config, create its
 // labels, add the bot accounts as collaborators, and optionally store the user-level secrets.
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DEFAULTS } from "../config.ts";
 import { Gitea } from "../gitea.ts";
 import { findToken, type Remote } from "../remote.ts";
-import { fill, guessConfig, setupSteps, template, writeConfig, writeNew } from "./files.ts";
+import { fill, guessConfig, projectSetup, template, writeConfig, writeNew } from "./files.ts";
 import { ACTION, type AddOptions } from "./options.ts";
 import { vendor } from "./vendor.ts";
 
@@ -28,15 +27,12 @@ export async function addGitea(remote: Remote, options: AddOptions): Promise<voi
   }
 
   // The workflow, with the project's setup when it uses npm
-  const npm = existsSync(join(repo, "package-lock.json"));
-  const setup = npm ? await template("npm-setup.yml") : "";
   await writeNew(
     join(repo, WORKFLOW),
     fill(await template("gitea.yml"), {
       runsOn: options.runsOn,
       uses,
-      setup,
-      setupActions: setupSteps(options.setupActions ?? []),
+      ...(await projectSetup(options)),
     }),
     log,
   );

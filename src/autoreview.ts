@@ -13,10 +13,12 @@ import { copilotAgents, deliberate } from "./loop.ts";
 import { followCheckout, MemoryForge, snapshot, type Store } from "./memory.ts";
 import { parseRemote, type Remote } from "./remote.ts";
 import { dispatchAfterPush, ownPush } from "./trigger.ts";
+import { projectWorkspace } from "./workspace.ts";
+import type { DevContainer } from "./devcontainer.ts";
 
 const USAGE = `usage:
   autoreview run --pr <n> [--repo <dir>] [--checkout <dir>] [--dry-run] [--heavy] [--force]
-                 [--trusted-config] [--config <file>] [--notice <text>]
+                 [--trusted-config | --devcontainer] [--config <file>] [--notice <text>]
   autoreview threads --pr <n> [--repo <dir>]
 
   --repo      a clone of the repository (default: .), whose origin names the server
@@ -24,6 +26,8 @@ const USAGE = `usage:
   --dry-run   print what would be posted, and push nothing
   --heavy     also run heavyChecks: the machine can afford them
   --force     deliberate even without a label (as both roles), or on a closed pull request
+  --devcontainer
+              require the trusted head's dev container for agents and checks
   --trusted-config
               read .autoreview.json files from the pull request's base, not its head, so
               the pull request can't change the commands run on its behalf
@@ -45,6 +49,7 @@ async function main(): Promise<void> {
       "dry-run": { type: "boolean", default: false },
       heavy: { type: "boolean", default: false },
       force: { type: "boolean", default: false },
+      devcontainer: { type: "boolean", default: false },
       "trusted-config": { type: "boolean", default: false },
       config: { type: "string" },
       notice: { type: "string" },
@@ -58,8 +63,11 @@ async function main(): Promise<void> {
     console.error(USAGE);
     process.exit(2);
   }
+  if (values.devcontainer && values["trusted-config"]) {
+    throw new Error("--devcontainer runs PR setup and cannot be used with --trusted-config");
+  }
   const remote = findRemote(values.repo);
-  const { reviewer, fixer } = await forges(remote);
+  const { reviewer, fixer, usesToken } = await forges(remote);
 
   // Listing threads only reads
   if (command === "threads") {
@@ -87,68 +95,110 @@ async function main(): Promise<void> {
 
   // Deliberate in a checkout at the pull request's head
   const head = await roles.reviewer.pullRequest(pr);
-  const { checkout, cleanup } = await prepare({
+  const { checkout, cleanup, container } = await prepare({
     repo: values.repo,
     dir: values.checkout,
     number: pr,
     sha: head.headSha,
+    baseSha: head.baseSha,
+    devcontainer: values.devcontainer,
   });
   // A dry run's fixes are committed but never pushed, so its diff follows the checkout
   if (store) {
     followCheckout(store, checkout);
   }
+  const log = (message: string) => console.error(`autoreview: ${message}`);
+  let closeError: unknown;
+  let cleanupError: unknown;
+  let primaryError: unknown;
   try {
     // A run started by autoreview's own push has nothing to do
     if (await ownPush(checkout, head.headSha)) {
-      console.error("autoreview: skipped, since autoreview's own push started this run");
-      return;
-    }
-    // Configs come from the operator's file, the base, or the head, in that order of trust
-    const trusted = values["trusted-config"];
-    if (trusted) {
-      await checkout.git("fetch", "--quiet", "origin", head.baseSha);
-    }
-    const config = values.config
-      ? await loadConfigFile(values.config)
-      : trusted
-        ? await loadConfigAt(checkout, head.baseSha)
-        : await loadConfig(checkout.dir);
+      log("skipped, since autoreview's own push started this run");
+    } else {
+      // Configs come from the operator's file, the base, or the head, in that order of trust
+      const trusted = values["trusted-config"];
+      if (trusted) {
+        await checkout.git("fetch", "--quiet", "origin", head.baseSha);
+      }
+      const config = values.config
+        ? await loadConfigFile(values.config)
+        : trusted
+          ? await loadConfigAt(checkout, head.baseSha)
+          : await loadConfig(checkout.dir);
 
-    const usage = {};
-    const log = (message: string) => console.error(`autoreview: ${message}`);
-    const outcome = await untilStopped((signal) =>
-      deliberate({
-        number: pr,
-        config,
-        checkout,
-        ...roles,
-        agents: copilotAgents({ config, checkout, usage, log, signal }),
-        usage,
-        push: !dryRun,
-        heavy: values.heavy,
-        force: values.force,
-        configSha: trusted ? head.baseSha : undefined,
-        link: runLink(remote),
-        notice: values.notice,
-        signal,
-        stopGraceMs: STOP_GRACE_MS - 1000,
-        log,
-      }),
-    );
-    console.error(`autoreview: ${JSON.stringify(outcome)}`);
-
-    // Pushes with a workflow's own token start no checks, so start the configured ones
-    if (!dryRun && outcome.commits.length > 0) {
-      await dispatchAfterPush({
-        forge: roles.fixer,
-        workflows: config.dispatch,
-        branch: head.headBranch,
-        log: (message) => console.error(`autoreview: ${message}`),
+      const usage = {};
+      const outcome = await untilStopped(async (signal) => {
+        try {
+          return await deliberate({
+            number: pr,
+            config,
+            checkout,
+            ...roles,
+            agents: copilotAgents({ config, checkout, usage, log, signal }),
+            prepareEnvironment: container
+              ? () => container.start(checkout, { signal, log, usesToken })
+              : undefined,
+            usage,
+            push: !dryRun,
+            heavy: values.heavy,
+            force: values.force,
+            configSha: trusted ? head.baseSha : undefined,
+            link: runLink(remote),
+            notice: values.notice,
+            signal,
+            stopGraceMs: STOP_GRACE_MS - 1000,
+            log,
+          });
+        } finally {
+          if (container) {
+            try {
+              await container.close();
+            } catch (error) {
+              closeError = error;
+            }
+          }
+        }
       });
+      log(JSON.stringify(outcome));
+
+      // Pushes with a workflow's own token start no checks, so start the configured ones
+      if (!dryRun && outcome.commits.length > 0) {
+        await dispatchAfterPush({
+          forge: roles.fixer,
+          workflows: config.dispatch,
+          branch: head.headBranch,
+          log,
+        });
+      }
+      if (closeError !== undefined) {
+        throw closeError;
+      }
     }
+  } catch (error) {
+    primaryError = error;
+    if (closeError !== undefined && closeError !== error) {
+      log(`dev container cleanup failed: ${errorMessage(closeError)}`);
+    }
+    throw error;
   } finally {
-    await cleanup();
+    try {
+      await cleanup();
+    } catch (error) {
+      if (primaryError !== undefined) {
+        log(`workspace cleanup failed: ${errorMessage(error)}`);
+      } else {
+        cleanupError = error;
+      }
+    }
   }
+  if (cleanupError !== undefined) {
+    throw cleanupError;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** How long a cancelled run has to wind down before the process exits. */
@@ -209,9 +259,11 @@ async function prepare(options: {
   dir?: string;
   number: number;
   sha: string;
-}): Promise<{ checkout: Checkout; cleanup: () => Promise<void> }> {
+  baseSha: string;
+  devcontainer: boolean;
+}): Promise<{ checkout: Checkout; cleanup: () => Promise<void>; container?: DevContainer }> {
   // Fetch the head through its pull ref, which exists even if the branch is gone
-  const { repo, dir, number, sha } = options;
+  const { repo, dir, number, sha, baseSha } = options;
   const source = new Checkout(dir ?? repo);
   await source.git(
     "fetch",
@@ -219,7 +271,12 @@ async function prepare(options: {
     "origin",
     `+refs/pull/${number}/head:refs/remotes/origin/pull/${number}`,
   );
-  if (dir) {
+  if (options.devcontainer) {
+    if (baseSha !== sha && !(await hasCommit(source, baseSha))) {
+      await source.git("fetch", "--quiet", "origin", baseSha);
+    }
+    return projectWorkspace(source, sha, baseSha);
+  } else if (dir) {
     await source.git("checkout", "--quiet", "--detach", sha);
     return { checkout: source, cleanup: async () => {} };
   }
@@ -233,6 +290,15 @@ async function prepare(options: {
       await source.git("worktree", "remove", "--force", worktree);
     },
   };
+}
+
+async function hasCommit(checkout: Checkout, sha: string): Promise<boolean> {
+  try {
+    await checkout.git("cat-file", "-e", `${sha}^{commit}`);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 await main();

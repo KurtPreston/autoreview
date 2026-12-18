@@ -4,6 +4,22 @@
 // state file beside it), writing any files a step lists first, and appends each call's
 // arguments and cwd to $FAKE_COPILOT.log.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+
+if (process.argv[2] === "--version") {
+  process.exit(0);
+}
+if (process.argv[2] === "--check") {
+  assert.equal(process.env.COPILOT_GITHUB_TOKEN, undefined);
+  const expected = readFileSync("value", "utf8");
+  assert.ok(readFileSync("../a.ts", "utf8").includes(expected));
+  process.exit(0);
+}
+if (process.env.FAKE_COPILOT === "/tmp/autoreview/steps.json") {
+  assert.equal(process.env.COPILOT_GITHUB_TOKEN, "synthetic-copilot");
+  assert.equal(process.env.GITHUB_TOKEN, undefined);
+  assert.equal(process.env.COPILOT_HOME, "/tmp/autoreview-home");
+}
 
 interface Step {
   stdout?: string;

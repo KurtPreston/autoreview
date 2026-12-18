@@ -11,6 +11,7 @@ export type ForgeKind = "github" | "gitea";
 export interface Roles {
   reviewer: Forge;
   fixer: Forge;
+  usesToken: (candidate: string) => boolean;
 }
 
 /** Hooks for tests: the environment, and how to ask gh for its token. */
@@ -67,7 +68,11 @@ export async function forges(remote: Remote, lookup: Lookup = {}): Promise<Roles
   // Separate identities, when the workflow has a bot for each role
   const { AUTOREVIEW_REVIEWER_TOKEN: reviewer, AUTOREVIEW_FIXER_TOKEN: fixer } = env;
   if (reviewer && fixer) {
-    return { reviewer: make(reviewer), fixer: make(fixer) };
+    return {
+      reviewer: make(reviewer),
+      fixer: make(fixer),
+      usesToken: (value) => value === reviewer || value === fixer,
+    };
   }
 
   // Otherwise both roles post as whoever the one token belongs to
@@ -83,7 +88,7 @@ export async function forges(remote: Remote, lookup: Lookup = {}): Promise<Roles
     throw new Error(`no token for ${remote.url}: set the AUTOREVIEW_* tokens or ${hint}`);
   }
   const shared = make(token);
-  return { reviewer: shared, fixer: shared };
+  return { reviewer: shared, fixer: shared, usesToken: (value) => value === token };
 }
 
 /** A GitHub token: the workflow's or one in the environment, else gh's login. */

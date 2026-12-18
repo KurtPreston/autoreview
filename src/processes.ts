@@ -1,6 +1,24 @@
 /** Child processes stopped together with everything they start. */
-import { spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
-import type { Readable } from "node:stream";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+
+/** Only agent and check commands use the project environment. Git stays on the host. */
+export interface Execution {
+  /** Shared scratch space when the agent sees different paths than the host. */
+  tasks?: { host: string; guest: string };
+  /** Distinguish a failed project check from a failed execution transport. */
+  checkResult?(code: number | null, stderr: string): { code: number; stderr: string };
+  launch(command: {
+    kind: "agent" | "check";
+    bin: string;
+    args: string[];
+    cwd: string;
+    env?: NodeJS.ProcessEnv;
+  }): ReturnType<typeof spawnGroup>;
+}
+
+export const host: Execution = {
+  launch: ({ bin, args, cwd, env }) => spawnGroup(bin, args, { cwd, env }),
+};
 
 /** How long a process group has to stop after SIGTERM before it's killed. */
 export const KILL_AFTER_MS = 2000;
@@ -12,13 +30,21 @@ export const KILL_AFTER_MS = 2000;
 export function spawnGroup(
   command: string,
   args: string[],
-  options: { cwd: string; env?: NodeJS.ProcessEnv },
-): ChildProcessByStdio<null, Readable, Readable> {
-  return spawn(command, args, {
-    ...options,
+  options: { cwd: string; env?: NodeJS.ProcessEnv; input?: string },
+): ChildProcessWithoutNullStreams {
+  const child = spawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
     detached: true,
-    stdio: ["ignore", "pipe", "pipe"],
   });
+  // A failed launch can close the pipe before the parent writes its input.
+  child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE") {
+      child.emit("error", error);
+    }
+  });
+  child.stdin.end(options.input);
+  return child;
 }
 
 /**

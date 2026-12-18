@@ -54,6 +54,6 @@ jobs:
       - uses: {{uses}}
         with:
           pr: ${{ github.event.pull_request.number || needs.pr.outputs.number }}
-          copilot-token: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+{{devcontainer}}          copilot-token: ${{ secrets.COPILOT_GITHUB_TOKEN }}
           reviewer-token: ${{ secrets.AUTOREVIEW_REVIEWER_TOKEN }}
           fixer-token: ${{ secrets.AUTOREVIEW_FIXER_TOKEN }}

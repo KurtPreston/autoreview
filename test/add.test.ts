@@ -219,3 +219,45 @@ test("--vendor copies the action into the repository and uses the copy", async (
   }
   assert.ok(!existsSync(join(repo, ".github/actions/autoreview/stale.txt")));
 });
+
+for (const forge of ["github", "gitea"]) {
+  test(`${forge} only skips host installs with explicit container opt-in`, async () => {
+    const create = forge === "github" ? githubProject : project;
+    const files = { "package-lock.json": "{}", ".devcontainer.json": "{}" };
+    process.env.GITEA_TOKEN = "t";
+    for (const devcontainer of [false, true]) {
+      const { repo, fetch } = create(files);
+      const options = {
+        ...githubOptions,
+        repo,
+        fetch,
+        devcontainer,
+        vendor: true,
+        log: () => {},
+        reviewer: "reviewer-bot",
+        fixer: "fixer-bot",
+        setupActions: ["example/setup@v1"],
+      };
+      await add(options);
+      const path = join(repo, `.${forge}/workflows/autoreview.yml`);
+      const workflow = readFileSync(path, "utf8");
+      assert.match(workflow, /uses: example\/setup@v1/);
+      assert.equal(workflow.includes("npm ci"), !devcontainer);
+      assert.equal(workflow.includes('devcontainer: "true"'), devcontainer);
+      assert.doesNotMatch(workflow, /\{\{\w+\}\}/);
+      if (devcontainer) {
+        assert.match(
+          workflow,
+          /devcontainer: "true"\n {10}copilot-token: \$\{\{ secrets.COPILOT_GITHUB_TOKEN \}\}/,
+        );
+        assert.doesNotMatch(workflow, /copilot-requests:|github\.token/);
+        assert.ok(existsSync(join(repo, `.${forge}/actions/autoreview/src/devcontainer.ts`)));
+      }
+      if (forge === "gitea") {
+        assert.doesNotMatch(workflow.split("\n  autoreview:")[0], /devcontainer:|copilot-token:/);
+      }
+      await add({ ...options, devcontainer: !devcontainer });
+      assert.equal(readFileSync(path, "utf8"), workflow);
+    }
+  });
+}

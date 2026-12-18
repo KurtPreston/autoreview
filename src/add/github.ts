@@ -1,6 +1,5 @@
 // Enable autoreview on a GitHub repository: write its workflow and config, and create its
 // labels. Both roles post as the workflow's own token, so there are no bots or secrets.
-import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CONFIG_FILE, DEFAULTS } from "../config.ts";
@@ -11,7 +10,7 @@ import {
   fill,
   guessConfig,
   nonEmpty,
-  setupSteps,
+  projectSetup,
   template,
   writeConfig,
   writeNew,
@@ -56,15 +55,17 @@ export async function addGitHub(remote: Remote, options: AddOptions): Promise<vo
     : "";
 
   // The workflow, with the project's setup when it uses npm
-  const npm = existsSync(join(repo, "package-lock.json"));
   await writeNew(
     join(repo, WORKFLOW),
     fill(await template("github.yml"), {
       runsOn: options.runsOn,
       uses,
       workflowRun,
-      setup: npm ? await template("npm-setup.yml") : "",
-      setupActions: setupSteps(options.setupActions ?? []),
+      ...(await projectSetup(options)),
+      copilotPermission: options.devcontainer ? "" : "  copilot-requests: write\n",
+      copilotToken: options.devcontainer
+        ? "${{ secrets.COPILOT_GITHUB_TOKEN }}"
+        : "${{ secrets.COPILOT_GITHUB_TOKEN || github.token }}",
     }),
     log,
   );
@@ -83,7 +84,11 @@ export async function addGitHub(remote: Remote, options: AddOptions): Promise<vo
     await github.ensureLabel(label);
   }
   log(`labels ${labels.join(", ")} are ready`);
-  if (Object.values(options.secrets).some(Boolean)) {
+  if (options.devcontainer) {
+    log(
+      "set COPILOT_GITHUB_TOKEN to a separate Copilot-only secret; check existing workflows manually",
+    );
+  } else if (Object.values(options.secrets).some(Boolean)) {
     log("GitHub needs no secrets: the workflow's own token posts, pushes and runs Copilot");
   }
 }

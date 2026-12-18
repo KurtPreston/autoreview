@@ -23,6 +23,7 @@ export interface AddOptions {
   log: (message: string) => void;
   /** Copy the action into the repository instead of fetching it from GitHub. */
   vendor?: boolean;
+  devcontainer?: boolean;
   /** Injected for tests. */
   fetch?: typeof fetch;
 }

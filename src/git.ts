@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { spawnGroup, stopGroup } from "./processes.ts";
+import { host, stopGroup, type Execution } from "./processes.ts";
 
 const exec = promisify(execFile);
 
@@ -12,9 +12,11 @@ export const TRAILER = { key: "Autoreview", value: "fixer" };
 /** Git and shell commands in one checkout. */
 export class Checkout {
   readonly dir: string;
+  readonly execution: Execution;
 
-  constructor(dir: string) {
+  constructor(dir: string, execution: Execution = host) {
     this.dir = dir;
+    this.execution = execution;
   }
 
   async git(...args: string[]): Promise<string> {
@@ -61,9 +63,9 @@ export class Checkout {
   }
 
   /** Push the checkout's head to a branch, never forcing. Returns false when the branch moved. */
-  async push(branch: string): Promise<boolean> {
+  async push(branch: string, commit = "HEAD"): Promise<boolean> {
     try {
-      await this.git("push", "--quiet", "origin", `HEAD:refs/heads/${branch}`);
+      await this.git("push", "--quiet", "origin", `${commit}:refs/heads/${branch}`);
       return true;
     } catch (error) {
       const message = String((error as { stderr?: string }).stderr ?? error);
@@ -130,7 +132,12 @@ export class Checkout {
         reject(signal.reason);
         return;
       }
-      const child = spawnGroup("sh", ["-c", command], { cwd: join(this.dir, cwd) });
+      const child = this.execution.launch({
+        kind: "check",
+        bin: "sh",
+        args: ["-c", command],
+        cwd: join(this.dir, cwd),
+      });
 
       // Keep only what the tail could show, and a character more to tell it was cut
       let stdout = "";
@@ -148,12 +155,24 @@ export class Checkout {
       // Settle once the command and anything holding its output have stopped
       child.on("error", (error) => {
         settled();
+        if (this.execution.checkResult) {
+          reject(error);
+          return;
+        }
         resolve({ ok: false, output: tail(error.message) });
       });
       child.on("close", (code) => {
         settled();
         if (signal?.aborted) {
           reject(signal.reason);
+          return;
+        }
+        try {
+          if (this.execution.checkResult) {
+            ({ code, stderr } = this.execution.checkResult(code, stderr));
+          }
+        } catch (error) {
+          reject(error);
           return;
         }
         const output = tail(stdout + stderr);

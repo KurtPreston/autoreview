@@ -74,6 +74,8 @@ export function setup(
     dryRun?: boolean;
     /** Read folder configs from the pull request's base, as `--trusted-config` does. */
     trustBase?: boolean;
+    /** Prepare a project environment before deliberating, as `--devcontainer` does. */
+    prepareEnvironment?: () => Promise<void>;
   } = {},
 ): Setup {
   const { origin, work } = repository();
@@ -133,6 +135,7 @@ export function setup(
       reviewer: new MemoryForge(store, "reviewer-bot"),
       fixer: new MemoryForge(store, "fixer-bot"),
       agents,
+      prepareEnvironment: options.prepareEnvironment,
       usage: {},
       push: !options.dryRun,
       heavy: false,

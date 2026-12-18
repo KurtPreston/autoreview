@@ -1,6 +1,6 @@
 # Autoreview: agents deliberate pull requests. The "autoreview" label runs a reviewer, and
 # "autofix" a fixer that fixes, replies or defers to the author. Added by autoreview's add.sh.
-# It posts and pushes as github-actions[bot], with the Copilot CLI billed to the organization.
+# It posts and pushes as github-actions[bot].
 name: Autoreview
 
 on:
@@ -21,8 +21,7 @@ permissions:
   actions: write
   checks: read
   statuses: write
-  copilot-requests: write
-
+{{copilotPermission}}
 # One run per pull request at a time; a newer one waits rather than cancelling
 concurrency:
   group: autoreview-${{ github.event.pull_request.number || github.event.check_suite.pull_requests[0].number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
@@ -52,6 +51,4 @@ jobs:
       # Deliberate: review, fix and reply, and defer what's for the author
       - uses: {{uses}}
         with:
-          # The workflow's own token, unless a COPILOT_GITHUB_TOKEN secret holds a token with
-          # the "Copilot Requests" permission, for accounts whose Copilot policy refuses it
-          copilot-token: ${{ secrets.COPILOT_GITHUB_TOKEN || github.token }}
+{{devcontainer}}          copilot-token: {{copilotToken}}

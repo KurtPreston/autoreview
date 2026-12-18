@@ -13,6 +13,8 @@ Both agents run through the Copilot CLI. Each has its own label, and a run start
 - **`autofix`** runs the fixer. Alone, it answers every open thread, including those other bots and people open, leaves its answers open for whoever opened the thread, and notices and fixes failing CI checks on the pull request.
 - **Both** run the full deliberation: the fixer answers, and the reviewer verifies every answer, including those in threads it didn't open.
 
+Agents and checks run on the host by default. If your project needs its own toolchain, you can [run them in a dev container](#optional-dev-containers).
+
 ## How it works
 
 A deterministic loop (`src/loop.ts`) does all the git and forge work, through a `Forge` interface (`src/forge.ts`) with GitHub and Gitea implementations. Each agent call is one `copilot -p` run that answers with a JSON verdict, which is checked against a schema (`src/schemas.ts`) and retried once if invalid. Within a run, each role reuses one CLI session across turns and retries so it keeps its context. Agents never post, push or resolve anything themselves.
@@ -106,7 +108,40 @@ On Gitea, runs start on pull request events and on failed CI workflows (`workflo
 
 ### `add.sh` options
 
-`--ref` (the autoreview ref the workflow uses, default `main`), `--vendor` (copy the action into the repository), `--setup-action` (a step to run before deliberating, repeatable; see [Standing instructions](#standing-instructions)), `--runs-on` (the runner label), and on Gitea `--secrets` and `--reviewer`/`--fixer` (bot names). The forge is chosen from the repository's origin.
+`--ref` (the autoreview ref the workflow uses, default `main`), `--vendor` (copy the action into the repository), [`--devcontainer`](#optional-dev-containers), `--setup-action` (a step to run before deliberating, repeatable; see [Standing instructions](#standing-instructions)), `--runs-on` (the runner label), and on Gitea `--secrets` and `--reviewer`/`--fixer` (bot names). The forge is chosen from the repository's origin.
+
+## Optional dev containers
+
+Use a dev container when the agents and checks need the same tools developers use. The project defines the environment; the person running autoreview chooses whether to use it.
+
+| How you run it                               | What happens                                                                  |
+| -------------------------------------------- | ----------------------------------------------------------------------------- |
+| Default                                      | Run on the host, even if the project has a dev container. No Docker required. |
+| `devcontainer: true` or `run --devcontainer` | Start one container at the pull request head for all agent calls and checks.  |
+| Opted in but setup fails                     | Stop before the first agent call. Never fall back to the host.                |
+
+**Only opt in for trusted pull requests.** A [dev container definition](https://containers.dev/implementors/json_reference/) can run commands on the host and request mounts. This is not a sandbox, even with `--dry-run`. Container runs skip pull requests whose head isn't a branch of the repository, such as forks, whichever role is enabled. Don't combine it with `--trusted-config`: trusting only the base isn't enough to run setup from the head.
+
+1. Commit either `.devcontainer/devcontainer.json` or `.devcontainer.json`. Use a single Linux image or Dockerfile with Git, `sh` and a user who can write to the mounted checkout. Docker Compose isn't supported. Install project dependencies in lifecycle commands such as `postCreateCommand`. Keep generated files ignored and the checkout clean. Leave the checks themselves in [`.autoreview.json`](#configuration).
+2. Use a runner with a local Docker engine that can bind-mount the workspace. Store a **separate** [fine-grained token](https://github.com/settings/personal-access-tokens/new) with **Copilot Requests** and no repository write access as `COPILOT_GITHUB_TOKEN`. On GitHub use `gh secret set COPILOT_GITHUB_TOKEN --repo OWNER/REPO`; on Gitea use Actions secrets. Autoreview rejects missing or reused forge tokens, but can't verify the permissions you granted.
+3. For a new workflow, run `./add.sh path/to/repo --devcontainer`. For an existing one, remove host project installs such as `npm ci` once the container handles them. Keep checkout and any standing-instruction steps. Add these inputs to the deliberation step, replacing any `github.token` fallback:
+
+   ```yaml
+   with:
+     devcontainer: true
+     copilot-token: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+   ```
+
+To try it locally, set `COPILOT_GITHUB_TOKEN` separately from your forge login and run the following from the autoreview clone. `npm ci` installs the pinned [Dev Container CLI](https://github.com/devcontainers/cli); the action installs it for you.
+
+```sh
+npm ci
+PATH="$PWD/node_modules/.bin:$PATH" ./src/autoreview.ts run --repo path/to/repo --pr 42 --devcontainer --dry-run
+```
+
+Look for `dev container ready` before the first agent call. If startup fails, check `docker info`, the setup command in the log, and whether setup changed tracked files or created unignored files. Setup has 15 minutes. The host stages the Linux Copilot executable with `npm` and `tar`; the image doesn't need Node for autoreview.
+
+The container sees a disposable checkout with Git history but no authenticated remote. The host commits, pushes and posts. Only agent calls receive the Copilot token, not setup or the checks run by the loop. The container and scratch checkout are removed after the run.
 
 ## Configuration
 
@@ -148,7 +183,7 @@ packages/web/.autoreview.json {"checks": ["npm ci && npm run build"]}
 
 Here, a fix to `packages/api/src/routes.ts` must pass `npm run lint` at the root, then `npm ci && npm run typecheck` in `packages/api`, and `npm test` there too on a heavy runner. `packages/web`'s checks don't run. The agents read `AGENTS.md`, `packages/AGENTS.md` and `packages/api/docs/api.md`.
 
-The workflow template runs `npm ci` only at the root, so a folder whose checks need its own dependencies installs them itself, as above.
+In host mode the workflow template runs `npm ci` only at the root, so a folder whose checks need its own dependencies installs them itself, as above.
 
 ### Instruction files
 
@@ -166,13 +201,15 @@ Autoreview runs the deliberation. It doesn't decide what conventions the agents 
 
 On GitHub, name actions as `KurtPreston/dotagents@main` rather than by URL. `add.sh --setup-action <uses>` writes such steps into a new workflow.
 
+In container mode, autoreview copies only `copilot-instructions.md` and `instructions/` from `COPILOT_HOME` into a fresh Copilot home. It doesn't share host settings, logins or previous sessions.
+
 ## The action
 
-`action.yml` is a composite action that uses only GitHub-owned actions. It sets up Node and the Copilot CLI, points the checkout's `origin` at the pushing token and names commits after its user (`setup-git.sh`), and runs the loop from a copy outside the checkout. Its inputs are `copilot-token` (default: the workflow's token), `reviewer-token`, `fixer-token`, `token` (the fallback, default: the workflow's token), `pr`, `heavy` and `copilot-version`.
+`action.yml` is a composite action that uses only GitHub-owned actions. It sets up Node and the CLI, points the checkout's `origin` at the pushing token and names commits after its user (`setup-git.sh`), and runs the loop from a copy outside the checkout. Its inputs are `copilot-token` (default on the host: the workflow's token), `reviewer-token`, `fixer-token`, `token` (the fallback, default: the workflow's token), `pr`, `heavy`, `copilot-version` and [`devcontainer`](#optional-dev-containers) (default: `false`).
 
 Agents run without the forge tokens in their environment, so the Copilot CLI uses `copilot-token` and only the loop can post or push.
 
-The workflow template installs the project's npm dependencies first, when it has a lockfile, so the checks can run.
+In host mode the workflow template installs the project's npm dependencies first when it has a lockfile.
 
 ## Running it locally
 
@@ -204,6 +241,8 @@ npm run typecheck && npm run lint && npm run format:check && npm test
 ```
 
 The tests run whole deliberations against a real git repository with a bare origin, an in-memory forge (`src/memory.ts`), and scripted agents. They also run the agent runner against a fake Copilot CLI (`test/fake-copilot.ts`). `.github/workflows/checks.yml` and `.gitea/workflows/checks.yml` run the same commands on every push and pull request.
+
+With local Docker, run `npm run test:devcontainer` separately. It uses a fake Copilot CLI, a disposable Git origin and no live tokens. Expect both push and dry-run scenarios to retry a failed nested check and finish verification, and the cancellation cases to remove only their own containers. GitHub runs this suite in a separate job.
 
 ## Not yet
 

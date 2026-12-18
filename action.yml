@@ -7,7 +7,12 @@ inputs:
       A GitHub token the Copilot CLI may use. On GitHub, the workflow's own token works when the
       job has the copilot-requests permission, billing the organization; on Gitea, pass a GitHub
       token with the "Copilot Requests" permission.
-    default: ${{ github.token }}
+    default: ""
+  devcontainer:
+    description: >-
+      Run agents and checks in the trusted PR head's dev container. Requires local Docker
+      and a separate Copilot-only copilot-token. Never falls back to the host.
+    default: "false"
   reviewer-token:
     description: Token of the reviewer bot account. With fixer-token, each role posts as its own user.
     default: ""
@@ -62,17 +67,26 @@ runs:
         fi
         echo "pr=$pr" >> "$GITHUB_OUTPUT"
 
-    # Install the Copilot CLI; it reads instructions from COPILOT_HOME, which earlier steps may set.
+    # Install only the CLI the host runs: Copilot or the Dev Container CLI.
     # Install it into the job's own temp directory, not globally: a runner's tool cache is shared
     # by concurrent jobs, and one job reinstalling it there unlinks `copilot` under another.
-    - name: Set up the Copilot CLI
+    - name: Set up the execution CLI
       if: inputs.deliberate != 'false' && steps.find.outputs.pr != ''
       shell: bash
       env:
         COPILOT_VERSION: ${{ inputs.copilot-version }}
+        DEVCONTAINER: ${{ inputs.devcontainer }}
       run: |
         prefix="${RUNNER_TEMP:-/tmp}/autoreview-copilot"
-        npm install --prefix "$prefix" --no-save --no-package-lock --no-fund --no-audit "@github/copilot@$COPILOT_VERSION"
+        case "$DEVCONTAINER" in
+          true)
+            version="$(node -p 'require(process.env.GITHUB_ACTION_PATH + "/package.json").devDependencies["@devcontainers/cli"]')"
+            package="@devcontainers/cli@$version"
+            ;;
+          false) package="@github/copilot@$COPILOT_VERSION" ;;
+          *) echo "devcontainer must be true or false" >&2; exit 1 ;;
+        esac
+        npm install --prefix "$prefix" --no-save --no-package-lock --no-fund --no-audit "$package"
         echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
 
     # Let the posting identity fetch and push, and sign commits as it
@@ -88,7 +102,9 @@ runs:
       if: inputs.deliberate != 'false' && steps.find.outputs.pr != ''
       shell: bash
       env:
-        COPILOT_GITHUB_TOKEN: ${{ inputs.copilot-token }}
+        COPILOT_GITHUB_TOKEN: ${{ inputs.copilot-token || (inputs.devcontainer == 'false' && github.token) || '' }}
+        DEVCONTAINER: ${{ inputs.devcontainer }}
+        AUTOREVIEW_COPILOT_VERSION: ${{ inputs.copilot-version }}
         AUTOREVIEW_REVIEWER_TOKEN: ${{ inputs.reviewer-token }}
         AUTOREVIEW_FIXER_TOKEN: ${{ inputs.fixer-token }}
         GITEA_TOKEN: ${{ inputs.token }}
@@ -103,6 +119,7 @@ runs:
         cp -R "$GITHUB_ACTION_PATH/src" "$GITHUB_ACTION_PATH/prompts" "$GITHUB_ACTION_PATH/package.json" "$tool/"
 
         args=(run --pr "$PR" --checkout "$GITHUB_WORKSPACE")
+        if [[ "$DEVCONTAINER" == "true" ]]; then args+=(--devcontainer); fi
         if [[ "$HEAVY" == "true" ]]; then args+=(--heavy); fi
         # exec, so the runner's cancellation signals reach node rather than stopping only bash
         exec node --use-system-ca "$tool/src/autoreview.ts" "${args[@]}"

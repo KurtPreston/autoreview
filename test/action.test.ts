@@ -28,7 +28,10 @@ test("the action passes every variable the tool reads", () => {
     }
     assert.match(action, new RegExp(`^\\s+${name}:`, "m"), `action.yml doesn't set ${name}`);
   }
-  assert.match(action, /COPILOT_GITHUB_TOKEN: \$\{\{ inputs\.copilot-token \}\}/);
+  assert.match(
+    action,
+    /COPILOT_GITHUB_TOKEN: .*inputs\.copilot-token .*inputs\.devcontainer == 'false' && github\.token/,
+  );
 });
 
 test("the files the action runs exist", () => {

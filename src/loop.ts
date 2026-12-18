@@ -40,6 +40,8 @@ export interface Deliberation {
   reviewer: Forge;
   fixer: Forge;
   agents: Agents;
+  /** Prepare the project environment only after the pull request passes the skip checks. */
+  prepareEnvironment?: () => Promise<void>;
   /** Agent calls per model, for the summary. */
   usage: Usage;
   /** Push fixes to the branch; off for dry runs. */
@@ -127,11 +129,18 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     };
   }
 
-  // The fixer needs a branch to push to, and every role a clean checkout at the head
+  // The fixer needs a branch to push to, and container setup needs a branch of this repository
   if (roles.fix && input.push && !pr.headBranch) {
     return {
       ...outcome,
       skipped: "fixes can't be pushed: the head isn't a branch of this repository",
+    };
+  }
+  if (input.prepareEnvironment && !pr.headBranch) {
+    return {
+      ...outcome,
+      skipped:
+        "the project environment can't be prepared: the head isn't a branch of this repository",
     };
   }
   if (input.notice) {
@@ -183,6 +192,10 @@ async function deliberateFrom(
   await progress.working(roles.review ? "Reviewing" : "Answering threads");
   if ((await checkout.head()) !== pr.headSha || (await checkout.dirty())) {
     throw new Error(`the checkout must be clean at the pull request's head ${pr.headSha}`);
+  }
+  if (setUp.prepareEnvironment) {
+    await progress.working("Preparing project environment");
+    await setUp.prepareEnvironment();
   }
 
   // Add convention files found in, or listed by, the folders the pull request changes, and the
