@@ -209,3 +209,99 @@ esac
   );
   assert.ok(!existsSync(containerState));
 });
+
+test("lockfile lookup matches the Dev Container CLI naming for both config locations", async (t) => {
+  const cases = [
+    {
+      config: ".devcontainer/devcontainer.json",
+      lock: ".devcontainer/devcontainer-lock.json",
+      flag: "--frozen-lockfile",
+    },
+    {
+      config: ".devcontainer/devcontainer.json",
+      lock: ".devcontainer/.devcontainer-lock.json",
+      flag: "--no-lockfile",
+    },
+    {
+      config: ".devcontainer/devcontainer.json",
+      lock: undefined,
+      flag: "--no-lockfile",
+    },
+    {
+      config: ".devcontainer.json",
+      lock: ".devcontainer-lock.json",
+      flag: "--frozen-lockfile",
+    },
+    {
+      config: ".devcontainer.json",
+      lock: "devcontainer-lock.json",
+      flag: "--no-lockfile",
+    },
+    {
+      config: ".devcontainer.json",
+      lock: undefined,
+      flag: "--no-lockfile",
+    },
+  ];
+
+  const originalPath = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = originalPath;
+  });
+
+  for (const entry of cases) {
+    const { work } = repository();
+    const root = join(work, "..");
+    const bin = join(root, "bin");
+    const argsLog = join(root, "up-args.log");
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, "devcontainer"),
+      `#!/bin/sh
+if [ "$1" = "read-configuration" ]; then
+  printf '{"configuration":{"image":"fake"}}\n'
+  exit 0
+fi
+if [ "$1" = "up" ]; then
+  printf '%s\n' "$*" > "${argsLog}"
+  exit 1
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(bin, "docker"),
+      `#!/bin/sh
+if [ "$1" = "info" ]; then
+  printf '29.0.0\n'
+fi
+`,
+      { mode: 0o755 },
+    );
+
+    if (entry.config.includes("/")) {
+      mkdirSync(join(work, ".devcontainer"), { recursive: true });
+    }
+    writeFileSync(join(work, entry.config), '{"image":"fake"}');
+    if (entry.lock) {
+      writeFileSync(join(work, entry.lock), '{"features":{}}');
+    }
+
+    process.env.PATH = `${bin}:${originalPath ?? ""}`;
+    process.env.COPILOT_GITHUB_TOKEN = "separate";
+    const container = new DevContainer(work);
+    await assert.rejects(
+      container.start(new Checkout(work), { log: () => {}, usesToken: () => false }),
+      /devcontainer up failed/,
+    );
+    const args = readFileSync(argsLog, "utf8").trim().split(/\s+/);
+    assert.ok(
+      args.includes(entry.flag),
+      `${entry.config} with ${entry.lock ?? "no lockfile"}: expected ${entry.flag}, got ${args.join(" ")}`,
+    );
+    assert.ok(
+      !args.includes(entry.flag === "--frozen-lockfile" ? "--no-lockfile" : "--frozen-lockfile"),
+    );
+  }
+});

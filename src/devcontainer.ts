@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Checkout } from "./git.ts";
 import { spawnGroup, stopGroup, type Execution } from "./processes.ts";
@@ -41,6 +41,13 @@ function definition(dir: string): string {
     );
   }
   return join(dir, files[0]);
+}
+
+function lockfile(config: string): string {
+  return join(
+    dirname(config),
+    basename(config).startsWith(".") ? ".devcontainer-lock.json" : "devcontainer-lock.json",
+  );
 }
 
 /** Run setup in its own process group so cancellation also stops builds and lifecycle commands. */
@@ -182,7 +189,7 @@ export class DevContainer implements Execution {
     await mkdir(this.tasks.host);
     signal.throwIfAborted();
     this.#started = true;
-    const lock = existsSync(join(dirname(config), ".devcontainer-lock.json"));
+    const lock = existsSync(lockfile(config));
     const up = run(
       this.dir,
       [
