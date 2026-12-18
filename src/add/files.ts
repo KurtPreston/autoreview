@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { CONFIG_FILE } from "../config.ts";
+import type { AddOptions } from "./options.ts";
 
 const TEMPLATES = new URL("../../templates/", import.meta.url);
 
@@ -46,8 +47,18 @@ export async function writeConfig(
   await writeNew(join(repo, CONFIG_FILE), `${JSON.stringify(config, null, 2)}\n`, log);
 }
 
+/** A container installs project dependencies during lifecycle setup instead. */
+export async function projectSetup(options: AddOptions) {
+  const npm = !options.devcontainer && existsSync(join(options.repo, "package-lock.json"));
+  return {
+    setup: npm ? await template("npm-setup.yml") : "",
+    setupActions: setupSteps(options.setupActions ?? []),
+    devcontainer: options.devcontainer ? '          devcontainer: "true"\n' : "",
+  };
+}
+
 /** Workflow steps for the setup actions, or nothing without any. */
-export function setupSteps(actions: string[]): string {
+function setupSteps(actions: string[]): string {
   if (actions.length === 0) {
     return "";
   }
