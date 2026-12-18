@@ -162,7 +162,7 @@ export async function reviewNew(
   await tidy(run);
 
   // Post findings as threads, then the summary that records what was reviewed
-  const { notes } = await postFindings(run, pr, {
+  const { notes } = await postFindings(run, pr.headSha, {
     findings: review.findings.slice(0, MAX_FINDINGS),
     anchors: diffLines(diff),
   });
@@ -182,13 +182,13 @@ export async function reviewNew(
 }
 
 /**
- * Post findings that sit on lines the diff shows, and the pull request's diff too, as one
- * review. Returns notes for the rest, which can't be anchored, or would land in an existing
- * conversation, and among them those on lines the diff shows but the pull request's doesn't.
+ * Anchor findings to the commit reviewed, which may have advanced since the run started.
+ * Return notes for findings we can't post inline, and separately flag those on lines
+ * the reviewed diff shows but the pull request's doesn't.
  */
 export async function postFindings(
   run: Run,
-  pr: PullRequest,
+  commit: string,
   { findings, anchors }: { findings: Finding[]; anchors: Map<string, Set<number>> },
 ): Promise<{ notes: string[]; unshown: string[] }> {
   // Lines our findings already sit on; GitHub numbers further threads on a line `#2`, and so on
@@ -233,7 +233,7 @@ export async function postFindings(
   if (comments.length > 0) {
     await run.reviewer.review(run.number, {
       body: "🤖 **Autoreview reviewer** · review comments",
-      commit: pr.headSha,
+      commit,
       comments,
     });
   }

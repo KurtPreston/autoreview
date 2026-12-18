@@ -3,8 +3,20 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { FILE, git, key, reply, seedFinding, setup, verdict, type Setup } from "./harness.ts";
+import { MemoryForge } from "../src/memory.ts";
 import type { Answer } from "../src/schemas.ts";
+import {
+  FILE,
+  finding,
+  fix,
+  git,
+  key,
+  reply,
+  seedFinding,
+  setup,
+  verdict,
+  type Setup,
+} from "./harness.ts";
 
 const LINES = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
 
@@ -62,6 +74,31 @@ test("a finding on a line only a merge from the base changed isn't posted inline
   );
   const review = s.store.comments.filter((c) => c.body.includes('"kind":"review"')).at(-1);
   assert.match(review?.body ?? "", /Outside the diff[\s\S]*`README\.md:1`/);
+});
+
+test("a finding on a line added by the fixer targets the pushed commit", async (t) => {
+  const reviews = t.mock.method(MemoryForge.prototype, "review");
+  const { store, origin, run } = setup({
+    review: [{ summary: "One problem.", findings: [finding] }],
+    fix: [fix("n > 0\n    ? n * 2\n    : 0"), reply],
+    verify: [
+      (keys) => ({
+        ...verdict("resolved")(keys),
+        findings: [{ ...finding, line: 4, body: "Negative inputs now return zero." }],
+      }),
+      verdict("resolved"),
+    ],
+  });
+
+  // Like the host, show new lines only once the fixer has pushed them.
+  store.liveDiff = async () => git(origin, "diff", "main...ferns");
+  await run();
+  const pushed = git(origin, "rev-parse", "ferns");
+  assert.notEqual(pushed, store.pr.headSha);
+  assert.deepEqual(
+    reviews.mock.calls.map(({ arguments: [, review] }) => review.commit),
+    [store.pr.headSha, pushed],
+  );
 });
 
 test("in a dry run, a verify finding on a line a fix added is posted inline", async () => {
