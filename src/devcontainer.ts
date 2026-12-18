@@ -2,8 +2,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, realpath } from "node:fs/promises";
-import { dirname, join, posix, relative, resolve } from "node:path";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Checkout } from "./git.ts";
 import { spawnGroup, stopGroup, type Execution } from "./processes.ts";
@@ -106,20 +106,11 @@ export class DevContainer implements Execution {
       const config = definition(this.dir);
       this.#token = copilotToken(options.usesToken);
       const sha = await checkout.head();
-      const workspace = await this.#up(config, signal);
-      // A bind mount can have a different owner than the image's default user.
+      await this.#up(config, signal);
+      this.#workspace = await this.#verifyWorkspace(checkout, sha, signal);
       await run(
         this.dir,
-        this.execArgs(["git", "config", "--global", "--add", "safe.directory", workspace]),
-        signal,
-      );
-      const head = await run(this.dir, this.execArgs(["git", "rev-parse", "HEAD"]), signal);
-      if (head !== sha || (await checkout.head()) !== sha || (await checkout.dirty())) {
-        throw new Error("setup must leave a clean checkout at the pull request head");
-      }
-      await run(
-        this.dir,
-        this.execArgs(["sh", "-c", 'test -w . && test -w "$1"', "sh", this.tasks.guest]),
+        this.execArgs(["sh", "-c", 'test -w "$1"', "sh", this.tasks.guest]),
         signal,
       );
       const platform = await run(
@@ -203,6 +194,91 @@ export class DevContainer implements Execution {
     return remoteWorkspaceFolder;
   }
 
+  /** Resolve the mounted Git root inside the container and prove it shares edits with the host. */
+  async #verifyWorkspace(checkout: Checkout, sha: string, signal: AbortSignal): Promise<string> {
+    if ((await checkout.head()) !== sha || (await checkout.dirty())) {
+      throw new Error("setup must leave a clean checkout at the pull request head");
+    }
+    let root: string;
+    try {
+      root = await run(
+        this.dir,
+        this.execArgs(["git", "-c", "safe.directory=*", "rev-parse", "--show-toplevel"]),
+        signal,
+      );
+    } catch (error) {
+      if (signal.aborted) {
+        throw error;
+      }
+      throw new Error(
+        `workspace must be inside the mounted Git repository: ${(error as Error).message}`,
+        { cause: error },
+      );
+    }
+    if (!root || !posix.isAbsolute(root)) {
+      throw new Error("workspace must be inside the mounted Git repository");
+    }
+    // A bind mount can have a different owner than the image's default user.
+    await run(
+      this.dir,
+      this.execArgs(["git", "config", "--global", "--add", "safe.directory", root]),
+      signal,
+    );
+    const head = await run(
+      this.dir,
+      this.execArgs(["git", "-C", root, "rev-parse", "HEAD"]),
+      signal,
+    );
+    if (head !== sha) {
+      throw new Error("setup must leave a clean checkout at the pull request head");
+    }
+    // Prove the resolved Git root is a writable two-way bind mount of the host checkout.
+    const hostProbe = `.autoreview-host-${randomUUID()}`;
+    const guestProbe = `.autoreview-guest-${randomUUID()}`;
+    const hostNonce = randomUUID();
+    const guestNonce = randomUUID();
+    await writeFile(join(this.dir, hostProbe), hostNonce);
+    try {
+      try {
+        await run(
+          this.dir,
+          this.execArgs([
+            "sh",
+            "-c",
+            'test -d "$1" && test -w "$1" && [ "$(cat "$1/$2")" = "$3" ] && (umask 022 && printf "%s" "$4" > "$1/$5")',
+            "sh",
+            root,
+            hostProbe,
+            hostNonce,
+            guestNonce,
+            guestProbe,
+          ]),
+          signal,
+        );
+      } catch (error) {
+        if (signal.aborted) {
+          throw error;
+        }
+        throw new Error("workspace must share a writable bind mount with the repository root", {
+          cause: error,
+        });
+      }
+      let echoed = "";
+      try {
+        echoed = await readFile(join(this.dir, guestProbe), "utf8");
+      } catch {
+        // Missing or unreadable probe means container writes did not land in the host checkout.
+      }
+      if (echoed !== guestNonce) {
+        throw new Error("workspace must share a writable bind mount with the repository root");
+      }
+    } finally {
+      await rm(join(this.dir, hostProbe), { force: true });
+      await rm(join(this.dir, guestProbe), { force: true });
+    }
+    return root;
+  }
+
   execArgs(args: string[]): string[] {
     if (!this.#id || !this.#workspace) {
       throw new Error("dev container is not running");
@@ -214,15 +290,20 @@ export class DevContainer implements Execution {
     if (!this.#workspace || !this.#copilot || !this.#token) {
       throw new Error("dev container is not ready");
     }
-    const cwd = posix.join(this.#workspace, relative(this.dir, command.cwd));
+    const rel = relative(this.dir, command.cwd);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`command working directory is outside the checkout: ${command.cwd}`);
+    }
+    const cwd = posix.join(this.#workspace, ...rel.split(sep).filter(Boolean));
     const agent = command.kind === "agent";
     // Send the credential over stdin, never in an argument or in the container's environment.
     const args = agent
       ? [
           "sh",
           "-c",
-          'IFS= read -r COPILOT_GITHUB_TOKEN || exit 1; export COPILOT_GITHUB_TOKEN; export COPILOT_HOME="$1"; shift; exec "$@"',
+          'cd "$1" || exit 1; IFS= read -r COPILOT_GITHUB_TOKEN || exit 1; export COPILOT_GITHUB_TOKEN; export COPILOT_HOME="$2"; shift 2; exec "$@"',
           "sh",
+          cwd,
           "/tmp/autoreview-home",
           this.#copilot,
           ...command.args,

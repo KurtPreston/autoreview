@@ -31,9 +31,6 @@ process.env.GITHUB_TOKEN = "synthetic-forge";
 
 async function fixture(t: TestContext, config: object, files: Record<string, string> = {}) {
   const { work, origin, store } = setup({});
-  for (const [file, contents] of Object.entries(files)) {
-    writeFileSync(join(work, file), contents);
-  }
   const folder = join(work, ".devcontainer");
   mkdirSync(folder);
   const remoteEnv = { FAKE_COPILOT: "/tmp/autoreview/steps.json" };
@@ -50,6 +47,10 @@ async function fixture(t: TestContext, config: object, files: Record<string, str
   );
   copyFileSync(new URL("fake-copilot.ts", import.meta.url), join(folder, "fake-copilot.ts"));
   writeFileSync(join(folder, "Dockerfile"), `FROM ${image}\n`);
+  for (const [file, contents] of Object.entries(files)) {
+    mkdirSync(dirname(join(work, file)), { recursive: true });
+    writeFileSync(join(work, file), contents);
+  }
   git(work, "add", ".");
   git(work, "commit", "-m", "Add dev container");
   const head = git(work, "rev-parse", "HEAD");
@@ -128,6 +129,49 @@ test("setup cannot leave files for the fixer to commit", async (t) => {
     postCreateCommand: "touch unexpected",
   });
   await assert.rejects(container.start(checkout, options), /clean checkout/);
+});
+
+test("resolves the shared Git root when workspaceFolder points to a subdirectory", async (t) => {
+  const { checkout, container } = await fixture(t, {
+    image,
+    workspaceMount: "source=${localWorkspaceFolder},target=/src,type=bind",
+    workspaceFolder: "/src/nested",
+    onCreateCommand: "cp /src/.devcontainer/fake-copilot.ts /tmp/fixture-tool.ts",
+  });
+  await container.start(checkout, options);
+
+  // Root and nested checks both resolve relative to the mounted Git root, not workspaceFolder.
+  const rootCheck = await checkout.check("pwd && test -f a.ts");
+  assert.deepEqual(rootCheck, { ok: true, output: "/src\n" });
+  const nestedCheck = await checkout.check("pwd && test -f .autoreview.json", { cwd: "nested" });
+  assert.deepEqual(nestedCheck, { ok: true, output: "/src/nested\n" });
+
+  // Agents also run at the repository root and their edits are visible on the host.
+  const script = join(container.tasks.host, "steps.json");
+  const answer = { action: "fix", body: "Updated.", commit: "Update a.ts" };
+  writeFileSync(
+    script,
+    JSON.stringify([{ write: { "a.ts": "edited\n" }, stdout: JSON.stringify(answer) }]),
+  );
+  const agents = copilotAgents({ checkout, config: DEFAULTS, usage: {} });
+  assert.deepEqual(await agents.fix("Edit from root"), answer);
+  const call = JSON.parse(readFileSync(`${script}.log`, "utf8"));
+  assert.equal(call.cwd, "/src");
+  assert.equal(readFileSync(join(checkout.dir, "a.ts"), "utf8"), "edited\n");
+});
+
+test("rejects a separate non-shared checkout at the same HEAD before any agent call", async (t) => {
+  const { checkout, container } = await fixture(
+    t,
+    {
+      build: { dockerfile: "Dockerfile.copy" },
+      workspaceMount: "source=${localWorkspaceFolder},target=/host-repo,type=bind",
+      workspaceFolder: "/copy",
+      onCreateCommand: "cp -a /host-repo/. /copy",
+    },
+    { ".devcontainer/Dockerfile.copy": `FROM ${image}\nRUN mkdir -p /copy\n` },
+  );
+  await assert.rejects(container.start(checkout, options), /shared|bind mount/);
 });
 
 test("cleanup removes ignored nested directories created as root on a non-root host", async (t) => {
