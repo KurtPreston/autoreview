@@ -75,6 +75,9 @@ export class DevContainer implements Execution {
   #id?: string;
   #image?: string;
   #started = false;
+  #upTask?: Promise<void>;
+  #setupStop?: AbortController;
+  #detachAbort?: () => void;
   #workspace?: string;
   #copilot?: string;
   #token?: string;
@@ -94,7 +97,11 @@ export class DevContainer implements Execution {
     },
   ) {
     const timeout = AbortSignal.timeout(SETUP_MS);
-    const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+    const setupStop = new AbortController();
+    this.#setupStop = setupStop;
+    const signal = options.signal
+      ? AbortSignal.any([timeout, setupStop.signal, options.signal])
+      : AbortSignal.any([timeout, setupStop.signal]);
     const started = Date.now();
     const heartbeat = setInterval(() => {
       options.log(
@@ -106,7 +113,7 @@ export class DevContainer implements Execution {
       const config = definition(this.dir);
       this.#token = copilotToken(options.usesToken);
       const sha = await checkout.head();
-      await this.#up(config, signal);
+      await this.#up(config, signal, options);
       this.#workspace = await this.#verifyWorkspace(checkout, sha, signal);
       await run(
         this.dir,
@@ -135,27 +142,27 @@ export class DevContainer implements Execution {
         signal,
       );
       await run(this.dir, this.execArgs([this.#copilot, "--version"]), signal);
-      // A slow status update must not postpone stopping the agent past the job's grace period.
       signal.throwIfAborted();
-      options.signal?.addEventListener(
-        "abort",
-        () => {
-          this.close().catch((error) =>
-            options.log(`dev container cleanup failed: ${error.message}`),
-          );
-        },
-        { once: true },
-      );
       options.log("dev container ready");
     } catch (error) {
+      await this.close().catch((cleanupError) =>
+        options.log(`dev container cleanup failed: ${(cleanupError as Error).message}`),
+      );
       const reason = timeout.aborted ? "timed out after 15 minutes" : (error as Error).message;
       throw new Error(`dev container setup failed: ${reason}`, { cause: error });
     } finally {
       clearInterval(heartbeat);
+      if (this.#setupStop === setupStop) {
+        this.#setupStop = undefined;
+      }
     }
   }
 
-  async #up(config: string, signal: AbortSignal) {
+  async #up(
+    config: string,
+    signal: AbortSignal,
+    options: { signal?: AbortSignal; log: (text: string) => void },
+  ) {
     await exec("docker", ["info", "--format", "{{.ServerVersion}}"], {
       signal,
       env: containerEnv(),
@@ -171,10 +178,12 @@ export class DevContainer implements Execution {
     }
 
     // The CLI may create a container before a lifecycle command fails and returns no ID.
+    signal.throwIfAborted();
     await mkdir(this.tasks.host);
+    signal.throwIfAborted();
     this.#started = true;
     const lock = existsSync(join(dirname(config), ".devcontainer-lock.json"));
-    const result = await run(
+    const up = run(
       this.dir,
       [
         "up",
@@ -185,6 +194,29 @@ export class DevContainer implements Execution {
       ],
       signal,
     );
+    const upTask = up.then(
+      () => {},
+      () => {},
+    );
+    this.#upTask = upTask;
+    upTask.finally(() => {
+      if (this.#upTask === upTask) {
+        this.#upTask = undefined;
+      }
+    });
+    // Start cleanup on cancellation without waiting for status reporting or the outer finally.
+    const onAbort = () => {
+      this.close().catch((error) =>
+        options.log(`dev container cleanup failed: ${(error as Error).message}`),
+      );
+    };
+    this.#detachAbort = () => options.signal?.removeEventListener("abort", onAbort);
+    if (options.signal?.aborted) {
+      onAbort();
+    } else {
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+    }
+    const result = await up;
     const { containerId, remoteWorkspaceFolder } = JSON.parse(result);
     if (!containerId || !remoteWorkspaceFolder) {
       throw new Error("devcontainer up returned no container ID or workspace");
@@ -404,10 +436,7 @@ export class DevContainer implements Execution {
     }
   }
 
-  async #remove(): Promise<void> {
-    if (!this.#started) {
-      return;
-    }
+  async #removeContainers(): Promise<void> {
     const options = { env: containerEnv(), timeout: 2000 };
     const { stdout } = await exec(
       "docker",
@@ -418,6 +447,29 @@ export class DevContainer implements Execution {
     if (ids.length) {
       this.#image ??= await this.#containerImage(ids[0], options);
       await exec("docker", ["rm", "-fv", ...ids], options);
+    }
+  }
+
+  async #remove(): Promise<void> {
+    this.#detachAbort?.();
+    this.#detachAbort = undefined;
+    if (!this.#started) {
+      return;
+    }
+    this.#setupStop?.abort(new Error("dev container closed"));
+    const upTask = this.#upTask;
+    let firstError: unknown;
+    try {
+      await this.#removeContainers();
+    } catch (error) {
+      firstError = error;
+    }
+    if (upTask) {
+      // Wait for an in-flight `devcontainer up` to exit, then sweep again for late-created containers.
+      await upTask;
+      await this.#removeContainers();
+    } else if (firstError) {
+      throw firstError;
     }
     this.#started = false;
     this.#id = undefined;

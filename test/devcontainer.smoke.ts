@@ -123,6 +123,75 @@ test("cancelling a lifecycle command cleans up the running container", async (t)
   await assert.rejects(container.start(checkout, { ...options, signal }), /cancelled during setup/);
 });
 
+test("cancelling setup removes the container while failure status reporting is stalled", async (t) => {
+  const { checkout, container, store } = await fixture(t, {
+    image,
+    postCreateCommand: "touch started && sleep 60",
+  });
+  const stop = new AbortController();
+  const reviewer = new MemoryForge(store, "reviewer");
+  const setStatus = reviewer.setStatus.bind(reviewer);
+  let markStalled = () => {};
+  let releaseStatus = () => {};
+  const statusStalled = new Promise<void>((resolve) => (markStalled = resolve));
+  const unblockStatus = new Promise<void>((resolve) => (releaseStatus = resolve));
+  t.after(() => releaseStatus());
+  reviewer.setStatus = async (sha, status) => {
+    if (status.state === "error") {
+      markStalled();
+      await unblockStatus;
+    }
+    return setStatus(sha, status);
+  };
+
+  let settled = false;
+  const run = deliberate({
+    number: 7,
+    checkout,
+    usage: {},
+    config: DEFAULTS,
+    push: false,
+    heavy: false,
+    force: false,
+    reviewer,
+    fixer: new MemoryForge(store, "fixer"),
+    agents: copilotAgents({ checkout, usage: {}, config: DEFAULTS }),
+    prepareEnvironment: () => container.start(checkout, { ...options, signal: stop.signal }),
+    signal: stop.signal,
+    log: console.log,
+  });
+  run.then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+
+  const ids = () =>
+    execFileSync("docker", ["ps", "-aq", "--filter", `label=${container.label}`], {
+      encoding: "utf8",
+    }).trim();
+
+  // Wait until the lifecycle command is running inside the container, then cancel.
+  const startDeadline = Date.now() + 20_000;
+  while (!existsSync(join(checkout.dir, "started"))) {
+    assert.ok(Date.now() < startDeadline, "timed out waiting for postCreateCommand to start");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.notEqual(ids(), "", "expected a running container before cancellation");
+  stop.abort(new Error("cancelled during setup"));
+
+  // Cleanup must remove the container even while deliberate() is blocked on progress.failed().
+  await statusStalled;
+  const cleanDeadline = Date.now() + 10_000;
+  while (ids() !== "") {
+    assert.ok(Date.now() < cleanDeadline, "container was not removed while status write stalled");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(settled, false, "expected deliberate() to still be blocked on status write");
+
+  releaseStatus();
+  await assert.rejects(run, /cancelled during setup/);
+});
+
 test("setup cannot leave files for the fixer to commit", async (t) => {
   const { checkout, container } = await fixture(t, {
     image,

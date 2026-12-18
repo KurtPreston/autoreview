@@ -1,6 +1,6 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DevContainer } from "../src/devcontainer.ts";
@@ -87,7 +87,21 @@ test("missing or conflicting definitions fail before running any tools", async (
   await assert.rejects(start, /expected exactly one/);
 });
 
-test("missing Docker is an environment error, not a project check failure", async () => {
+test("missing Docker is an environment error, not a project check failure", async (t) => {
+  const originalHost = process.env.DOCKER_HOST;
+  const originalContext = process.env.DOCKER_CONTEXT;
+  t.after(() => {
+    if (originalHost === undefined) {
+      delete process.env.DOCKER_HOST;
+    } else {
+      process.env.DOCKER_HOST = originalHost;
+    }
+    if (originalContext === undefined) {
+      delete process.env.DOCKER_CONTEXT;
+    } else {
+      process.env.DOCKER_CONTEXT = originalContext;
+    }
+  });
   const { work } = repository();
   const checkout = new Checkout(work);
   const container = new DevContainer(work);
@@ -99,4 +113,99 @@ test("missing Docker is an environment error, not a project check failure", asyn
     container.start(checkout, { log: () => {}, usesToken: () => false }),
     /dev container setup failed: .*docker/i,
   );
+});
+
+test("cancelling setup coordinates with an in-flight up command to remove late-created containers", async (t) => {
+  const { work } = repository();
+  const root = join(work, "..");
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  const upStarted = join(root, "up-started");
+  const psCalled = join(root, "ps-called");
+  const containerState = join(root, "container-id");
+  const dockerLog = join(root, "docker.log");
+
+  // Fake devcontainer CLI: traps SIGTERM during `up`, waits until the first cleanup sweep runs,
+  // then creates a container right before exiting.
+  writeFileSync(
+    join(bin, "devcontainer"),
+    `#!/bin/sh
+if [ "$1" = "read-configuration" ]; then
+  printf '{"configuration":{"image":"fake"}}\n'
+  exit 0
+fi
+if [ "$1" = "up" ]; then
+  trap '
+    while [ ! -f "${psCalled}" ]; do sleep 0.02; done
+    printf "late-container-123\n" > "${containerState}"
+    exit 143
+  ' TERM
+  touch "${upStarted}"
+  while true; do sleep 0.05; done
+fi
+exit 1
+`,
+    { mode: 0o755 },
+  );
+
+  // Fake docker CLI: records ps/rm calls and serves the state file's container ID.
+  writeFileSync(
+    join(bin, "docker"),
+    `#!/bin/sh
+case "$1" in
+  info)
+    printf '29.0.0\n'
+    ;;
+  ps)
+    printf 'ps\n' >> "${dockerLog}"
+    touch "${psCalled}"
+    if [ -f "${containerState}" ]; then
+      cat "${containerState}"
+    fi
+    ;;
+  inspect)
+    printf 'sha256:fake\n'
+    ;;
+  rm)
+    printf '%s\n' "$*" >> "${dockerLog}"
+    rm -f "${containerState}"
+    ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${bin}:${originalPath ?? ""}`;
+  process.env.COPILOT_GITHUB_TOKEN = "separate";
+  t.after(() => {
+    process.env.PATH = originalPath;
+  });
+
+  writeFileSync(join(work, ".devcontainer.json"), '{"image":"fake"}');
+  const checkout = new Checkout(work);
+  const container = new DevContainer(work);
+  const stop = new AbortController();
+  const starting = container.start(checkout, {
+    signal: stop.signal,
+    log: () => {},
+    usesToken: () => false,
+  });
+
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(upStarted)) {
+    assert.ok(Date.now() < deadline, "timed out waiting for fake devcontainer up");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  stop.abort(new Error("cancelled during up"));
+  await assert.rejects(starting, /cancelled during up/);
+  await container.close();
+
+  const log = readFileSync(dockerLog, "utf8").trim().split("\n");
+  assert.ok(log.filter((line) => line === "ps").length >= 2, log.join("\n"));
+  assert.ok(
+    log.some((line) => line.includes("rm -fv late-container-123")),
+    log.join("\n"),
+  );
+  assert.ok(!existsSync(containerState));
 });
