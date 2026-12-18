@@ -129,11 +129,18 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     };
   }
 
-  // The fixer needs a branch to push to, and every role a clean checkout at the head
+  // The fixer needs a branch to push to, and container setup needs a branch of this repository
   if (roles.fix && input.push && !pr.headBranch) {
     return {
       ...outcome,
       skipped: "fixes can't be pushed: the head isn't a branch of this repository",
+    };
+  }
+  if (input.prepareEnvironment && !pr.headBranch) {
+    return {
+      ...outcome,
+      skipped:
+        "the project environment can't be prepared: the head isn't a branch of this repository",
     };
   }
   if (input.notice) {

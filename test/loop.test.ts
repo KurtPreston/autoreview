@@ -892,3 +892,52 @@ test("a run cancelled during setup, while the diff request hangs, marks its stat
   const status = cancelled.store.statuses?.[cancelled.store.pr.headSha];
   assert.deepEqual([status?.state, status?.description], ["error", "Stopped: cancelled by SIGINT"]);
 });
+
+test("a container run skips a fork before environment setup, even with only autoreview", async () => {
+  let prepared = 0;
+  const prepareEnvironment = async () => {
+    prepared++;
+  };
+  const reviewerOnly = setup(
+    { review: [{ summary: "Fine.", findings: [] }] },
+    {
+      prepareEnvironment,
+      seed: (store) => {
+        store.pr.labels = ["autoreview"];
+        store.pr.headBranch = undefined;
+      },
+    },
+  );
+  assert.match((await reviewerOnly.run()).skipped ?? "", /isn't a branch of this repository/);
+  assert.equal(prepared, 0);
+  assert.equal(reviewerOnly.calls.review, 0);
+  assert.equal(reviewerOnly.store.statuses, undefined);
+
+  // Even a dry run skips container setup on a non-repository head
+  const dryRun = setup(
+    { review: [{ summary: "Fine.", findings: [] }] },
+    {
+      dryRun: true,
+      prepareEnvironment,
+      seed: (store) => {
+        store.pr.labels = ["autoreview"];
+        store.pr.headBranch = undefined;
+      },
+    },
+  );
+  assert.match((await dryRun.run()).skipped ?? "", /isn't a branch of this repository/);
+  assert.equal(prepared, 0);
+
+  // Without container setup, a reviewer-only run still reviews a fork
+  const host = setup(
+    { review: [{ summary: "Fine.", findings: [] }] },
+    {
+      seed: (store) => {
+        store.pr.labels = ["autoreview"];
+        store.pr.headBranch = undefined;
+      },
+    },
+  );
+  assert.equal((await host.run()).skipped, undefined);
+  assert.equal(host.calls.review, 1);
+});

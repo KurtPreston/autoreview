@@ -27,7 +27,7 @@ interface Write {
  */
 async function pullRequest(
   config: object,
-  pr: object = {},
+  pr: object | ((head: string) => object) = {},
   files: Record<string, string> = {},
 ): Promise<{
   url: string;
@@ -58,7 +58,7 @@ async function pullRequest(
       labels: [{ name: "autofix" }],
       head: { ref: "ferns", sha: head, label: "ferns", repo_id: 1 },
       base: { ref: "main", sha: git(work, "rev-parse", "main"), repo_id: 1 },
-      ...pr,
+      ...(typeof pr === "function" ? pr(head) : pr),
     },
     "/repos/o/r/pulls/7.diff": git(work, "diff", "main..ferns"),
     "/repos/o/r/pulls/7/reviews": [{ id: 1, state: "COMMENT" }],
@@ -291,6 +291,13 @@ test("a missing container definition fails the status instead of running on the 
 for (const [what, pr] of [
   ["an unlabelled", { labels: [] }],
   ["a closed", { state: "closed" }],
+  [
+    "a reviewer-only fork",
+    (head: string) => ({
+      labels: [{ name: "autoreview" }],
+      head: { ref: "ferns", sha: head, label: "fork:ferns", repo_id: 2 },
+    }),
+  ],
 ] as const) {
   test(`a CLI run skipping ${what} pull request posts no notice`, async () => {
     const { url, work, writes } = await pullRequest({}, pr);
