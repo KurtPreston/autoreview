@@ -181,7 +181,9 @@ require a new installer in the deliberation loop.
 
 ## Obstacles
 
-None yet.
+- Phase 2: a Docker VM could not mount the system temporary directory. Use a
+  private, disposable directory under the user's home on macOS and mount only
+  its checkout and task subdirectories.
 
 ## Found bugs
 

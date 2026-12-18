@@ -63,9 +63,9 @@ export class Checkout {
   }
 
   /** Push the checkout's head to a branch, never forcing. Returns false when the branch moved. */
-  async push(branch: string): Promise<boolean> {
+  async push(branch: string, commit = "HEAD"): Promise<boolean> {
     try {
-      await this.git("push", "--quiet", "origin", `HEAD:refs/heads/${branch}`);
+      await this.git("push", "--quiet", "origin", `${commit}:refs/heads/${branch}`);
       return true;
     } catch (error) {
       const message = String((error as { stderr?: string }).stderr ?? error);
