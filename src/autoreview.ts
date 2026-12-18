@@ -100,6 +100,7 @@ async function main(): Promise<void> {
     dir: values.checkout,
     number: pr,
     sha: head.headSha,
+    baseSha: head.baseSha,
     devcontainer: values.devcontainer,
   });
   // A dry run's fixes are committed but never pushed, so its diff follows the checkout
@@ -221,10 +222,11 @@ async function prepare(options: {
   dir?: string;
   number: number;
   sha: string;
+  baseSha: string;
   devcontainer: boolean;
 }): Promise<{ checkout: Checkout; cleanup: () => Promise<void>; container?: DevContainer }> {
   // Fetch the head through its pull ref, which exists even if the branch is gone
-  const { repo, dir, number, sha } = options;
+  const { repo, dir, number, sha, baseSha } = options;
   const source = new Checkout(dir ?? repo);
   await source.git(
     "fetch",
@@ -233,7 +235,10 @@ async function prepare(options: {
     `+refs/pull/${number}/head:refs/remotes/origin/pull/${number}`,
   );
   if (options.devcontainer) {
-    return projectWorkspace(source, sha);
+    if (baseSha !== sha && !(await hasCommit(source, baseSha))) {
+      await source.git("fetch", "--quiet", "origin", baseSha);
+    }
+    return projectWorkspace(source, sha, baseSha);
   } else if (dir) {
     await source.git("checkout", "--quiet", "--detach", sha);
     return { checkout: source, cleanup: async () => {} };
@@ -248,6 +253,15 @@ async function prepare(options: {
       await source.git("worktree", "remove", "--force", worktree);
     },
   };
+}
+
+async function hasCommit(checkout: Checkout, sha: string): Promise<boolean> {
+  try {
+    await checkout.git("cat-file", "-e", `${sha}^{commit}`);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 await main();

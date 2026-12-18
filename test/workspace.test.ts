@@ -6,8 +6,9 @@ import { test } from "node:test";
 import { DevContainer } from "../src/devcontainer.ts";
 import { copilotToken } from "../src/container-copilot.ts";
 import { Checkout } from "../src/git.ts";
+import { followCheckout, MemoryForge } from "../src/memory.ts";
 import { projectWorkspace } from "../src/workspace.ts";
-import { git, repository } from "./harness.ts";
+import { git, repository, setup } from "./harness.ts";
 
 test("container authentication rejects implicit, shared and locally resolved forge tokens", () => {
   const usesToken = (value: string) => value === "local-forge";
@@ -40,6 +41,38 @@ test("a disposable checkout pushes via the host without sharing its origin or mo
   assert.equal(await checkout.push("other"), false);
   await cleanup();
   assert.ok(!existsSync(checkout.dir));
+});
+
+test("a disposable checkout transfers diverged base history for diffs and dry-run updates", async (t) => {
+  const { work, store } = setup({});
+  const head = store.pr.headSha;
+
+  // Advance main independently so the PR base is no longer an ancestor of the PR head
+  git(work, "checkout", "--quiet", "main");
+  writeFileSync(join(work, "README.md"), "hi\nfrom main\n");
+  git(work, "commit", "--quiet", "-am", "Advance base");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/main");
+  const base = git(work, "rev-parse", "HEAD");
+  git(work, "checkout", "--quiet", "--detach", head);
+  store.pr.baseSha = base;
+  store.diff = git(work, "diff", "--no-color", `${base}...${head}`);
+
+  const { checkout, cleanup } = await projectWorkspace(new Checkout(work), head, base);
+  t.after(cleanup);
+  assert.equal(await checkout.git("remote"), "");
+
+  // Symmetric diff against the diverged base works and excludes the base's own commit
+  const initial = await checkout.git("diff", "--no-color", `${base}...HEAD`);
+  assert.match(initial, /\+export function grow/);
+  assert.doesNotMatch(initial, /from main/);
+
+  // Dry-run diff tracking follows new commits in the disposable checkout instead of falling back
+  followCheckout(store, checkout);
+  writeFileSync(join(checkout.dir, "a.ts"), "one\ntwo\nthree\nguarded\n");
+  await checkout.commitAll("Guard");
+  const updated = await new MemoryForge(store, "reviewer").diff();
+  assert.match(updated, /\+guarded/);
+  assert.doesNotMatch(updated, /from main/);
 });
 
 test("missing or conflicting definitions fail before running any tools", async () => {

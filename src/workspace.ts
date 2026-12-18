@@ -21,7 +21,7 @@ class ProjectCheckout extends Checkout {
   }
 }
 
-export async function projectWorkspace(source: Checkout, sha: string) {
+export async function projectWorkspace(source: Checkout, sha: string, baseSha?: string) {
   // Docker VMs on macOS commonly share the home directory but not the system temp tree.
   const parent = process.platform === "darwin" ? homedir() : tmpdir();
   const root = await mkdtemp(join(parent, ".autoreview-project-"));
@@ -40,10 +40,17 @@ export async function projectWorkspace(source: Checkout, sha: string) {
   };
   const checkout = new ProjectCheckout(container, source);
   try {
-    // Fetch the head and its history without a remote, shared objects or linked worktree.
+    // Fetch the head, base and their history without a remote, shared objects or linked worktree.
     await mkdir(checkout.dir);
     await checkout.git("init", "--quiet");
-    await checkout.git("fetch", "--quiet", "--no-write-fetch-head", resolve(source.dir), sha);
+    const commits = baseSha && baseSha !== sha ? [sha, baseSha] : [sha];
+    await checkout.git(
+      "fetch",
+      "--quiet",
+      "--no-write-fetch-head",
+      resolve(source.dir),
+      ...commits,
+    );
     await checkout.git("checkout", "--quiet", "--detach", sha);
     for (const key of ["user.name", "user.email"]) {
       const value = (await source.git("config", "--default", "", "--get", key)).trim();

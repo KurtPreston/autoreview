@@ -52,13 +52,21 @@ async function fixture(t: TestContext, config: object, files: Record<string, str
   writeFileSync(join(folder, "Dockerfile"), `FROM ${image}\n`);
   git(work, "add", ".");
   git(work, "commit", "-m", "Add dev container");
-  store.pr.headSha = git(work, "rev-parse", "HEAD");
-  store.diff = git(work, "diff", "main...HEAD");
+  const head = git(work, "rev-parse", "HEAD");
   git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
-  const { checkout, container, cleanup } = await projectWorkspace(
-    new Checkout(work),
-    git(work, "rev-parse", "HEAD"),
-  );
+
+  // Advance main independently so the base branch diverges from the pull request head.
+  git(work, "checkout", "--quiet", "main");
+  writeFileSync(join(work, "README.md"), "hi\nfrom main\n");
+  git(work, "commit", "--quiet", "-am", "Advance main");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/main");
+  const base = git(work, "rev-parse", "HEAD");
+  git(work, "checkout", "--quiet", "--detach", head);
+  store.pr.headSha = head;
+  store.pr.baseSha = base;
+  store.diff = git(work, "diff", "--no-color", `${base}...${head}`);
+
+  const { checkout, container, cleanup } = await projectWorkspace(new Checkout(work), head, base);
   t.after(async () => {
     await container.close();
     await cleanup();
@@ -70,13 +78,17 @@ async function fixture(t: TestContext, config: object, files: Record<string, str
 
 for (const config of [{ image }, { build: { dockerfile: "Dockerfile" } }]) {
   test(`starts a clean ${config.image ? "image" : "Dockerfile"} workspace`, async (t) => {
-    const { checkout, container } = await fixture(t, {
+    const { checkout, container, store } = await fixture(t, {
       ...config,
       postCreateCommand: "touch /tmp/ready",
     });
     await container.start(checkout, options);
     execFileSync("devcontainer", container.execArgs(["test", "-f", "/tmp/ready"]));
     assert.deepEqual(await checkout.check("test -e /tmp/ready"), { ok: true, output: "" });
+    const diff = await checkout.check(`git diff --name-only ${store.pr.baseSha}...HEAD`);
+    assert.equal(diff.ok, true);
+    assert.match(diff.output, /^a\.ts$/m);
+    assert.doesNotMatch(diff.output, /^README\.md$/m);
   });
 }
 
