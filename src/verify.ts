@@ -60,7 +60,7 @@ export async function verifyRound(run: Run, pr: PullRequest, start: string): Pro
 
   // New findings may only sit on lines this round added; those the pull request's own diff
   // doesn't show, such as a line a fix restored to the base's, become notes for the author
-  const { notes, unshown } = await postFindings(run, pr, {
+  const { notes, unshown } = await postFindings(run, end, {
     findings: verification.findings,
     anchors: diffLines(changes, false),
   });
