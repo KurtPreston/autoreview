@@ -107,61 +107,98 @@ async function main(): Promise<void> {
   if (store) {
     followCheckout(store, checkout);
   }
+  const log = (message: string) => console.error(`autoreview: ${message}`);
+  let closeError: unknown;
+  let cleanupError: unknown;
+  let primaryError: unknown;
   try {
     // A run started by autoreview's own push has nothing to do
     if (await ownPush(checkout, head.headSha)) {
-      console.error("autoreview: skipped, since autoreview's own push started this run");
-      return;
-    }
-    // Configs come from the operator's file, the base, or the head, in that order of trust
-    const trusted = values["trusted-config"];
-    if (trusted) {
-      await checkout.git("fetch", "--quiet", "origin", head.baseSha);
-    }
-    const config = values.config
-      ? await loadConfigFile(values.config)
-      : trusted
-        ? await loadConfigAt(checkout, head.baseSha)
-        : await loadConfig(checkout.dir);
+      log("skipped, since autoreview's own push started this run");
+    } else {
+      // Configs come from the operator's file, the base, or the head, in that order of trust
+      const trusted = values["trusted-config"];
+      if (trusted) {
+        await checkout.git("fetch", "--quiet", "origin", head.baseSha);
+      }
+      const config = values.config
+        ? await loadConfigFile(values.config)
+        : trusted
+          ? await loadConfigAt(checkout, head.baseSha)
+          : await loadConfig(checkout.dir);
 
-    const usage = {};
-    const log = (message: string) => console.error(`autoreview: ${message}`);
-    const outcome = await untilStopped((signal) =>
-      deliberate({
-        number: pr,
-        config,
-        checkout,
-        ...roles,
-        agents: copilotAgents({ config, checkout, usage, log, signal }),
-        prepareEnvironment: container
-          ? () => container.start(checkout, { signal, log, usesToken })
-          : undefined,
-        usage,
-        push: !dryRun,
-        heavy: values.heavy,
-        force: values.force,
-        configSha: trusted ? head.baseSha : undefined,
-        link: runLink(remote),
-        notice: values.notice,
-        signal,
-        stopGraceMs: STOP_GRACE_MS - 1000,
-        log,
-      }).finally(() => container?.close()),
-    );
-    console.error(`autoreview: ${JSON.stringify(outcome)}`);
-
-    // Pushes with a workflow's own token start no checks, so start the configured ones
-    if (!dryRun && outcome.commits.length > 0) {
-      await dispatchAfterPush({
-        forge: roles.fixer,
-        workflows: config.dispatch,
-        branch: head.headBranch,
-        log: (message) => console.error(`autoreview: ${message}`),
+      const usage = {};
+      const outcome = await untilStopped(async (signal) => {
+        try {
+          return await deliberate({
+            number: pr,
+            config,
+            checkout,
+            ...roles,
+            agents: copilotAgents({ config, checkout, usage, log, signal }),
+            prepareEnvironment: container
+              ? () => container.start(checkout, { signal, log, usesToken })
+              : undefined,
+            usage,
+            push: !dryRun,
+            heavy: values.heavy,
+            force: values.force,
+            configSha: trusted ? head.baseSha : undefined,
+            link: runLink(remote),
+            notice: values.notice,
+            signal,
+            stopGraceMs: STOP_GRACE_MS - 1000,
+            log,
+          });
+        } finally {
+          if (container) {
+            try {
+              await container.close();
+            } catch (error) {
+              closeError = error;
+            }
+          }
+        }
       });
+      log(JSON.stringify(outcome));
+
+      // Pushes with a workflow's own token start no checks, so start the configured ones
+      if (!dryRun && outcome.commits.length > 0) {
+        await dispatchAfterPush({
+          forge: roles.fixer,
+          workflows: config.dispatch,
+          branch: head.headBranch,
+          log,
+        });
+      }
+      if (closeError !== undefined) {
+        throw closeError;
+      }
     }
+  } catch (error) {
+    primaryError = error;
+    if (closeError !== undefined && closeError !== error) {
+      log(`dev container cleanup failed: ${errorMessage(closeError)}`);
+    }
+    throw error;
   } finally {
-    await cleanup();
+    try {
+      await cleanup();
+    } catch (error) {
+      if (primaryError !== undefined) {
+        log(`workspace cleanup failed: ${errorMessage(error)}`);
+      } else {
+        cleanupError = error;
+      }
+    }
   }
+  if (cleanupError !== undefined) {
+    throw cleanupError;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** How long a cancelled run has to wind down before the process exits. */

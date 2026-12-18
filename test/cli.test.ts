@@ -1,7 +1,7 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -18,7 +18,7 @@ after(() => servers.forEach((server) => server.close()));
 interface Write {
   method: string;
   path: string;
-  body: { state?: string; description?: string; body?: string } | undefined;
+  body: { state?: string; description?: string; body?: string; ref?: string } | undefined;
 }
 
 /**
@@ -106,8 +106,12 @@ async function pullRequest(
 }
 
 /** Start the CLI on pull request #7, with the fake Copilot CLI playing back these steps. */
-function start(url: string, work: string, run: { steps: object[]; flags?: string[] }) {
-  const { steps, flags = [] } = run;
+function start(
+  url: string,
+  work: string,
+  run: { steps: object[]; flags?: string[]; env?: NodeJS.ProcessEnv },
+) {
+  const { steps, flags = [], env: extraEnv = {} } = run;
   const script = join(work, "..", "steps.json");
   writeFileSync(script, JSON.stringify(steps));
   const env: NodeJS.ProcessEnv = {};
@@ -123,6 +127,7 @@ function start(url: string, work: string, run: { steps: object[]; flags?: string
     GITEA_TOKEN: "secret",
     AUTOREVIEW_COPILOT: FAKE,
     FAKE_COPILOT: script,
+    ...extraEnv,
   });
   const child = spawn(
     process.execPath,
@@ -317,4 +322,132 @@ test("a forced CLI run on an unlabelled pull request posts the notice", async ()
   await within(run.exited, 6000, "stopping");
   assert.equal(notices().length, 1, run.log());
   assert.equal(notices()[0].path, "/repos/o/r/issues/7/comments");
+});
+
+/**
+ * Fake `devcontainer` and `docker` executables on PATH that run commands on the host
+ * and fail `docker rm` so container.close() rejects during teardown.
+ */
+function failingContainerCleanupBin(work: string, script: string): string {
+  const root = join(work, "..");
+  const bin = join(root, "bin");
+  const tasksFile = join(root, "tasks-host");
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, "devcontainer"),
+    `#!${process.execPath}
+const { spawnSync } = require("node:child_process");
+const { readFileSync, writeFileSync } = require("node:fs");
+const [cmd, ...rest] = process.argv.slice(2);
+if (cmd === "read-configuration") {
+  process.stdout.write(JSON.stringify({ configuration: { image: "fake" } }) + "\\n");
+  process.exit(0);
+}
+if (cmd === "up") {
+  let workspace = "";
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === "--workspace-folder") workspace = rest[++i];
+    if (rest[i] === "--mount") {
+      const m = /source=([^,]+)/.exec(rest[++i]);
+      if (m) writeFileSync(${JSON.stringify(tasksFile)}, m[1]);
+    }
+  }
+  process.stdout.write(JSON.stringify({ containerId: "fake-1", remoteWorkspaceFolder: workspace }) + "\\n");
+  process.exit(0);
+}
+if (cmd === "exec") {
+  const args = [];
+  let workspace = process.cwd();
+  for (let i = 0; i < rest.length; i++) {
+    if (["--container-id", "--workspace-folder", "--config", "--override-config"].includes(rest[i])) {
+      if (rest[i] === "--workspace-folder") workspace = rest[i + 1];
+      i++;
+      continue;
+    }
+    args.push(rest[i]);
+  }
+  const tasksHost = readFileSync(${JSON.stringify(tasksFile)}, "utf8");
+  if (args[0] === "git" && args[1] === "config" && args[2] === "--global") process.exit(0);
+  if (args[0] === "cp" && args[3] === "/tmp/autoreview-home") process.exit(0);
+  if (args[0] === "sh" && args[1] === "-c" && args[2].startsWith("uname -m;")) {
+    process.stdout.write("x86_64\\nglibc\\n");
+    process.exit(0);
+  }
+  const mapped = args.map((arg) => arg.replace(/\\/tmp\\/autoreview(?=\\/|$)/g, tasksHost));
+  const result = spawnSync(mapped[0], mapped.slice(1), {
+    cwd: workspace,
+    stdio: "inherit",
+    env: { ...process.env, FAKE_COPILOT: ${JSON.stringify(script)} },
+  });
+  process.exit(result.status ?? 1);
+}
+process.exit(1);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(bin, "docker"),
+    `#!/bin/sh
+case "$1" in
+  info) printf '29.0.0\\n' ;;
+  ps) printf 'fake-1\\n' ;;
+  inspect) printf 'sha256:fake\\n' ;;
+  rm) printf 'docker rm failed: daemon unreachable\\n' >&2; exit 1 ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
+test("a container cleanup failure after a push still dispatches workflows and then surfaces the error", async () => {
+  const { url, origin, work, writes } = await pullRequest(
+    { dispatch: ["checks.yml"] },
+    {},
+    { ".devcontainer.json": '{"image":"fake"}' },
+  );
+  const head = branch(origin);
+  const bin = failingContainerCleanupBin(work, join(work, "..", "steps.json"));
+  const run = start(url, work, {
+    steps: [fixed],
+    flags: ["--devcontainer"],
+    env: {
+      PATH: `${bin}:${process.env.PATH ?? ""}`,
+      COPILOT_GITHUB_TOKEN: "separate-copilot",
+    },
+  });
+  const code = await within(run.exited, 20_000, "the run");
+  assert.notEqual(code, 0, run.log());
+  assert.notEqual(branch(origin), head, run.log());
+  const dispatch = writes.find(
+    (write) => write.path === "/repos/o/r/actions/workflows/checks.yml/dispatches",
+  );
+  assert.deepEqual(dispatch?.body, { ref: "ferns" }, run.log());
+  assert.match(run.log(), /"commits":\[/);
+  assert.match(run.log(), /docker rm failed: daemon unreachable/);
+});
+
+test("a container cleanup failure does not mask an earlier deliberation error", async () => {
+  const { url, work, writes } = await pullRequest(
+    { dispatch: ["checks.yml"] },
+    {},
+    { ".devcontainer.json": '{"image":"fake"}' },
+  );
+  const bin = failingContainerCleanupBin(work, join(work, "..", "steps.json"));
+  const run = start(url, work, {
+    steps: [{ exit: 1, stdout: "agent exploded" }],
+    flags: ["--devcontainer"],
+    env: {
+      PATH: `${bin}:${process.env.PATH ?? ""}`,
+      COPILOT_GITHUB_TOKEN: "separate-copilot",
+    },
+  });
+  const code = await within(run.exited, 20_000, "the run");
+  assert.notEqual(code, 0, run.log());
+  assert.match(
+    run.log(),
+    /dev container cleanup failed: [\s\S]*docker rm failed: daemon unreachable/,
+  );
+  assert.match(run.log(), /AgentError: .*agent exploded/);
+  assert.ok(!writes.some((write) => write.path.endsWith("/dispatches")), run.log());
 });
