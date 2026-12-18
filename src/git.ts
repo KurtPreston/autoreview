@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { spawnGroup, stopGroup } from "./processes.ts";
+import { host, stopGroup, type Execution } from "./processes.ts";
 
 const exec = promisify(execFile);
 
@@ -12,9 +12,11 @@ export const TRAILER = { key: "Autoreview", value: "fixer" };
 /** Git and shell commands in one checkout. */
 export class Checkout {
   readonly dir: string;
+  readonly execution: Execution;
 
-  constructor(dir: string) {
+  constructor(dir: string, execution: Execution = host) {
     this.dir = dir;
+    this.execution = execution;
   }
 
   async git(...args: string[]): Promise<string> {
@@ -130,7 +132,12 @@ export class Checkout {
         reject(signal.reason);
         return;
       }
-      const child = spawnGroup("sh", ["-c", command], { cwd: join(this.dir, cwd) });
+      const child = this.execution.launch({
+        kind: "check",
+        bin: "sh",
+        args: ["-c", command],
+        cwd: join(this.dir, cwd),
+      });
 
       // Keep only what the tail could show, and a character more to tell it was cut
       let stdout = "";

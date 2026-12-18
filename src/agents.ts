@@ -21,6 +21,7 @@ export function copilotAgents({
   Partial<Pick<Deliberation, "log" | "signal">>): Agents {
   const base = {
     cwd: checkout.dir,
+    execution: checkout.execution,
     timeoutMs: config.agentTimeoutMinutes * 60_000,
     log,
     signal,

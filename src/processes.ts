@@ -2,6 +2,23 @@
 import { spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
 
+/** Only agent and check commands use the project environment. Git stays on the host. */
+export interface Execution {
+  /** Shared scratch space when the agent sees different paths than the host. */
+  tasks?: { host: string; guest: string };
+  launch(command: {
+    kind: "agent" | "check";
+    bin: string;
+    args: string[];
+    cwd: string;
+    env?: NodeJS.ProcessEnv;
+  }): ReturnType<typeof spawnGroup>;
+}
+
+export const host: Execution = {
+  launch: ({ bin, args, cwd, env }) => spawnGroup(bin, args, { cwd, env }),
+};
+
 /** How long a process group has to stop after SIGTERM before it's killed. */
 export const KILL_AFTER_MS = 2000;
 

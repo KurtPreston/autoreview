@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, posix } from "node:path";
 import type { RoleConfig } from "./config.ts";
-import { spawnGroup, stopGroup } from "./processes.ts";
+import { host, stopGroup, type Execution } from "./processes.ts";
 import { extractJson, SchemaError, type Validator } from "./schemas.ts";
 
 /** Which tools an agent may use, in the Copilot CLI's permission syntax. */
@@ -21,6 +21,7 @@ export interface AgentCall<T> {
   role: RoleConfig;
   /** The checkout the agent works in. */
   cwd: string;
+  execution?: Execution;
   /** Full instructions, written to a file the agent reads. */
   task: string;
   validate: Validator<T>;
@@ -130,19 +131,20 @@ export function copilotArgs(call: AgentCall<unknown>, taskFile: string, runDir: 
  */
 export async function runAgent<T>(call: AgentCall<T>, usage: Usage): Promise<T> {
   const bin = process.env.AUTOREVIEW_COPILOT ?? "copilot";
-  const runDir = await mkdtemp(join(tmpdir(), `autoreview-${call.name}-`));
+  const tasks = call.execution?.tasks;
+  const runDir = await mkdtemp(join(tasks?.host ?? tmpdir(), `autoreview-${call.name}-`));
+  const agentDir = tasks ? posix.join(tasks.guest, basename(runDir)) : runDir;
   const sessionId = call.sessionId ?? randomUUID();
 
   // First attempt, then one retry in the same session quoting the problem
   let task = call.task;
   for (let attempt = 1; ; attempt++) {
     call.signal?.throwIfAborted();
-    const taskFile = join(runDir, `task-${attempt}.md`);
-    await writeFile(taskFile, task);
+    const file = `task-${attempt}.md`;
+    await writeFile(join(runDir, file), task);
+    const args = copilotArgs({ ...call, sessionId }, posix.join(agentDir, file), agentDir);
     usage[call.role.model] = (usage[call.role.model] ?? 0) + 1;
-    const output = await logged(call, attempt, () =>
-      run(bin, copilotArgs({ ...call, sessionId }, taskFile, runDir), call),
-    );
+    const output = await logged(call, attempt, () => run(bin, args, call));
     await writeFile(join(runDir, `answer-${attempt}.txt`), output);
     try {
       const value = call.validate(extractJson(output));
@@ -219,7 +221,13 @@ function run(bin: string, args: string[], call: AgentCall<unknown>): Promise<str
       reject(signal.reason);
       return;
     }
-    const child = spawnGroup(bin, args, { cwd: call.cwd, env: agentEnv() });
+    const child = (call.execution ?? host).launch({
+      kind: "agent",
+      bin,
+      args,
+      cwd: call.cwd,
+      env: agentEnv(),
+    });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer) => (stdout += chunk));
