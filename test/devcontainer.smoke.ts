@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -365,6 +366,55 @@ test("only agents get the dedicated token and can read their task files", async 
     ok: true,
     output: "",
   });
+});
+
+test("exec keeps the startup devcontainer definition when the checkout config is edited, invalidated or renamed", async (t) => {
+  const { checkout, container } = await fixture(t, {
+    image,
+    remoteEnv: {
+      FAKE_COPILOT: "/tmp/autoreview/steps.json",
+      STARTUP_ENV: "from-head",
+    },
+  });
+  await container.start(checkout, options);
+  const configPath = join(checkout.dir, ".devcontainer/devcontainer.json");
+  const snapshotPath = join(dirname(checkout.dir), "devcontainer.json");
+  assert.ok(existsSync(snapshotPath));
+
+  const checkEnv = async () => {
+    const result = await checkout.check('printf "%s" "$STARTUP_ENV"');
+    assert.equal(result.ok, true);
+    assert.equal(result.output, "from-head");
+  };
+
+  await checkEnv();
+
+  // Editing remoteEnv in the live checkout must not change exec's environment.
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      image,
+      remoteEnv: { FAKE_COPILOT: "/tmp/autoreview/steps.json", STARTUP_ENV: "mutated" },
+    }),
+  );
+  await checkEnv();
+
+  // Temporarily invalidating devcontainer.json must not break checks or fixer retries.
+  writeFileSync(configPath, "{ invalid json");
+  await checkEnv();
+
+  // Renaming devcontainer.json away must not break checks or agent calls either.
+  renameSync(configPath, join(checkout.dir, ".devcontainer/devcontainer.json.bak"));
+  await checkEnv();
+
+  const script = join(container.tasks.host, "steps.json");
+  const answer = { action: "reply", body: "Retry succeeded" };
+  writeFileSync(script, JSON.stringify([{ stdout: JSON.stringify(answer) }]));
+  const agents = copilotAgents({ checkout, config: DEFAULTS, usage: {} });
+  assert.deepEqual(await agents.fix("Retry after config edit"), answer);
+
+  await container.close();
+  assert.ok(!existsSync(snapshotPath));
 });
 
 test("cancelling a check and removing its environment leaves a concurrent run intact", async (t) => {

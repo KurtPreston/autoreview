@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Checkout } from "./git.ts";
@@ -85,6 +85,8 @@ export class DevContainer implements Execution {
   #upTask?: Promise<void>;
   #setupStop?: AbortController;
   #detachAbort?: () => void;
+  #config?: string;
+  #configSnapshot?: string;
   #workspace?: string;
   #copilot?: string;
   #token?: string;
@@ -187,6 +189,11 @@ export class DevContainer implements Execution {
     // The CLI may create a container before a lifecycle command fails and returns no ID.
     signal.throwIfAborted();
     await mkdir(this.tasks.host);
+    // Snapshot the startup config outside the checkout so exec keeps the PR head's environment.
+    const snapshot = join(dirname(this.dir), "devcontainer.json");
+    await copyFile(config, snapshot);
+    this.#config = config;
+    this.#configSnapshot = snapshot;
     signal.throwIfAborted();
     this.#started = true;
     const lock = existsSync(lockfile(config));
@@ -319,10 +326,21 @@ export class DevContainer implements Execution {
   }
 
   execArgs(args: string[]): string[] {
-    if (!this.#id || !this.#workspace) {
+    if (!this.#id || !this.#workspace || !this.#config || !this.#configSnapshot) {
       throw new Error("dev container is not running");
     }
-    return ["exec", "--container-id", this.#id, "--workspace-folder", this.dir, ...args];
+    return [
+      "exec",
+      "--container-id",
+      this.#id,
+      "--workspace-folder",
+      this.dir,
+      "--config",
+      this.#config,
+      "--override-config",
+      this.#configSnapshot,
+      ...args,
+    ];
   }
 
   launch(command: Parameters<Execution["launch"]>[0]) {
@@ -460,25 +478,34 @@ export class DevContainer implements Execution {
   async #remove(): Promise<void> {
     this.#detachAbort?.();
     this.#detachAbort = undefined;
-    if (!this.#started) {
-      return;
-    }
-    this.#setupStop?.abort(new Error("dev container closed"));
-    const upTask = this.#upTask;
-    let firstError: unknown;
+    const snapshot = this.#configSnapshot;
     try {
-      await this.#removeContainers();
-    } catch (error) {
-      firstError = error;
+      if (!this.#started) {
+        return;
+      }
+      this.#setupStop?.abort(new Error("dev container closed"));
+      const upTask = this.#upTask;
+      let firstError: unknown;
+      try {
+        await this.#removeContainers();
+      } catch (error) {
+        firstError = error;
+      }
+      if (upTask) {
+        // Wait for an in-flight `devcontainer up` to exit, then sweep again for late-created containers.
+        await upTask;
+        await this.#removeContainers();
+      } else if (firstError) {
+        throw firstError;
+      }
+      this.#started = false;
+      this.#id = undefined;
+    } finally {
+      if (snapshot) {
+        this.#configSnapshot = undefined;
+        this.#config = undefined;
+        await rm(snapshot, { force: true }).catch(() => {});
+      }
     }
-    if (upTask) {
-      // Wait for an in-flight `devcontainer up` to exit, then sweep again for late-created containers.
-      await upTask;
-      await this.#removeContainers();
-    } else if (firstError) {
-      throw firstError;
-    }
-    this.#started = false;
-    this.#id = undefined;
   }
 }
