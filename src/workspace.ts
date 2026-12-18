@@ -25,9 +25,19 @@ export async function projectWorkspace(source: Checkout, sha: string) {
   // Docker VMs on macOS commonly share the home directory but not the system temp tree.
   const parent = process.platform === "darwin" ? homedir() : tmpdir();
   const root = await mkdtemp(join(parent, ".autoreview-project-"));
-  const cleanup = () => rm(root, { recursive: true, force: true });
   const dir = join(root, "repo");
   const container = new DevContainer(dir);
+  const cleanup = async () => {
+    try {
+      await rm(root, { recursive: true, force: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== "EACCES" && code !== "EPERM") || !(await container.clear(root))) {
+        throw error;
+      }
+      await rm(root, { recursive: true, force: true });
+    }
+  };
   const checkout = new ProjectCheckout(container, source);
   try {
     // Fetch the head and its history without a remote, shared objects or linked worktree.

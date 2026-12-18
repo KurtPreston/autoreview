@@ -2,8 +2,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
-import { dirname, join, posix, relative } from "node:path";
+import { mkdir, realpath } from "node:fs/promises";
+import { dirname, join, posix, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Checkout } from "./git.ts";
 import { spawnGroup, stopGroup, type Execution } from "./processes.ts";
@@ -73,6 +73,7 @@ export class DevContainer implements Execution {
   readonly tasks: { host: string; guest: string };
   readonly dir: string;
   #id?: string;
+  #image?: string;
   #started = false;
   #workspace?: string;
   #copilot?: string;
@@ -254,6 +255,74 @@ export class DevContainer implements Execution {
     return (this.#closing ??= this.#remove());
   }
 
+  /** Empty the scratch root as container root when the host cannot remove root-owned directories. */
+  async clear(dir: string): Promise<boolean> {
+    if (resolve(dir) !== resolve(dirname(this.dir))) {
+      throw new Error("can only clear the container's scratch directory");
+    }
+    if (this.#closing) {
+      await this.#closing.catch(() => {});
+    }
+    const image = this.#image ?? (await this.#findImage());
+    if (!image) {
+      return false;
+    }
+    const source = await realpath(dir);
+    await exec(
+      "docker",
+      [
+        "run",
+        "--rm",
+        "--user",
+        "0",
+        "--network",
+        "none",
+        "--entrypoint",
+        "sh",
+        "--mount",
+        `type=bind,source=${source},target=/cleanup`,
+        image,
+        "-c",
+        "rm -rf -- /cleanup/* /cleanup/.[!.]* /cleanup/..?*",
+      ],
+      { env: containerEnv(), timeout: 60_000 },
+    );
+    return true;
+  }
+
+  async #containerImage(id: string, options: { env: NodeJS.ProcessEnv; timeout: number }) {
+    try {
+      const { stdout } = await exec("docker", ["inspect", "--format", "{{.Image}}", id], options);
+      return stdout.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #findImage(): Promise<string | undefined> {
+    if (!this.#started) {
+      return undefined;
+    }
+    const options = { env: containerEnv(), timeout: 2000 };
+    try {
+      const id =
+        this.#id ??
+        (
+          await exec(
+            "docker",
+            ["ps", "-aq", "--no-trunc", "--filter", `label=${this.label}`],
+            options,
+          )
+        ).stdout
+          .trim()
+          .split(/\s+/)
+          .find(Boolean);
+      return id ? await this.#containerImage(id, options) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async #remove(): Promise<void> {
     if (!this.#started) {
       return;
@@ -266,6 +335,7 @@ export class DevContainer implements Execution {
     );
     const ids = stdout.trim().split(/\s+/).filter(Boolean);
     if (ids.length) {
+      this.#image ??= await this.#containerImage(ids[0], options);
       await exec("docker", ["rm", "-fv", ...ids], options);
     }
     this.#started = false;

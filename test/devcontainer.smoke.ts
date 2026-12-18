@@ -2,9 +2,16 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Checkout } from "../src/git.ts";
 import { copilotAgents } from "../src/agents.ts";
@@ -22,8 +29,11 @@ process.env.COPILOT_HOME = join(tmpdir(), "test-home");
 process.env.AUTOREVIEW_COPILOT = "/tmp/fixture-tool.ts";
 process.env.GITHUB_TOKEN = "synthetic-forge";
 
-async function fixture(t: TestContext, config: object) {
+async function fixture(t: TestContext, config: object, files: Record<string, string> = {}) {
   const { work, origin, store } = setup({});
+  for (const [file, contents] of Object.entries(files)) {
+    writeFileSync(join(work, file), contents);
+  }
   const folder = join(work, ".devcontainer");
   mkdirSync(folder);
   const remoteEnv = { FAKE_COPILOT: "/tmp/autoreview/steps.json" };
@@ -55,7 +65,7 @@ async function fixture(t: TestContext, config: object) {
     const ids = execFileSync("docker", ["ps", "-aq", "--filter", `label=${container.label}`]);
     assert.equal(ids.length, 0);
   });
-  return { container, checkout, origin, store };
+  return { container, checkout, origin, store, cleanup };
 }
 
 for (const config of [{ image }, { build: { dockerfile: "Dockerfile" } }]) {
@@ -106,6 +116,42 @@ test("setup cannot leave files for the fixer to commit", async (t) => {
     postCreateCommand: "touch unexpected",
   });
   await assert.rejects(container.start(checkout, options), /clean checkout/);
+});
+
+test("cleanup removes ignored nested directories created as root on a non-root host", async (t) => {
+  const { checkout, container, cleanup } = await fixture(
+    t,
+    {
+      image,
+      postCreateCommand:
+        'test "$(id -u)" = 0 && mkdir -p ignored/nested && touch ignored/nested/file',
+    },
+    { ".gitignore": "ignored/\n" },
+  );
+  await container.start(checkout, options);
+  const nested = join(checkout.dir, "ignored/nested");
+  assert.ok(existsSync(join(nested, "file")));
+  if (process.platform === "linux" && process.getuid?.() !== 0) {
+    assert.equal(statSync(nested).uid, 0);
+  }
+  await container.close();
+  await cleanup();
+  assert.ok(!existsSync(dirname(checkout.dir)));
+
+  // Cleanup also removes root-owned directories left behind when setup fails mid-way
+  const failed = await fixture(
+    t,
+    {
+      image,
+      postCreateCommand:
+        'test "$(id -u)" = 0 && mkdir -p ignored/nested && touch ignored/nested/file && exit 17',
+    },
+    { ".gitignore": "ignored/\n" },
+  );
+  await assert.rejects(failed.container.start(failed.checkout, options), /postCreateCommand/);
+  await failed.container.close();
+  await failed.cleanup();
+  assert.ok(!existsSync(dirname(failed.checkout.dir)));
 });
 
 for (const push of [true, false]) {
