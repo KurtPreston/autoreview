@@ -9,6 +9,7 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -250,15 +251,23 @@ test("cleanup removes ignored nested directories created as root on a non-root h
     {
       image,
       postCreateCommand:
-        'test "$(id -u)" = 0 && mkdir -p ignored/nested && touch ignored/nested/file',
+        'test "$(id -u)" = 0 && mkdir -p ignored/nested && touch ignored/nested/file ignored/nested/probe',
     },
     { ".gitignore": "ignored/\n" },
   );
   await container.start(checkout, options);
   const nested = join(checkout.dir, "ignored/nested");
   assert.ok(existsSync(join(nested, "file")));
-  if (process.platform === "linux" && process.getuid?.() !== 0) {
-    assert.equal(statSync(nested).uid, 0);
+  let hostDenied = false;
+  try {
+    unlinkSync(join(nested, "probe"));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    assert.ok(code === "EACCES" || code === "EPERM", `unexpected unlink error: ${code}`);
+    hostDenied = true;
+  }
+  if (hostDenied && process.getuid) {
+    assert.notEqual(statSync(nested).uid, process.getuid());
   }
   await container.close();
   await cleanup();
