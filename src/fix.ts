@@ -16,24 +16,13 @@ export async function fixRound(
   pr: PullRequest,
   { round, outcome }: { round: number; outcome: Outcome },
 ): Promise<string | undefined> {
-  const threads = (await run.reviewer.threads(run.number)).filter((t) => status(t) === "fix");
-  const fixed =
-    round === 1 && threads.length > 0 ? await run.checkout.fixedComment(pr.headSha) : undefined;
+  let threads = (await run.reviewer.threads(run.number)).filter((t) => status(t) === "fix");
+  if (round === 1 && threads.length > 0) {
+    threads = await recoverMissingReply(run, pr, threads);
+  }
   let deny: string[] | undefined;
   for (const [index, thread] of threads.entries()) {
-    // Only recover a missing reply at the pushed head, never a newer follow-up.
     const commentId = thread.comments.at(-1)?.id;
-    if (fixed !== undefined && fixed === commentId) {
-      await answerThread(run, {
-        thread,
-        commit: pr.headSha,
-        answer: {
-          action: "fix",
-          body: `An earlier run pushed ${pr.headSha.slice(0, 7)} for this thread but stopped before posting its explanation.`,
-        },
-      });
-      continue;
-    }
 
     // A thread that keeps going back and forth goes to the author, unless the reviewer ruled
     if (exchanges(thread) >= run.config.maxExchanges && !ruled(thread)) {
@@ -85,6 +74,50 @@ export async function fixRound(
     await answerThread(run, { thread, answer, commit });
   }
   return undefined;
+}
+
+/**
+ * Recover a reply whose fix commit already landed at `pr.headSha` before any other fixer calls
+ * can move the head. Confirms the current head and latest comment still match right before
+ * posting; otherwise returns the fresh thread state for the fixer loop.
+ */
+async function recoverMissingReply(
+  run: Run,
+  pr: PullRequest,
+  threads: Thread[],
+): Promise<Thread[]> {
+  const fixed = await run.checkout.fixedComment(pr.headSha);
+  if (fixed === undefined) {
+    return threads;
+  }
+  const candidate = threads.find((thread) => thread.comments.at(-1)?.id === fixed);
+  if (!candidate) {
+    return threads;
+  }
+
+  // Confirm the head and latest comment still match immediately before posting.
+  const checkoutHead = await run.checkout.head();
+  const currentHead = (await run.reviewer.pullRequest(run.number)).headSha;
+  const fresh = await run.reviewer.threads(run.number);
+  const current = fresh.find((thread) => thread.id === candidate.id);
+  if (
+    checkoutHead === pr.headSha &&
+    currentHead === pr.headSha &&
+    current &&
+    status(current) === "fix" &&
+    current.comments.at(-1)?.id === fixed
+  ) {
+    await answerThread(run, {
+      thread: current,
+      commit: pr.headSha,
+      answer: {
+        action: "fix",
+        body: `An earlier run pushed ${pr.headSha.slice(0, 7)} for this thread but stopped before posting its explanation.`,
+      },
+    });
+    return fresh.filter((thread) => thread.id !== current.id && status(thread) === "fix");
+  }
+  return fresh.filter((thread) => status(thread) === "fix");
 }
 
 /**

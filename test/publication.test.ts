@@ -202,3 +202,147 @@ test("a new comment on the same head still gets a fresh answer", async () => {
   assert.equal(calls.fix, 2);
   assert.equal(readMarker(store.threads[0].comments.at(-1)?.body ?? "")?.value, "reply");
 });
+
+test("missing-reply recovery runs before earlier threads move the head", async (t) => {
+  const originalReply = MemoryForge.prototype.reply;
+  let replies = 0;
+  t.mock.method(
+    MemoryForge.prototype,
+    "reply",
+    async function (this: MemoryForge, ...args: Parameters<MemoryForge["reply"]>) {
+      if (++replies === 2) {
+        throw new Error("second reply failed");
+      }
+      return originalReply.apply(this, args);
+    },
+  );
+  let recoveredHead = "";
+  const { store, origin, calls, run } = setup({
+    review: [review],
+    fix: [
+      guard,
+      (dir) => {
+        writeFileSync(join(dir, "README.md"), "Growth is capped at 100.\n");
+        return { action: "fix", body: "Documented it.", commit: "Document the limit" };
+      },
+      (dir, task) => {
+        assert.match(task, /Handle negatives too/);
+        assert.equal(git(origin, "rev-parse", "ferns"), recoveredHead);
+        assert.ok(
+          store.threads[1].comments[1]?.body.includes(`fixed in ${recoveredHead.slice(0, 7)}`),
+        );
+        return fix("Math.max(0, Math.min(n * 2, 100))")(dir);
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+  await assert.rejects(run(), /second reply failed/);
+  recoveredHead = git(origin, "rev-parse", "ferns");
+  assert.equal(status(store.threads[0]), "verify");
+  assert.equal(status(store.threads[1]), "fix");
+
+  // A follow-up arrives on the earlier thread before the rerun, putting it ahead of the recovery candidate
+  store.pr.headSha = recoveredHead;
+  await new MemoryForge(store, "person").reply(
+    store.pr.number,
+    store.threads[0],
+    "Handle negatives too.",
+  );
+  const resumed = await run();
+  const finalHead = git(origin, "rev-parse", "ferns");
+  assert.notEqual(finalHead, recoveredHead);
+  assert.equal(calls.fix, 3);
+  assert.equal(resumed.resolved, 2);
+  assert.deepEqual(resumed.commits, [finalHead]);
+  assert.ok(store.threads[1].comments[1].body.includes(`fixed in ${recoveredHead.slice(0, 7)}`));
+  assert.ok(store.threads[0].comments[3].body.includes(`fixed in ${finalHead.slice(0, 7)}`));
+});
+
+test("recovery falls back to fresh thread state when a comment arrives before posting", async (t) => {
+  t.mock.method(
+    MemoryForge.prototype,
+    "reply",
+    async () => {
+      throw new Error("reply failed");
+    },
+    { times: 1 },
+  );
+  const { store, origin, calls, run } = setup({
+    review: [{ ...review, findings: [finding] }],
+    fix: [
+      guard,
+      (_, task) => {
+        assert.match(task, /Also guard negatives/);
+        return reply();
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+  await assert.rejects(run(), /reply failed/);
+  const head = git(origin, "rev-parse", "ferns");
+  store.pr.headSha = head;
+
+  // Simulate a new comment landing between the initial snapshot and the pre-post confirmation
+  const originalFixedComment = Checkout.prototype.fixedComment;
+  t.mock.method(
+    Checkout.prototype,
+    "fixedComment",
+    async function (this: Checkout, commit: string) {
+      const id = await originalFixedComment.call(this, commit);
+      await new MemoryForge(store, "person").reply(
+        store.pr.number,
+        store.threads[0],
+        "Also guard negatives.",
+      );
+      return id;
+    },
+    { times: 1 },
+  );
+  const resumed = await run();
+  assert.equal(calls.fix, 2);
+  assert.equal(resumed.resolved, 1);
+  assert.ok(
+    !store.threads[0].comments.some((comment) => comment.body.includes("An earlier run pushed")),
+  );
+  assert.equal(readMarker(store.threads[0].comments[2].body)?.value, "reply");
+});
+
+test("recovery is skipped when the pull request head moved before posting", async (t) => {
+  t.mock.method(
+    MemoryForge.prototype,
+    "reply",
+    async () => {
+      throw new Error("reply failed");
+    },
+    { times: 1 },
+  );
+  const { store, origin, work, calls, run } = setup({
+    review: [{ ...review, findings: [finding] }],
+    fix: [guard, reply],
+    verify: [verdict("resolved")],
+  });
+  await assert.rejects(run(), /reply failed/);
+  const head = git(origin, "rev-parse", "ferns");
+  store.pr.headSha = head;
+
+  // Simulate another push advancing the PR head between run start and recovery confirmation
+  const originalFixedComment = Checkout.prototype.fixedComment;
+  t.mock.method(
+    Checkout.prototype,
+    "fixedComment",
+    async function (this: Checkout, commit: string) {
+      const id = await originalFixedComment.call(this, commit);
+      const other = git(work, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Theirs");
+      git(work, "push", "--quiet", "origin", `${other}:refs/heads/ferns`);
+      store.pr.headSha = other;
+      return id;
+    },
+    { times: 1 },
+  );
+  await run();
+  assert.equal(calls.fix, 2);
+  assert.ok(
+    !store.threads[0].comments.some((comment) => comment.body.includes("An earlier run pushed")),
+  );
+  assert.equal(readMarker(store.threads[0].comments[1].body)?.value, "reply");
+});
