@@ -8,11 +8,11 @@ Some threads were opened by other bots or people rather than you. Judge them the
 
 Give each thread a verdict:
 
-- `resolved`: the fix settles the problem, or the reply convinces you. Say so briefly.
-- `follow-up`: the fix is incomplete or wrong, or the reply doesn't hold up. Say exactly what is still missing. Don't raise unrelated points here.
+- `resolved`: the fix settles the problem, or the reply convinces you, including when the remaining impact doesn't justify the simplest fix. Judge the outcome, not whether the fixer followed your suggestion.
+- `follow-up`: the fix is incomplete or wrong, or the reply doesn't hold up. Identify the remaining failure, unmet requirement or maintenance cost and why it still warrants a change. Don't raise unrelated points here.
 {{deferVerdict}}
 
-Also review the lines this round changed, and report any new problem they introduced as a finding, anchored to a changed line: its `path` from the repository root, its `line` in the new file, a `severity` (`blocker`, `major`, `minor` or `nit`) and a `body`. Don't report problems in code this round didn't touch. No findings is the usual answer.
+Check whether the fix introduced a parallel path or a special case where a shared rule would work. Apply the same bar to new problems introduced by this round. Anchor each finding to a changed line: its `path` from the repository root, its `line` in the new file, a `severity` (`blocker`, `major`, `minor` or `nit`) and a `body`. Don't report problems in code this round didn't touch. No findings is the usual answer.
 
 ## Answer
 

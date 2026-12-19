@@ -19,7 +19,10 @@ design rules when changing the code.
   interface (`src/forge.ts`). Host specifics stay in `src/github.ts`, `src/gitea.ts`,
   `src/forges.ts` (which picks one), `src/add/` and the templates.
 - **Agents answer, the loop acts.** An agent returns a JSON verdict checked against
-  `src/schemas.ts`. Only the loop posts, pushes or resolves.
+  `src/schemas.ts`. Only the loop posts, pushes or resolves. Keep the [review prompt](prompts/review.md)
+  focused on the goal as well as the diff so reviewers can challenge the approach. Look for
+  existing helpers, simpler rules and alternative designs. Put trade-offs that don't warrant
+  a fix in the summary, not a thread the fixer will act on.
 - **The pull request holds all state.** Markers in comments let a crashed run resume. Don't add
   state stored anywhere else.
 
