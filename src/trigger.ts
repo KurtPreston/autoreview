@@ -43,20 +43,36 @@ export async function ownPush(
 /**
  * Start the configured workflows on the head branch after a run pushed fixes. Pushes made
  * with a workflow's own token start no workflows, so checks would otherwise never see the
- * fixes. A failure is logged, not thrown: the fixes are already pushed.
+ * fixes. Re-reads the pull request first so a branch that moved after the last fix isn't
+ * dispatched on someone else's commit. A failure is logged, not thrown: the fixes are
+ * already pushed.
  */
 export async function dispatchAfterPush(options: {
   forge: Forge;
+  pr: number;
+  head: string;
   workflows: string[];
   branch: string | undefined;
   log: (message: string) => void;
 }): Promise<void> {
-  const { forge, workflows, branch, log } = options;
+  const { forge, pr, head, workflows, branch, log } = options;
   if (workflows.length === 0 || !branch) {
     return;
   }
   if (!forge.dispatch) {
     log("this forge can't start workflows, so dispatch is skipped");
+    return;
+  }
+
+  let current: string;
+  try {
+    current = (await forge.pullRequest(pr)).headSha;
+  } catch (error) {
+    log(`couldn't read pull request head, so dispatch is skipped: ${(error as Error).message}`);
+    return;
+  }
+  if (current !== head) {
+    log(`skipped dispatch: ${branch} moved from ${head.slice(0, 7)} to ${current.slice(0, 7)}`);
     return;
   }
 

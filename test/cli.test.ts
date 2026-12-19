@@ -28,7 +28,15 @@ interface Write {
 async function pullRequest(
   config: object,
   pr: object | ((head: string) => object) = {},
-  { files = {}, lines = [2] }: { files?: Record<string, string>; lines?: number[] } = {},
+  {
+    files = {},
+    lines = [2],
+    onWrite,
+  }: {
+    files?: Record<string, string>;
+    lines?: number[];
+    onWrite?: (write: Write, origin: string) => void;
+  } = {},
 ): Promise<{
   url: string;
   origin: string;
@@ -44,22 +52,12 @@ async function pullRequest(
   git(work, "commit", "--quiet", "-m", "Configure autoreview");
   git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
   const head = git(work, "rev-parse", "HEAD");
+  const baseSha = git(work, "rev-parse", "main");
   execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", head]);
 
   // The stub answers reads from what's above, and accepts every write
   const routes: Record<string, unknown> = {
     "/user": { login: "fixer-bot" },
-    "/repos/o/r/pulls/7": {
-      number: 7,
-      title: "Add grow",
-      body: "",
-      user: { login: "kurt" },
-      state: "open",
-      labels: [{ name: "autofix" }],
-      head: { ref: "ferns", sha: head, label: "ferns", repo_id: 1 },
-      base: { ref: "main", sha: git(work, "rev-parse", "main"), repo_id: 1 },
-      ...(typeof pr === "function" ? pr(head) : pr),
-    },
     "/repos/o/r/pulls/7.diff": git(work, "diff", "main..ferns"),
     "/repos/o/r/pulls/7/reviews": [{ id: 1, state: "COMMENT" }],
     "/repos/o/r/pulls/7/reviews/1/comments": lines.map((line, index) => ({
@@ -82,12 +80,29 @@ async function pullRequest(
     }
     const path = new URL(request.url ?? "/", "http://stub").pathname.replace("/api/v1", "");
     if (request.method !== "GET") {
-      writes.push({
+      const write: Write = {
         method: request.method ?? "",
         path,
         body: text ? JSON.parse(text) : undefined,
-      });
+      };
+      writes.push(write);
+      onWrite?.(write, origin);
       response.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+    } else if (path === "/repos/o/r/pulls/7") {
+      const current = branch(origin);
+      response.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({
+          number: 7,
+          title: "Add grow",
+          body: "",
+          user: { login: "kurt" },
+          state: "open",
+          labels: [{ name: "autofix" }],
+          head: { ref: "ferns", sha: current, label: "ferns", repo_id: 1 },
+          base: { ref: "main", sha: baseSha, repo_id: 1 },
+          ...(typeof pr === "function" ? pr(current) : pr),
+        }),
+      );
     } else if (path in routes) {
       const value = routes[path];
       response
@@ -209,6 +224,50 @@ test("two incremental pushes dispatch configured CI just once, after the final h
     (write) => write.path === statusPath && write.body?.state === "success",
   );
   assert.ok(finalStatus && writes.indexOf(finalStatus) < writes.indexOf(dispatches[0]), run.log());
+});
+
+test("dispatch is skipped when the branch advances after the last fix without another push", async () => {
+  let pushed = "";
+  let theirs = "";
+  const { url, origin, work, writes } = await pullRequest(
+    { dispatch: ["checks.yml"], maxRounds: 1 },
+    {},
+    {
+      lines: [2, 1],
+      onWrite: (write, repo) => {
+        if (!theirs && write.path === "/repos/o/r/pulls/7/comments/10/replies") {
+          pushed = branch(repo);
+          const tree = git(repo, "rev-parse", "ferns^{tree}");
+          theirs = git(
+            repo,
+            "-c",
+            "user.name=Author",
+            "-c",
+            "user.email=author@example.com",
+            "commit-tree",
+            tree,
+            "-p",
+            pushed,
+            "-m",
+            "Author commit",
+          );
+          git(repo, "update-ref", "refs/heads/ferns", theirs);
+        }
+      },
+    },
+  );
+  const run = start(url, work, {
+    steps: [fixed, { stdout: JSON.stringify({ action: "reply", body: "Explained." }) }],
+  });
+  assert.equal(await within(run.exited, 20_000, "the run"), 0, run.log());
+  assert.ok(pushed && theirs && pushed !== theirs, run.log());
+  assert.equal(branch(origin), theirs);
+  assert.doesNotMatch(run.log(), /"stopped"/);
+  assert.ok(!writes.some((write) => write.path.endsWith("/dispatches")), run.log());
+  assert.match(
+    run.log(),
+    new RegExp(`skipped dispatch: ferns moved from ${pushed.slice(0, 7)} to ${theirs.slice(0, 7)}`),
+  );
 });
 
 test("a CLI run cancelled during a slow push marks the pushed commit stopped before exiting", async () => {
