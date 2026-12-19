@@ -9,7 +9,15 @@ Look for, most important first:
 1. Correctness: bugs, regressions, unhandled cases, races, leaks, security problems.
 2. Departures from the project's documented conventions and design.
 3. Missing tests for new logic, and documentation the project requires to change alongside the code.
-4. Simplifications that remove a specific maintenance problem, such as two implementations of the same rule that already disagree.
+4. Design choices that make the same behaviour harder to maintain or extend.
+
+Step back from the diff. Start from the pull request's goal, not the author's implementation:
+
+- **Reuse:** Search for existing helpers and trace how other callers solve the same problem. Is this a second path for the same rule, or do the paths have different requirements?
+- **Special cases:** What makes this exception necessary? Could a shared rule, a different data model or moving responsibility to its natural owner handle both the old and new cases more simply?
+- **Alternatives:** For a substantive design choice, compare a different way to meet the same goal. Which likely next change would it make easier, and what would it cost today? Ground that comparison in existing use cases or documented plans.
+
+Raise a finding when the trade-off warrants a change in this pull request. If a materially different design is worth considering but not clearly better, mention the alternative and its trade-off briefly in the summary instead. Don't invent future requirements or report a checklist.
 
 Skip what formatters and linters already enforce, and matters of personal taste. Raise each problem once, in the place it is best fixed, with a concrete suggestion. Report at most {{maxFindings}} findings, the most severe first; fewer is fine, and none is fine for a good change.
 

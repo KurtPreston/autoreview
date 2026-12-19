@@ -19,7 +19,9 @@ Agents and checks run on the host by default. If your project needs its own tool
 
 A deterministic loop (`src/loop.ts`) does all the git and forge work, through a `Forge` interface (`src/forge.ts`) with GitHub and Gitea implementations. Each agent call is one `copilot -p` run that answers with a JSON verdict, which is checked against a schema (`src/schemas.ts`) and retried once if invalid. Within a run, each role reuses one CLI session across turns and retries so it keeps its context. Agents never post, push or resolve anything themselves.
 
-The [review instructions](prompts/common.md) ask for a realistic example of what goes wrong or a specific project requirement the change violates. The [fixer](prompts/fix.md) looks for the smallest effective fix. It can also explain why a minor issue isn't worth the added complexity, even when the reviewer raised it. The [reviewer](prompts/verify.md) weighs that explanation against the remaining impact.
+The [reviewer](prompts/review.md) looks beyond the diff for existing helpers, simpler rules and alternative designs. A [finding](prompts/common.md) needs a realistic failure, an unmet requirement or a concrete maintenance cost, such as having to update the same rule in two places. A design alternative worth discussing but not clearly better belongs in the review summary, where it won't trigger a fix.
+
+The [fixer](prompts/fix.md) looks for the simplest design that addresses the cause, not necessarily the smallest diff. It can also explain why a minor issue isn't worth the added complexity, even when the reviewer raised it. The [reviewer](prompts/verify.md) weighs that explanation against the remaining impact.
 
 Each step runs only when its role's label is on.
 

@@ -7,9 +7,9 @@ Other people and bots may review the pull request too. Their threads are deliber
 
 ## What merits a change
 
-For a finding, name a realistic trigger and its observable consequence, or cite a specific project requirement the change violates. Check the surrounding code for safeguards first. For a missing test, name the regression it would catch. Skip speculative hardening, optional polish and refactors without a concrete benefit.
+Ground each finding in a realistic failure and its consequence, a specific unmet project requirement, or a concrete maintenance cost. For example, if changing one rule now requires updating two paths, name both. They need not have drifted yet. Check the surrounding code for safeguards first. For a missing test, name the regression it would catch. Skip speculative hardening and optional polish.
 
-Weigh the likely impact against the complexity of the smallest effective fix, including what the project would have to maintain. Skip minor findings that don't justify that cost. A rare but serious failure still matters. Don't waive an explicit requirement or dismiss a defect just because the first proposed fix is expensive.
+Weigh the likely impact against the simplest effective fix. Count the complexity left to maintain, not just the lines changed. Skip minor findings that don't justify that cost. A rare but serious failure still matters. Don't waive an explicit requirement or dismiss a defect just because the first proposed fix is expensive.
 
 ## When to defer
 

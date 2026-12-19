@@ -4,7 +4,7 @@
 
 Answer the review thread below, on `{{path}}` line {{line}}. If you answered earlier threads in this session, any committed fixes are in place and any failed or non-fix edits were reverted.
 
-Check the claim against the current code, even when it came from your reviewer. Look for a smaller fix before adding a new abstraction, dependency or configuration option. Choose one action:
+Check the claim against the current code, even when it came from your reviewer. Before adding a special case, abstraction, dependency or configuration option, look for an existing helper or a simpler shared rule. Prefer the simplest design that fixes the cause within scope, not necessarily the smallest diff. Choose one action:
 
 - `fix`: change the code to settle it. Keep the change to what the thread asks, written the way the surrounding code is written. Don't commit, push or switch branches: the deliberation commits your changes after checking them. Run the checks below before answering, and fix what they report: {{checks}}.
 - `reply`: answer a question or explain why no change is warranted. If a real but minor issue isn't worth fixing, describe the remaining impact and why even the simplest fix costs more than it saves. Respect the deferral rules above for judgement calls.
