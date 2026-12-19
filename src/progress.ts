@@ -27,6 +27,15 @@ export class Progress {
     this.#log = options.log;
   }
 
+  /** Show the same step in the log and on the latest pushed commit. */
+  async round(round: number, step: string, sha?: string): Promise<void> {
+    const description = `Round ${round}: ${step}`;
+    if (!this.#ending) {
+      this.#log(description);
+    }
+    await this.working(description, sha);
+  }
+
   /**
    * The run is still going; with a sha, the pull request has moved to that commit. A push that
    * lands after the run ended, as when it was cancelled mid-push, gets the ending instead.

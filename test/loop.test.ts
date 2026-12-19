@@ -694,7 +694,9 @@ test("the commit status is pending while working, follows pushed fixes, and ends
   assert.deepEqual(seen, [
     `${first} pending: Reviewing`,
     `${first} pending: Round 1: 1 open thread`,
-    `${pushed} pending: Pushed fixes; verifying them`,
+    `${first} pending: Round 1: fixing thread 1 of 1`,
+    `${pushed} pending: Round 1: pushed fix for thread 1 of 1`,
+    `${pushed} pending: Round 1: verifying answers`,
     `${pushed} success: Done: 1 resolved, 0 for the author`,
   ]);
 });
@@ -848,7 +850,7 @@ test("a pending status still in flight when a run is cancelled doesn't outlast t
   let started = () => {};
   const writing = new Promise<void>((resolve) => (started = resolve));
   forge.setStatus = async function (sha, status) {
-    if (status.description.startsWith("Pushed")) {
+    if (status.description.includes("pushed fix")) {
       started();
       await new Promise<void>((resolve) => (release = resolve));
     }

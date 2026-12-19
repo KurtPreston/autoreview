@@ -1,12 +1,13 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { Checkout } from "../src/git.ts";
 import { FILE, git, repository } from "./harness.ts";
 
 const CLI = new URL("../src/autoreview.ts", import.meta.url).pathname;
@@ -28,7 +29,15 @@ interface Write {
 async function pullRequest(
   config: object,
   pr: object | ((head: string) => object) = {},
-  files: Record<string, string> = {},
+  {
+    files = {},
+    lines = [2],
+    onWrite,
+  }: {
+    files?: Record<string, string>;
+    lines?: number[];
+    onWrite?: (write: Write, origin: string) => void;
+  } = {},
 ): Promise<{
   url: string;
   origin: string;
@@ -44,36 +53,24 @@ async function pullRequest(
   git(work, "commit", "--quiet", "-m", "Configure autoreview");
   git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
   const head = git(work, "rev-parse", "HEAD");
+  const baseSha = git(work, "rev-parse", "main");
   execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", head]);
 
   // The stub answers reads from what's above, and accepts every write
   const routes: Record<string, unknown> = {
     "/user": { login: "fixer-bot" },
-    "/repos/o/r/pulls/7": {
-      number: 7,
-      title: "Add grow",
-      body: "",
-      user: { login: "kurt" },
-      state: "open",
-      labels: [{ name: "autofix" }],
-      head: { ref: "ferns", sha: head, label: "ferns", repo_id: 1 },
-      base: { ref: "main", sha: git(work, "rev-parse", "main"), repo_id: 1 },
-      ...(typeof pr === "function" ? pr(head) : pr),
-    },
     "/repos/o/r/pulls/7.diff": git(work, "diff", "main..ferns"),
     "/repos/o/r/pulls/7/reviews": [{ id: 1, state: "COMMENT" }],
-    "/repos/o/r/pulls/7/reviews/1/comments": [
-      {
-        id: 10,
-        body: "Doubling overflows.",
-        user: { login: "kurt" },
-        path: "a.ts",
-        position: 2,
-        original_position: 2,
-        resolver: null,
-        created_at: "2026-01-01T00:00:00Z",
-      },
-    ],
+    "/repos/o/r/pulls/7/reviews/1/comments": lines.map((line, index) => ({
+      id: 10 + index,
+      body: "Doubling overflows.",
+      user: { login: "kurt" },
+      path: "a.ts",
+      position: line,
+      original_position: line,
+      resolver: null,
+      created_at: "2026-01-01T00:00:00Z",
+    })),
     "/repos/o/r/issues/7/comments": [],
   };
   const writes: Write[] = [];
@@ -84,12 +81,29 @@ async function pullRequest(
     }
     const path = new URL(request.url ?? "/", "http://stub").pathname.replace("/api/v1", "");
     if (request.method !== "GET") {
-      writes.push({
+      const write: Write = {
         method: request.method ?? "",
         path,
         body: text ? JSON.parse(text) : undefined,
-      });
+      };
+      writes.push(write);
+      onWrite?.(write, origin);
       response.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+    } else if (path === "/repos/o/r/pulls/7") {
+      const current = branch(origin);
+      response.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({
+          number: 7,
+          title: "Add grow",
+          body: "",
+          user: { login: "kurt" },
+          state: "open",
+          labels: [{ name: "autofix" }],
+          head: { ref: "ferns", sha: current, label: "ferns", repo_id: 1 },
+          base: { ref: "main", sha: baseSha, repo_id: 1 },
+          ...(typeof pr === "function" ? pr(current) : pr),
+        }),
+      );
     } else if (path in routes) {
       const value = routes[path];
       response
@@ -114,6 +128,7 @@ function start(
   const { steps, flags = [], env: extraEnv = {} } = run;
   const script = join(work, "..", "steps.json");
   writeFileSync(script, JSON.stringify(steps));
+  rmSync(`${script}.count`, { force: true });
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
     if (!/^(AUTOREVIEW_|GITHUB_|GITEA_|GH_|COPILOT_)/.test(name)) {
@@ -189,6 +204,72 @@ function running(pid: number): boolean {
     return true;
   }
 }
+
+test("two incremental pushes dispatch configured CI just once, after the final head", async () => {
+  const { url, origin, work, writes } = await pullRequest(
+    { dispatch: ["checks.yml"], maxRounds: 1 },
+    {},
+    { lines: [2, 1] },
+  );
+  const head = branch(origin);
+  const run = start(url, work, {
+    steps: [fixed, { ...fixed, write: { "README.md": "Growth is capped at 100.\n" } }],
+  });
+  assert.equal(await within(run.exited, 20_000, "the run"), 0, run.log());
+  assert.equal(git(origin, "rev-parse", "ferns~2"), head);
+  const dispatches = writes.filter((write) => write.path.endsWith("/dispatches"));
+  assert.equal(dispatches.length, 1);
+  assert.deepEqual(dispatches[0].body, { ref: "ferns" });
+  const statusPath = `/repos/o/r/statuses/${branch(origin)}`;
+  const finalStatus = writes.find(
+    (write) => write.path === statusPath && write.body?.state === "success",
+  );
+  assert.ok(finalStatus && writes.indexOf(finalStatus) < writes.indexOf(dispatches[0]), run.log());
+});
+
+test("dispatch is skipped when the branch advances after the last fix without another push", async () => {
+  let pushed = "";
+  let theirs = "";
+  const { url, origin, work, writes } = await pullRequest(
+    { dispatch: ["checks.yml"], maxRounds: 1 },
+    {},
+    {
+      lines: [2, 1],
+      onWrite: (write, repo) => {
+        if (!theirs && write.path === "/repos/o/r/pulls/7/comments/10/replies") {
+          pushed = branch(repo);
+          const tree = git(repo, "rev-parse", "ferns^{tree}");
+          theirs = git(
+            repo,
+            "-c",
+            "user.name=Author",
+            "-c",
+            "user.email=author@example.com",
+            "commit-tree",
+            tree,
+            "-p",
+            pushed,
+            "-m",
+            "Author commit",
+          );
+          git(repo, "update-ref", "refs/heads/ferns", theirs);
+        }
+      },
+    },
+  );
+  const run = start(url, work, {
+    steps: [fixed, { stdout: JSON.stringify({ action: "reply", body: "Explained." }) }],
+  });
+  assert.equal(await within(run.exited, 20_000, "the run"), 0, run.log());
+  assert.ok(pushed && theirs && pushed !== theirs, run.log());
+  assert.equal(branch(origin), theirs);
+  assert.doesNotMatch(run.log(), /"stopped"/);
+  assert.ok(!writes.some((write) => write.path.endsWith("/dispatches")), run.log());
+  assert.match(
+    run.log(),
+    new RegExp(`skipped dispatch: ferns moved from ${pushed.slice(0, 7)} to ${theirs.slice(0, 7)}`),
+  );
+});
 
 test("a CLI run cancelled during a slow push marks the pushed commit stopped before exiting", async () => {
   const { url, origin, work, writes } = await pullRequest({});
@@ -268,7 +349,11 @@ test("a trusted CLI run takes its config from the base and posts the notice once
 });
 
 test("a broken dev container declaration has no effect on a host run", async () => {
-  const { url, work, origin } = await pullRequest({}, {}, { ".devcontainer.json": "invalid" });
+  const { url, work, origin } = await pullRequest(
+    {},
+    {},
+    { files: { ".devcontainer.json": "invalid" } },
+  );
   const head = branch(origin);
   const run = start(url, work, { steps: [fixed] });
   await until(() => branch(origin) !== head, { what: "host fix", log: run.log });
@@ -404,7 +489,7 @@ test("a container cleanup failure after a push still dispatches workflows and th
   const { url, origin, work, writes } = await pullRequest(
     { dispatch: ["checks.yml"] },
     {},
-    { ".devcontainer.json": '{"image":"fake"}' },
+    { files: { ".devcontainer.json": '{"image":"fake"}' } },
   );
   const head = branch(origin);
   const bin = failingContainerCleanupBin(work, join(work, "..", "steps.json"));
@@ -431,7 +516,7 @@ test("a container cleanup failure does not mask an earlier deliberation error", 
   const { url, work, writes } = await pullRequest(
     { dispatch: ["checks.yml"] },
     {},
-    { ".devcontainer.json": '{"image":"fake"}' },
+    { files: { ".devcontainer.json": '{"image":"fake"}' } },
   );
   const bin = failingContainerCleanupBin(work, join(work, "..", "steps.json"));
   const run = start(url, work, {
@@ -450,4 +535,287 @@ test("a container cleanup failure does not mask an earlier deliberation error", 
   );
   assert.match(run.log(), /AgentError: .*agent exploded/);
   assert.ok(!writes.some((write) => write.path.endsWith("/dispatches")), run.log());
+});
+
+interface StubReviewComment {
+  id: number;
+  body: string;
+  user: { login: string };
+  path: string;
+  position: number;
+  original_position: number;
+  resolver: { login: string } | null;
+  created_at: string;
+}
+
+/** A stateful stub Gitea whose PR head, diff, reviews, replies and comments persist across reruns. */
+async function livePullRequest(config: object): Promise<{
+  url: string;
+  origin: string;
+  work: string;
+  writes: Write[];
+  reviews: Map<number, StubReviewComment[]>;
+}> {
+  const { origin, work } = repository();
+  writeFileSync(join(work, ".autoreview.json"), JSON.stringify(config));
+  git(work, "add", "-A");
+  git(work, "commit", "--quiet", "-m", "Configure autoreview");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  const baseSha = git(work, "rev-parse", "main");
+  const reviews = new Map<number, StubReviewComment[]>();
+  const issueComments: { id: number; body: string; user: { login: string }; created_at: string }[] =
+    [];
+  const writes: Write[] = [];
+  let nextReviewId = 1;
+  let nextCommentId = 10;
+
+  const server = createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) {
+      text += chunk;
+    }
+    const path = new URL(request.url ?? "/", "http://stub").pathname.replace("/api/v1", "");
+    const payload = text ? (JSON.parse(text) as Record<string, unknown>) : undefined;
+    if (request.method !== "GET") {
+      writes.push({
+        method: request.method ?? "",
+        path,
+        body: payload as Write["body"],
+      });
+      if (request.method === "POST" && path === "/repos/o/r/pulls/7/reviews") {
+        const id = nextReviewId++;
+        const rawComments = (payload?.comments ?? []) as {
+          path: string;
+          new_position: number;
+          body: string;
+        }[];
+        reviews.set(
+          id,
+          rawComments.map((comment) => ({
+            id: nextCommentId++,
+            body: comment.body,
+            user: { login: "fixer-bot" },
+            path: comment.path,
+            position: comment.new_position,
+            original_position: comment.new_position,
+            resolver: null,
+            created_at: "2026-01-01T00:00:00Z",
+          })),
+        );
+      } else if (request.method === "POST" && path === "/repos/o/r/issues/7/comments") {
+        issueComments.push({
+          id: nextCommentId++,
+          body: String(payload?.body ?? ""),
+          user: { login: "fixer-bot" },
+          created_at: "2026-01-01T00:00:00Z",
+        });
+      } else {
+        const replyMatch = /^\/repos\/o\/r\/pulls\/7\/comments\/(\d+)\/replies$/.exec(path);
+        const resolveMatch = /^\/repos\/o\/r\/pulls\/comments\/(\d+)\/resolve$/.exec(path);
+        if (replyMatch) {
+          const id = Number(replyMatch[1]);
+          for (const comments of reviews.values()) {
+            const target = comments.find((comment) => comment.id === id);
+            if (target) {
+              comments.push({
+                id: nextCommentId++,
+                body: String(payload?.body ?? ""),
+                user: { login: "fixer-bot" },
+                path: target.path,
+                position: target.position,
+                original_position: target.original_position,
+                resolver: null,
+                created_at: "2026-01-01T00:00:00Z",
+              });
+              break;
+            }
+          }
+        } else if (resolveMatch) {
+          const id = Number(resolveMatch[1]);
+          for (const comments of reviews.values()) {
+            const target = comments.find((comment) => comment.id === id);
+            if (target) {
+              target.resolver = { login: "fixer-bot" };
+              break;
+            }
+          }
+        }
+      }
+      response.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+      return;
+    }
+
+    if (path === "/user") {
+      response
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ login: "fixer-bot" }));
+    } else if (path === "/repos/o/r/pulls/7") {
+      const head = branch(origin);
+      execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", head]);
+      response.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({
+          number: 7,
+          title: "Add grow",
+          body: "",
+          user: { login: "kurt" },
+          state: "open",
+          labels: [{ name: "autoreview" }, { name: "autofix" }],
+          head: { ref: "ferns", sha: head, label: "ferns", repo_id: 1 },
+          base: { ref: "main", sha: baseSha, repo_id: 1 },
+        }),
+      );
+    } else if (path === "/repos/o/r/pulls/7.diff") {
+      response
+        .writeHead(200, { "Content-Type": "text/plain" })
+        .end(git(origin, "diff", "main..ferns"));
+    } else if (path === "/repos/o/r/pulls/7/reviews") {
+      response
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify([...reviews.keys()].map((id) => ({ id, state: "COMMENT" }))));
+    } else if (path === "/repos/o/r/issues/7/comments") {
+      response
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify(issueComments));
+    } else {
+      const commentsMatch = /^\/repos\/o\/r\/pulls\/7\/reviews\/(\d+)\/comments$/.exec(path);
+      const list = commentsMatch ? reviews.get(Number(commentsMatch[1])) : undefined;
+      if (list) {
+        response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(list));
+      } else {
+        response.writeHead(404).end("not found");
+      }
+    }
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return { url, origin, work, writes, reviews };
+}
+
+test("rerunning an interrupted synchronize workflow resumes on the fixer-authored head instead of skipping", async () => {
+  const { url, origin, work, writes, reviews } = await livePullRequest({ fixChecks: false });
+  const triggerSha = branch(origin);
+
+  // First attempt: human push triggers synchronize; fix 1 pushes, then fix 2 fails
+  const first = start(url, work, {
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: triggerSha },
+    steps: [
+      {
+        stdout: JSON.stringify({
+          summary: "Two problems.",
+          findings: [
+            {
+              path: "a.ts",
+              line: 2,
+              severity: "major",
+              body: "Doubling overflows.",
+              forAuthor: false,
+            },
+            {
+              path: "a.ts",
+              line: 1,
+              severity: "minor",
+              body: "Document the limit.",
+              forAuthor: false,
+            },
+          ],
+        }),
+      },
+      fixed,
+      { exit: 1, stdout: "fixer failed" },
+    ],
+  });
+  assert.notEqual(await within(first.exited, 20_000, "first run"), 0, first.log());
+  const pushed = branch(origin);
+  assert.notEqual(pushed, triggerSha);
+  assert.equal(git(origin, "rev-parse", "ferns^"), triggerSha);
+  const firstStatus = writes.filter((write) => write.path === `/repos/o/r/statuses/${pushed}`);
+  assert.equal(firstStatus.at(-1)?.body?.state, "error", first.log());
+
+  // Workflow rerun: same synchronize event and trigger commit, while PR head is now the fixer commit
+  const rerun = start(url, work, {
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: triggerSha },
+    steps: [
+      { stdout: JSON.stringify({ summary: "Looks fine.", findings: [] }) },
+      { stdout: JSON.stringify({ action: "reply", body: "It is self-explanatory." }) },
+      {
+        stdout: JSON.stringify({
+          threads: [
+            { key: "a.ts:+2", verdict: "resolved", body: "Fixed." },
+            { key: "a.ts:+1", verdict: "resolved", body: "Fair." },
+          ],
+          findings: [],
+        }),
+      },
+    ],
+  });
+  assert.equal(await within(rerun.exited, 20_000, "workflow rerun"), 0, rerun.log());
+  assert.doesNotMatch(rerun.log(), /skipped, since autoreview's own push started this run/);
+  assert.match(rerun.log(), /"resolved":2/);
+  const comments = [...reviews.values()].flat();
+  assert.equal(comments.filter((comment) => comment.resolver !== null).length, 2);
+  const rerunStatus = writes.filter((write) => write.path === `/repos/o/r/statuses/${pushed}`);
+  assert.equal(rerunStatus.at(-1)?.body?.state, "success", rerun.log());
+
+  // A synchronize event triggered by autoreview's own pushed commit is still skipped
+  const writesBefore = writes.length;
+  const selfTriggered = start(url, work, {
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: pushed },
+    steps: [],
+  });
+  assert.equal(
+    await within(selfTriggered.exited, 20_000, "self-triggered run"),
+    0,
+    selfTriggered.log(),
+  );
+  assert.match(selfTriggered.log(), /skipped, since autoreview's own push started this run/);
+  assert.equal(writes.length, writesBefore);
+});
+
+test("dev-container mode skips a self-triggered push even when force-pushed outside the head's ancestry", async () => {
+  const { url, origin, work, writes } = await pullRequest({});
+  const before = branch(origin);
+
+  // Autoreview pushes a fix commit, then a human force-pushes a divergent commit onto the branch
+  const checkout = new Checkout(work);
+  writeFileSync(join(work, "a.ts"), FILE.replace("n * 2", "Math.min(n * 2, 100)"));
+  const own = await checkout.commitAll("ferns: Cap growth");
+  assert.ok(own);
+  git(work, "push", "--quiet", "origin", `${own}:refs/heads/ferns`);
+
+  git(work, "checkout", "--quiet", "--detach", before);
+  writeFileSync(join(work, "a.ts"), FILE.replace("n * 2", "n * 3"));
+  git(work, "commit", "--quiet", "-am", "Force-pushed rewrite");
+  const rewritten = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "--force", "origin", `${rewritten}:refs/heads/ferns`);
+  execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", rewritten]);
+  assert.throws(() => git(work, "merge-base", "--is-ancestor", own, rewritten));
+
+  // Case 1: triggering commit exists in the host checkout, not in the current PR head's ancestry
+  const fromHost = start(url, work, {
+    flags: ["--devcontainer"],
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: own },
+    steps: [fixed],
+  });
+  assert.equal(await within(fromHost.exited, 20_000, "devcontainer host check"), 0, fromHost.log());
+  assert.match(fromHost.log(), /skipped, since autoreview's own push started this run/);
+  assert.deepEqual(writes, [], fromHost.log());
+
+  // Case 2: a fresh clone lacks the orphaned commit locally and fetches it from origin via source
+  execFileSync("git", ["--git-dir", origin, "config", "uploadpack.allowAnySHA1InWant", "true"]);
+  const fresh = join(mkdtempSync(join(tmpdir(), "autoreview-fresh-")), "work");
+  execFileSync("git", ["clone", "--quiet", "--no-local", origin, fresh]);
+  assert.equal(await new Checkout(fresh).hasCommit(own), false);
+  const fromOrigin = start(url, fresh, {
+    flags: ["--devcontainer"],
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: own },
+    steps: [fixed],
+  });
+  assert.equal(
+    await within(fromOrigin.exited, 20_000, "devcontainer origin fetch check"),
+    0,
+    fromOrigin.log(),
+  );
+  assert.match(fromOrigin.log(), /skipped, since autoreview's own push started this run/);
+  assert.deepEqual(writes, [], fromOrigin.log());
 });

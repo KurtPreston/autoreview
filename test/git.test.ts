@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { changedFiles, Checkout, diffLines } from "../src/git.ts";
+import { changedFiles, Checkout, commentFingerprint, diffLines } from "../src/git.ts";
 import { compose, plainText, readMarker } from "../src/markers.ts";
 import { ownPush } from "../src/trigger.ts";
 
@@ -112,17 +112,41 @@ test("autoreview's commits carry its trailer, and only its pushes skip a run", a
 
   // A fix commit made through the checkout, by the same identity
   writeFileSync(join(dir, "a.txt"), "two\n");
-  const own = await checkout.commitAll("branch: Fix it");
+  const own = await checkout.commitAll("branch: Fix it", { id: 42, body: "Fix overflow." });
   assert.ok(own);
   assert.equal(await checkout.isOwn(own), true);
   assert.equal(await checkout.isOwn(person), false);
   assert.equal(await checkout.git("log", "-1", "--format=%s"), "branch: Fix it\n");
+  assert.deepEqual(await checkout.fixedComment(own), {
+    id: 42,
+    fingerprint: commentFingerprint("Fix overflow."),
+  });
+  assert.equal(await checkout.fixedComment(person), undefined);
 
-  // Only a push of autoreview's own commit is skipped
-  assert.equal(await ownPush(checkout, own, "synchronize"), true);
-  assert.equal(await ownPush(checkout, own, "labeled"), false);
-  assert.equal(await ownPush(checkout, own, undefined), false);
-  assert.equal(await ownPush(checkout, person, "synchronize"), false);
+  // An older or malformed ID-only trailer without a fingerprint does not qualify for recovery
+  writeFileSync(join(dir, "a.txt"), "three\n");
+  await checkout.git("add", "-A");
+  await checkout.git(
+    "commit",
+    "--quiet",
+    "-m",
+    "Legacy trailer",
+    "--trailer",
+    "Autoreview: fixer",
+    "--trailer",
+    "Autoreview-Comment: 42",
+  );
+  assert.equal(await checkout.fixedComment(await checkout.head()), undefined);
+
+  // Only a push of autoreview's own commit is skipped, judged by the triggering commit when known
+  assert.equal(await ownPush(checkout, own, { event: "synchronize" }), true);
+  assert.equal(await ownPush(checkout, own, { event: "synchronize", sha: own }), true);
+  assert.equal(await ownPush(checkout, own, { event: "synchronize", sha: person }), false);
+  assert.equal(await ownPush(checkout, person, { event: "synchronize", sha: own }), true);
+  assert.equal(await ownPush(checkout, own, { event: "synchronize", sha: "0".repeat(40) }), false);
+  assert.equal(await ownPush(checkout, own, { event: "labeled", sha: own }), false);
+  assert.equal(await ownPush(checkout, own, {}), false);
+  assert.equal(await ownPush(checkout, person, { event: "synchronize" }), false);
 });
 
 test("uncommitted changes list every path, both sides of a rename, and checks run in a folder", async () => {

@@ -110,6 +110,7 @@ runs:
         GITEA_TOKEN: ${{ inputs.token }}
         GITHUB_TOKEN: ${{ inputs.token }}
         AUTOREVIEW_EVENT: ${{ github.event.action }}
+        AUTOREVIEW_EVENT_SHA: ${{ github.event.after || github.event.pull_request.head.sha }}
         PR: ${{ steps.find.outputs.pr }}
         HEAVY: ${{ inputs.heavy }}
       run: |
