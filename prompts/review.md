@@ -9,13 +9,13 @@ Look for, most important first:
 1. Correctness: bugs, regressions, unhandled cases, races, leaks, security problems.
 2. Departures from the project's documented conventions and design.
 3. Missing tests for new logic, and documentation the project requires to change alongside the code.
-4. Clear simplifications: duplicated code, needless complexity.
+4. Simplifications that remove a specific maintenance problem, such as two implementations of the same rule that already disagree.
 
 Skip what formatters and linters already enforce, and matters of personal taste. Raise each problem once, in the place it is best fixed, with a concrete suggestion. Report at most {{maxFindings}} findings, the most severe first; fewer is fine, and none is fine for a good change.
 
 Anchor each finding to a line on the new side of the diff (a line that is added or shown as context in a hunk), using the line number in the new file. {{forAuthor}}
 
-Severity: `blocker` (wrong or broken), `major` (likely to cause trouble), `minor` (worth fixing), `nit` (small polish).
+Severity: `blocker` (wrong or broken), `major` (likely to cause trouble), `minor` (limited impact, worth the fix), `nit` (a small correction the project explicitly requires).
 
 ## Answer
 
