@@ -93,12 +93,28 @@ async function main(): Promise<void> {
     };
   }
 
-  // Deliberate in a checkout at the pull request's head
+  // Fetch the head through its pull ref, which exists even if the branch is gone
   const head = await roles.reviewer.pullRequest(pr);
+  const log = (message: string) => console.error(`autoreview: ${message}`);
+  const source = new Checkout(values.checkout ?? values.repo);
+  await source.git(
+    "fetch",
+    "--quiet",
+    "origin",
+    `+refs/pull/${pr}/head:refs/remotes/origin/pull/${pr}`,
+  );
+
+  // A run started by autoreview's own push has nothing to do. Check on the source checkout
+  // before creating any disposable workspace, which has no origin and only the head's history.
+  if (await ownPush(source, head.headSha)) {
+    log("skipped, since autoreview's own push started this run");
+    return;
+  }
+
+  // Deliberate in a checkout at the pull request's head
   const { checkout, cleanup, container } = await prepare({
-    repo: values.repo,
-    dir: values.checkout,
-    number: pr,
+    source,
+    detachInPlace: values.checkout !== undefined,
     sha: head.headSha,
     baseSha: head.baseSha,
     devcontainer: values.devcontainer,
@@ -107,76 +123,70 @@ async function main(): Promise<void> {
   if (store) {
     followCheckout(store, checkout);
   }
-  const log = (message: string) => console.error(`autoreview: ${message}`);
   let closeError: unknown;
   let cleanupError: unknown;
   let primaryError: unknown;
   try {
-    // A run started by autoreview's own push has nothing to do
-    if (await ownPush(checkout, head.headSha)) {
-      log("skipped, since autoreview's own push started this run");
-    } else {
-      // Configs come from the operator's file, the base, or the head, in that order of trust
-      const trusted = values["trusted-config"];
-      if (trusted) {
-        await checkout.git("fetch", "--quiet", "origin", head.baseSha);
-      }
-      const config = values.config
-        ? await loadConfigFile(values.config)
-        : trusted
-          ? await loadConfigAt(checkout, head.baseSha)
-          : await loadConfig(checkout.dir);
+    // Configs come from the operator's file, the base, or the head, in that order of trust
+    const trusted = values["trusted-config"];
+    if (trusted) {
+      await checkout.git("fetch", "--quiet", "origin", head.baseSha);
+    }
+    const config = values.config
+      ? await loadConfigFile(values.config)
+      : trusted
+        ? await loadConfigAt(checkout, head.baseSha)
+        : await loadConfig(checkout.dir);
 
-      const usage = {};
-      const outcome = await untilStopped(async (signal) => {
-        try {
-          return await deliberate({
-            number: pr,
-            config,
-            checkout,
-            ...roles,
-            agents: copilotAgents({ config, checkout, usage, log, signal }),
-            prepareEnvironment: container
-              ? () => container.start(checkout, { signal, log, usesToken })
-              : undefined,
-            usage,
-            push: !dryRun,
-            heavy: values.heavy,
-            force: values.force,
-            configSha: trusted ? head.baseSha : undefined,
-            link: runLink(remote),
-            notice: values.notice,
-            signal,
-            stopGraceMs: STOP_GRACE_MS - 1000,
-            log,
-          });
-        } finally {
-          if (container) {
-            try {
-              await container.close();
-            } catch (error) {
-              closeError = error;
-            }
-          }
-        }
-      });
-      log(JSON.stringify(outcome));
-
-      // Dispatch once for the final head, never for a branch that moved under us.
-      const pushed = outcome.commits.at(-1);
-      if (!dryRun && !outcome.stopped && pushed) {
-        await dispatchAfterPush({
-          forge: roles.fixer,
-          pr,
-          head: pushed,
-          workflows: config.dispatch,
-          branch: head.headBranch,
+    const usage = {};
+    const outcome = await untilStopped(async (signal) => {
+      try {
+        return await deliberate({
+          number: pr,
+          config,
+          checkout,
+          ...roles,
+          agents: copilotAgents({ config, checkout, usage, log, signal }),
+          prepareEnvironment: container
+            ? () => container.start(checkout, { signal, log, usesToken })
+            : undefined,
+          usage,
+          push: !dryRun,
+          heavy: values.heavy,
+          force: values.force,
+          configSha: trusted ? head.baseSha : undefined,
+          link: runLink(remote),
+          notice: values.notice,
+          signal,
+          stopGraceMs: STOP_GRACE_MS - 1000,
           log,
         });
+      } finally {
+        if (container) {
+          try {
+            await container.close();
+          } catch (error) {
+            closeError = error;
+          }
+        }
       }
-      if (closeError !== undefined) {
-        throw closeError;
-      }
+    });
+    log(JSON.stringify(outcome));
+
+    // Dispatch once for the final head, never for a branch that moved under us.
+    const pushed = outcome.commits.at(-1);
+    if (!dryRun && !outcome.stopped && pushed) {
+      await dispatchAfterPush({
+        forge: roles.fixer,
+        pr,
+        head: pushed,
+        workflows: config.dispatch,
+        branch: head.headBranch,
+        log,
+      });
+    }
+    if (closeError !== undefined) {
+      throw closeError;
     }
   } catch (error) {
     primaryError = error;
@@ -254,32 +264,23 @@ function findRemote(repo: string): Remote {
 }
 
 /**
- * A clean checkout at the head: the given one (CI), moved to the head, or a
- * temporary worktree of the clone, removed afterwards.
+ * A clean checkout at the head: a disposable workspace for a dev container, the given checkout
+ * (CI) moved to the head, or a temporary worktree of the clone, removed afterwards.
  */
 async function prepare(options: {
-  repo: string;
-  dir?: string;
-  number: number;
+  source: Checkout;
+  detachInPlace: boolean;
   sha: string;
   baseSha: string;
   devcontainer: boolean;
 }): Promise<{ checkout: Checkout; cleanup: () => Promise<void>; container?: DevContainer }> {
-  // Fetch the head through its pull ref, which exists even if the branch is gone
-  const { repo, dir, number, sha, baseSha } = options;
-  const source = new Checkout(dir ?? repo);
-  await source.git(
-    "fetch",
-    "--quiet",
-    "origin",
-    `+refs/pull/${number}/head:refs/remotes/origin/pull/${number}`,
-  );
+  const { source, detachInPlace, sha, baseSha } = options;
   if (options.devcontainer) {
     if (baseSha !== sha && !(await source.hasCommit(baseSha))) {
       await source.git("fetch", "--quiet", "origin", baseSha);
     }
     return projectWorkspace(source, sha, baseSha);
-  } else if (dir) {
+  } else if (detachInPlace) {
     await source.git("checkout", "--quiet", "--detach", sha);
     return { checkout: source, cleanup: async () => {} };
   }

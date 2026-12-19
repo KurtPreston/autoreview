@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { Checkout } from "../src/git.ts";
 import { FILE, git, repository } from "./harness.ts";
 
 const CLI = new URL("../src/autoreview.ts", import.meta.url).pathname;
@@ -769,4 +770,52 @@ test("rerunning an interrupted synchronize workflow resumes on the fixer-authore
   );
   assert.match(selfTriggered.log(), /skipped, since autoreview's own push started this run/);
   assert.equal(writes.length, writesBefore);
+});
+
+test("dev-container mode skips a self-triggered push even when force-pushed outside the head's ancestry", async () => {
+  const { url, origin, work, writes } = await pullRequest({});
+  const before = branch(origin);
+
+  // Autoreview pushes a fix commit, then a human force-pushes a divergent commit onto the branch
+  const checkout = new Checkout(work);
+  writeFileSync(join(work, "a.ts"), FILE.replace("n * 2", "Math.min(n * 2, 100)"));
+  const own = await checkout.commitAll("ferns: Cap growth");
+  assert.ok(own);
+  git(work, "push", "--quiet", "origin", `${own}:refs/heads/ferns`);
+
+  git(work, "checkout", "--quiet", "--detach", before);
+  writeFileSync(join(work, "a.ts"), FILE.replace("n * 2", "n * 3"));
+  git(work, "commit", "--quiet", "-am", "Force-pushed rewrite");
+  const rewritten = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "--force", "origin", `${rewritten}:refs/heads/ferns`);
+  execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", rewritten]);
+  assert.throws(() => git(work, "merge-base", "--is-ancestor", own, rewritten));
+
+  // Case 1: triggering commit exists in the host checkout, not in the current PR head's ancestry
+  const fromHost = start(url, work, {
+    flags: ["--devcontainer"],
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: own },
+    steps: [fixed],
+  });
+  assert.equal(await within(fromHost.exited, 20_000, "devcontainer host check"), 0, fromHost.log());
+  assert.match(fromHost.log(), /skipped, since autoreview's own push started this run/);
+  assert.deepEqual(writes, [], fromHost.log());
+
+  // Case 2: a fresh clone lacks the orphaned commit locally and fetches it from origin via source
+  execFileSync("git", ["--git-dir", origin, "config", "uploadpack.allowAnySHA1InWant", "true"]);
+  const fresh = join(mkdtempSync(join(tmpdir(), "autoreview-fresh-")), "work");
+  execFileSync("git", ["clone", "--quiet", "--no-local", origin, fresh]);
+  assert.equal(await new Checkout(fresh).hasCommit(own), false);
+  const fromOrigin = start(url, fresh, {
+    flags: ["--devcontainer"],
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: own },
+    steps: [fixed],
+  });
+  assert.equal(
+    await within(fromOrigin.exited, 20_000, "devcontainer origin fetch check"),
+    0,
+    fromOrigin.log(),
+  );
+  assert.match(fromOrigin.log(), /skipped, since autoreview's own push started this run/);
+  assert.deepEqual(writes, [], fromOrigin.log());
 });
