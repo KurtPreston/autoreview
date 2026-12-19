@@ -471,7 +471,7 @@ export class DevContainer implements Execution {
     const ids = stdout.trim().split(/\s+/).filter(Boolean);
     if (ids.length) {
       this.#image ??= await this.#containerImage(ids[0], options);
-      await exec("docker", ["rm", "-fv", ...ids], options);
+      await exec("docker", ["rm", "-fv", ...ids], { ...options, timeout: 60_000 });
     }
   }
 

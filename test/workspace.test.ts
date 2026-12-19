@@ -168,6 +168,8 @@ case "$1" in
     ;;
   rm)
     printf '%s\n' "$*" >> "${dockerLog}"
+    # Removing a container can outlast the two-second metadata probes.
+    sleep 3
     rm -f "${containerState}"
     ;;
 esac
