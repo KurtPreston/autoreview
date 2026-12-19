@@ -8,6 +8,7 @@ const exec = promisify(execFile);
 
 /** Marks autoreview's own commits, whichever identity pushed them. */
 export const TRAILER = { key: "Autoreview", value: "fixer" };
+const COMMENT_TRAILER = "Autoreview-Comment";
 
 /** Git and shell commands in one checkout. */
 export class Checkout {
@@ -45,14 +46,27 @@ export class Checkout {
    * Commit everything with autoreview's trailer, returning the new commit, or undefined
    * when nothing changed.
    */
-  async commitAll(message: string): Promise<string | undefined> {
+  async commitAll(message: string, commentId?: number): Promise<string | undefined> {
     if (!(await this.dirty())) {
       return undefined;
     }
     await this.git("add", "-A");
-    const trailer = `${TRAILER.key}: ${TRAILER.value}`;
-    await this.git("commit", "--quiet", "--no-verify", "-m", message, "--trailer", trailer);
+    const trailers = ["--trailer", `${TRAILER.key}: ${TRAILER.value}`];
+    if (commentId !== undefined) {
+      trailers.push("--trailer", `${COMMENT_TRAILER}: ${commentId}`);
+    }
+    await this.git("commit", "--quiet", "--no-verify", "-m", message, ...trailers);
     return this.head();
+  }
+
+  /** The review comment this fix answered, even if the run stopped before replying. */
+  async fixedComment(commit: string): Promise<number | undefined> {
+    if (!(await this.isOwn(commit))) {
+      return undefined;
+    }
+    const format = `--format=%(trailers:key=${COMMENT_TRAILER},valueonly)`;
+    const id = (await this.git("log", "-1", format, commit)).trim();
+    return /^\d+$/.test(id) ? Number(id) : undefined;
   }
 
   /** Whether a commit is one of autoreview's own, by its trailer. */

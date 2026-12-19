@@ -10,16 +10,31 @@ import type { Answer } from "./schemas.ts";
 import { latestPerson, status } from "./status.ts";
 import { decisionText, describe, exchanges, notice, ruled } from "./threads.ts";
 
-/** The fixer answers each waiting thread; fixes are checked, committed and pushed together. */
+/** Publish each answer before starting the next thread. */
 export async function fixRound(
   run: Run,
   pr: PullRequest,
-  outcome: Outcome,
+  { round, outcome }: { round: number; outcome: Outcome },
 ): Promise<string | undefined> {
-  const threads = await run.reviewer.threads(run.number);
-  const replies: { thread: Thread; answer: Answer; commit?: string }[] = [];
+  const threads = (await run.reviewer.threads(run.number)).filter((t) => status(t) === "fix");
+  const fixed =
+    round === 1 && threads.length > 0 ? await run.checkout.fixedComment(pr.headSha) : undefined;
   let deny: string[] | undefined;
-  for (const thread of threads.filter((t) => status(t) === "fix")) {
+  for (const [index, thread] of threads.entries()) {
+    // Only recover a missing reply at the pushed head, never a newer follow-up.
+    const commentId = thread.comments.at(-1)?.id;
+    if (fixed !== undefined && fixed === commentId) {
+      await answerThread(run, {
+        thread,
+        commit: pr.headSha,
+        answer: {
+          action: "fix",
+          body: `An earlier run pushed ${pr.headSha.slice(0, 7)} for this thread but stopped before posting its explanation.`,
+        },
+      });
+      continue;
+    }
+
     // A thread that keeps going back and forth goes to the author, unless the reviewer ruled
     if (exchanges(thread) >= run.config.maxExchanges && !ruled(thread)) {
       await notice(
@@ -31,6 +46,8 @@ export async function fixRound(
     }
 
     // Ask for an answer, holding any fix to the checks for the thread's folders
+    const position = `thread ${index + 1} of ${threads.length}`;
+    await run.progress.round(round, `fixing ${position}`);
     deny ??= await heavyDeny(run);
     const sets = await checkSets(run, [thread.path]);
     const task = render("fix", {
@@ -49,29 +66,23 @@ export async function fixRound(
       await run.checkout.discard();
     }
 
-    // Commit a fix; one that changed nothing is a reply
-    let commit: string | undefined;
-    if (answer.action === "fix") {
-      commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`);
-      if (commit) {
-        outcome.commits.push(commit);
-      } else {
-        answer = { action: "reply", body: answer.body };
+    // Only cite a commit after its push succeeds. Dry runs keep both sides local.
+    const commit =
+      answer.action === "fix"
+        ? await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, commentId)
+        : undefined;
+    if (commit) {
+      if (run.push) {
+        if (!(await run.checkout.push(pr.headBranch ?? pr.headRef))) {
+          return `${pr.headRef} moved during the run; a newer run will continue`;
+        }
+        await run.progress.round(round, `pushed fix for ${position}`, commit);
       }
+      outcome.commits.push(commit);
+    } else if (answer.action === "fix") {
+      answer = { action: "reply", body: answer.body, decision: answer.decision };
     }
-    replies.push({ thread, answer, commit });
-  }
-
-  // Push before replying, so the commits the replies cite exist
-  if (run.push && replies.some((r) => r.commit)) {
-    const head = await run.checkout.head();
-    if (!(await run.checkout.push(pr.headBranch ?? pr.headRef))) {
-      return `${pr.headRef} moved during the run; a newer run will continue`;
-    }
-    await run.progress.working("Pushed fixes; verifying them", head);
-  }
-  for (const reply of replies) {
-    await answerThread(run, reply);
+    await answerThread(run, { thread, answer, commit });
   }
   return undefined;
 }

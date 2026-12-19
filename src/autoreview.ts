@@ -162,8 +162,8 @@ async function main(): Promise<void> {
       });
       log(JSON.stringify(outcome));
 
-      // Pushes with a workflow's own token start no checks, so start the configured ones
-      if (!dryRun && outcome.commits.length > 0) {
+      // Dispatch once for the final head, never for a branch that moved under us.
+      if (!dryRun && !outcome.stopped && outcome.commits.length > 0) {
         await dispatchAfterPush({
           forge: roles.fixer,
           workflows: config.dispatch,

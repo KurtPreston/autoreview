@@ -276,21 +276,20 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     if (waiting.length === 0) {
       break;
     }
-    run.log(`round ${round}: ${waiting.length} open threads`);
     const open = `${waiting.length} open thread${waiting.length === 1 ? "" : "s"}`;
-    await run.progress.working(`Round ${round}: ${open}`);
+    await run.progress.round(round, open);
     rounds++;
 
     // The fixer answers, then the reviewer judges the answers
     const start = await checkout.head();
     if (roles.fix) {
-      const stopped = await fixRound(run, pr, outcome);
+      const stopped = await fixRound(run, pr, { round, outcome });
       if (stopped) {
         return { ...outcome, stopped };
       }
     }
     if (roles.review) {
-      await verifyRound(run, pr, start);
+      await verifyRound(run, pr, { round, start });
     }
   }
 

@@ -28,7 +28,7 @@ interface Write {
 async function pullRequest(
   config: object,
   pr: object | ((head: string) => object) = {},
-  files: Record<string, string> = {},
+  { files = {}, lines = [2] }: { files?: Record<string, string>; lines?: number[] } = {},
 ): Promise<{
   url: string;
   origin: string;
@@ -62,18 +62,16 @@ async function pullRequest(
     },
     "/repos/o/r/pulls/7.diff": git(work, "diff", "main..ferns"),
     "/repos/o/r/pulls/7/reviews": [{ id: 1, state: "COMMENT" }],
-    "/repos/o/r/pulls/7/reviews/1/comments": [
-      {
-        id: 10,
-        body: "Doubling overflows.",
-        user: { login: "kurt" },
-        path: "a.ts",
-        position: 2,
-        original_position: 2,
-        resolver: null,
-        created_at: "2026-01-01T00:00:00Z",
-      },
-    ],
+    "/repos/o/r/pulls/7/reviews/1/comments": lines.map((line, index) => ({
+      id: 10 + index,
+      body: "Doubling overflows.",
+      user: { login: "kurt" },
+      path: "a.ts",
+      position: line,
+      original_position: line,
+      resolver: null,
+      created_at: "2026-01-01T00:00:00Z",
+    })),
     "/repos/o/r/issues/7/comments": [],
   };
   const writes: Write[] = [];
@@ -190,6 +188,28 @@ function running(pid: number): boolean {
   }
 }
 
+test("two incremental pushes dispatch configured CI just once, after the final head", async () => {
+  const { url, origin, work, writes } = await pullRequest(
+    { dispatch: ["checks.yml"], maxRounds: 1 },
+    {},
+    { lines: [2, 1] },
+  );
+  const head = branch(origin);
+  const run = start(url, work, {
+    steps: [fixed, { ...fixed, write: { "README.md": "Growth is capped at 100.\n" } }],
+  });
+  assert.equal(await within(run.exited, 20_000, "the run"), 0, run.log());
+  assert.equal(git(origin, "rev-parse", "ferns~2"), head);
+  const dispatches = writes.filter((write) => write.path.endsWith("/dispatches"));
+  assert.equal(dispatches.length, 1);
+  assert.deepEqual(dispatches[0].body, { ref: "ferns" });
+  const statusPath = `/repos/o/r/statuses/${branch(origin)}`;
+  const finalStatus = writes.find(
+    (write) => write.path === statusPath && write.body?.state === "success",
+  );
+  assert.ok(finalStatus && writes.indexOf(finalStatus) < writes.indexOf(dispatches[0]), run.log());
+});
+
 test("a CLI run cancelled during a slow push marks the pushed commit stopped before exiting", async () => {
   const { url, origin, work, writes } = await pullRequest({});
 
@@ -268,7 +288,11 @@ test("a trusted CLI run takes its config from the base and posts the notice once
 });
 
 test("a broken dev container declaration has no effect on a host run", async () => {
-  const { url, work, origin } = await pullRequest({}, {}, { ".devcontainer.json": "invalid" });
+  const { url, work, origin } = await pullRequest(
+    {},
+    {},
+    { files: { ".devcontainer.json": "invalid" } },
+  );
   const head = branch(origin);
   const run = start(url, work, { steps: [fixed] });
   await until(() => branch(origin) !== head, { what: "host fix", log: run.log });
@@ -404,7 +428,7 @@ test("a container cleanup failure after a push still dispatches workflows and th
   const { url, origin, work, writes } = await pullRequest(
     { dispatch: ["checks.yml"] },
     {},
-    { ".devcontainer.json": '{"image":"fake"}' },
+    { files: { ".devcontainer.json": '{"image":"fake"}' } },
   );
   const head = branch(origin);
   const bin = failingContainerCleanupBin(work, join(work, "..", "steps.json"));
@@ -431,7 +455,7 @@ test("a container cleanup failure does not mask an earlier deliberation error", 
   const { url, work, writes } = await pullRequest(
     { dispatch: ["checks.yml"] },
     {},
-    { ".devcontainer.json": '{"image":"fake"}' },
+    { files: { ".devcontainer.json": '{"image":"fake"}' } },
   );
   const bin = failingContainerCleanupBin(work, join(work, "..", "steps.json"));
   const run = start(url, work, {

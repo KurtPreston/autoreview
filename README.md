@@ -23,8 +23,11 @@ Each step runs only when its role's label is on.
 
 1. **Recheck.** On a later run with new commits, the reviewer first checks each thread deferred to the author against them. Threads the commits settle are resolved. The rest stay deferred, and nothing is posted in them.
 2. **Review.** The reviewer reads the diff (on later runs, only the commits since the last one) and reports up to 10 findings. Findings on lines the diff shows become inline threads. The rest go in the review summary, for the author. In blocking mode, the reviewer can also mark a finding `forAuthor`, which defers it from the start; in best-effort mode every inline finding goes to the fixer.
-3. **Fix.** For each open thread, whoever opened it, the fixer answers `fix`, `reply` or `defer`. It may dismiss another bot's or person's comment with a reason. When it agrees with one but the fix would materially change the pull request's structure or behaviour, it defers, and mentions the person who commented (never a bot). A fix or reply that rests on a judgement call carries a `decision`: what was chosen, and the main alternative. A fix must pass the root config's `checks`, and those of the [folder configs](#folder-configs) over the files it changes. It gets one retry with the failure in hand; if it still fails, it is dropped and the thread deferred, with the output. Each fix is its own commit, prefixed with the branch name. Fixes are pushed (never forced) before the replies that cite them are posted.
-4. **Verify.** The reviewer gives every answered thread a verdict: `resolved` (the thread is resolved, unless a person opened it, who resolves it themselves), `follow-up` (back to the fixer) or `defer`. It may raise new findings, but only on lines that round changed.
+3. **Fix.** For each open thread, whoever opened it, the fixer answers `fix`, `reply` or `defer`. It may dismiss another bot's or person's comment with a reason. When it agrees with one but the fix would materially change the pull request's structure or behaviour, it defers, and mentions the person who commented (never a bot). A fix or reply that rests on a judgement call carries a `decision`: what was chosen, and the main alternative. A fix must pass the root config's `checks`, and those of the [folder configs](#folder-configs) over the files it changes. It gets one retry with the failure in hand; if it still fails, it is dropped and the thread deferred, with the output.
+
+   Before starting the next thread, autoreview commits each passing fix with the branch name as a prefix, pushes it without force, moves the pending status to it, then posts the reply citing that commit. Replies and deferrals that change no code go straight to the thread.
+
+4. **Verify.** Once the fixer finishes the round, the reviewer sees all its changes together and gives every answered thread a verdict: `resolved` (the thread is resolved, unless a person opened it, who resolves it themselves), `follow-up` (back to the fixer) or `defer`. It may raise new findings, but only on lines that round changed.
 5. Rounds repeat up to `maxRounds`. A thread whose agents still disagree after `maxExchanges` answers is deferred in blocking mode. In best-effort mode the reviewer decides it instead: it accepts the fixer's answer as a decision, or rules its own way, and the fixer carries out the ruling. A ruling that is still disputed is deferred, and so is anything open at the round cap, in either mode.
 6. **Failing CI checks.** When `autofix` and `fixChecks` are on, the fixer inspects any failed CI checks on the pull request's head (with Actions job logs where available), fixes the failure, checks and pushes the commit, and posts a top-level comment. After two consecutive autofix attempts that still fail CI, it defers to the author until a new commit lands.
 7. **Summary.** A comment lists what is left for you to decide, what was decided for you to review, what was answered and left open for the commenter, the commits, and the agent calls by model. It sets the labels to match: `needs-author` while any thread or CI failure is deferred, `author-review` while any decision is unreviewed.
@@ -38,9 +41,11 @@ Rules that keep a deliberation from running away:
 - A run with nothing new to review and no open threads posts nothing.
 - A run started by a push of autoreview's own commit does nothing. Fix commits carry an
   `Autoreview: fixer` trailer, so this works even when one identity does everything.
-- If the branch moves during a run, the push is rejected and the run stops. The run that the push started takes over.
+- If someone else advances the branch, the next conflicting push is rejected. The run stops without posting a reply for that fix. Earlier pushes and replies stand.
 
-All state lives in the pull request. Each comment ends with a hidden marker (`<!-- autoreview {…} -->`), so a run that crashed resumes where it stopped.
+All state lives in the pull request. Each comment ends with a hidden marker (`<!-- autoreview {…} -->`), so a later run can verify posted answers without asking the fixer to repeat them.
+
+A push and its reply are separate operations. If a run stops between them, the fix commit's `Autoreview-Comment` trailer identifies the comment it answered. On the same head, if that comment is still last in the thread, the next deliberation posts a short reply citing the commit instead of fixing it again. It can't reconstruct the original explanation or decision text. A new head or a new comment sends the unanswered thread back to the fixer.
 
 ## Deferral modes
 
@@ -65,7 +70,11 @@ A run that deliberated ends with a summary comment whose hidden marker records t
 - `author-review` present: nothing blocks, but decisions are listed for review.
 - Neither: the pull request is clean.
 
-While a run works, it shows as the commit status `autoreview/deliberation` on the pull request's latest commit. The status is pending while the run reviews or fixes, moves to each commit the run pushes, and ends as success with the run's counts, or as error when the run fails or the job is cancelled or times out. On GitHub it links to the run. Setting it needs the workflow's `statuses: write` permission; without that, the run logs a note and carries on. A branch rule can require the status, but only pull requests with a label get one. The run's log notes when each reviewer, fixer or verifier call starts and ends, and every 30 seconds while one is still working.
+While a run works, the `autoreview/deliberation` status follows each push. The status and log show steps such as `Round 1: fixing thread 3 of 10`, `Round 1: pushed fix for thread 3 of 10` and `Round 1: verifying answers`. The numbers count threads that need answers, not commits. The log also notes when each agent call starts and ends, and every 30 seconds while one is still working.
+
+The status stays pending until the run ends, then shows success with the run's counts, or error when the run fails or the job is cancelled or times out. On GitHub it links to the run. Setting it needs the workflow's `statuses: write` permission; without that, the run logs a note and carries on. A branch rule can require the status, but only pull requests with a label get one.
+
+Autoreview starts the workflows in `dispatch` once at the end of a run that pushed fixes, not after each thread. A run interrupted before dispatch may leave its pushes without those checks. Workflows the host triggers directly on push follow the repository's own rules.
 
 ## Setup on GitHub
 

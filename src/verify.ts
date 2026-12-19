@@ -9,13 +9,18 @@ import { opener, status } from "./status.ts";
 import { decisionText, describe, DIFF_LIMIT, finalNote, tidy } from "./threads.ts";
 
 /** The reviewer judges every answered thread at once, and checks this round's changes. */
-export async function verifyRound(run: Run, pr: PullRequest, start: string): Promise<void> {
+export async function verifyRound(
+  run: Run,
+  pr: PullRequest,
+  { round, start }: { round: number; start: string },
+): Promise<void> {
   const waiting = (await run.reviewer.threads(run.number)).filter((t) => status(t) === "verify");
   if (waiting.length === 0) {
     return;
   }
 
   // Ask for verdicts, with the round's changes
+  await run.progress.round(round, "verifying answers");
   const end = await run.checkout.head();
   const changes = start === end ? "" : await run.checkout.diff(start, end);
   const task = render("verify", {
