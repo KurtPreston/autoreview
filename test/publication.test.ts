@@ -307,7 +307,7 @@ test("recovery falls back to fresh thread state when a comment arrives before po
   assert.equal(readMarker(store.threads[0].comments[2].body)?.value, "reply");
 });
 
-test("recovery is skipped when the pull request head moved before posting", async (t) => {
+test("recovery stops the run when the pull request head moved before posting", async (t) => {
   t.mock.method(
     MemoryForge.prototype,
     "reply",
@@ -339,12 +339,13 @@ test("recovery is skipped when the pull request head moved before posting", asyn
     },
     { times: 1 },
   );
-  await run();
-  assert.equal(calls.fix, 2);
-  assert.ok(
-    !store.threads[0].comments.some((comment) => comment.body.includes("An earlier run pushed")),
-  );
-  assert.equal(readMarker(store.threads[0].comments[1].body)?.value, "reply");
+  const resumed = await run();
+  assert.match(resumed.stopped ?? "", /ferns moved/);
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.verify, 0);
+  assert.deepEqual(resumed.commits, []);
+  assert.equal(store.threads[0].comments.length, 1);
+  assert.equal(status(store.threads[0]), "fix");
 });
 
 test("editing the latest comment in place after a failed reply sends it back to the fixer", async (t) => {

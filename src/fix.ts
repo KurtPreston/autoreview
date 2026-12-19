@@ -19,7 +19,11 @@ export async function fixRound(
 ): Promise<string | undefined> {
   let threads = (await run.reviewer.threads(run.number)).filter((t) => status(t) === "fix");
   if (round === 1 && threads.length > 0) {
-    threads = await recoverMissingReply(run, pr, threads);
+    const recovery = await recoverMissingReply(run, pr, threads);
+    if (recovery.stopped) {
+      return recovery.stopped;
+    }
+    threads = recovery.threads;
   }
   let deny: string[] | undefined;
   for (const [index, thread] of threads.entries()) {
@@ -83,34 +87,34 @@ export async function fixRound(
 /**
  * Recover a reply whose fix commit already landed at `pr.headSha` before any other fixer calls
  * can move the head. Confirms the current head and latest comment still match right before
- * posting; otherwise returns the fresh thread state for the fixer loop.
+ * posting; stops the run if the head moved, or returns fresh thread state if comments changed.
  */
 async function recoverMissingReply(
   run: Run,
   pr: PullRequest,
   threads: Thread[],
-): Promise<Thread[]> {
+): Promise<{ threads: Thread[]; stopped?: string }> {
   const fixed = await run.checkout.fixedComment(pr.headSha);
   if (fixed === undefined) {
-    return threads;
+    return { threads };
   }
   const candidate = threads.find((thread) => matchesFixed(thread, fixed));
   if (!candidate) {
-    return threads;
+    return { threads };
   }
 
   // Confirm the head and latest comment still match immediately before posting.
   const checkoutHead = await run.checkout.head();
   const currentHead = (await run.reviewer.pullRequest(run.number)).headSha;
+  if (checkoutHead !== pr.headSha || currentHead !== pr.headSha) {
+    return {
+      threads: [],
+      stopped: `${pr.headRef} moved during the run; a newer run will continue`,
+    };
+  }
   const fresh = await run.reviewer.threads(run.number);
   const current = fresh.find((thread) => thread.id === candidate.id);
-  if (
-    checkoutHead === pr.headSha &&
-    currentHead === pr.headSha &&
-    current &&
-    status(current) === "fix" &&
-    matchesFixed(current, fixed)
-  ) {
+  if (current && status(current) === "fix" && matchesFixed(current, fixed)) {
     await answerThread(run, {
       thread: current,
       commit: pr.headSha,
@@ -119,9 +123,11 @@ async function recoverMissingReply(
         body: `An earlier run pushed ${pr.headSha.slice(0, 7)} for this thread but stopped before posting its explanation.`,
       },
     });
-    return fresh.filter((thread) => thread.id !== current.id && status(thread) === "fix");
+    return {
+      threads: fresh.filter((thread) => thread.id !== current.id && status(thread) === "fix"),
+    };
   }
-  return fresh.filter((thread) => status(thread) === "fix");
+  return { threads: fresh.filter((thread) => status(thread) === "fix") };
 }
 
 function matchesFixed(thread: Thread, fixed: FixedComment): boolean {
