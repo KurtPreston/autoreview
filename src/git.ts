@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +10,17 @@ const exec = promisify(execFile);
 /** Marks autoreview's own commits, whichever identity pushed them. */
 export const TRAILER = { key: "Autoreview", value: "fixer" };
 const COMMENT_TRAILER = "Autoreview-Comment";
+
+/** The comment a fix commit answered, identified by its ID and body fingerprint. */
+export interface FixedComment {
+  id: number;
+  fingerprint: string;
+}
+
+/** Stable SHA-256 fingerprint of a comment body, so in-place edits miss recovery. */
+export function commentFingerprint(body: string): string {
+  return createHash("sha256").update(body).digest("hex");
+}
 
 /** Git and shell commands in one checkout. */
 export class Checkout {
@@ -46,27 +58,34 @@ export class Checkout {
    * Commit everything with autoreview's trailer, returning the new commit, or undefined
    * when nothing changed.
    */
-  async commitAll(message: string, commentId?: number): Promise<string | undefined> {
+  async commitAll(
+    message: string,
+    comment?: { id: number; body: string },
+  ): Promise<string | undefined> {
     if (!(await this.dirty())) {
       return undefined;
     }
     await this.git("add", "-A");
     const trailers = ["--trailer", `${TRAILER.key}: ${TRAILER.value}`];
-    if (commentId !== undefined) {
-      trailers.push("--trailer", `${COMMENT_TRAILER}: ${commentId}`);
+    if (comment !== undefined) {
+      trailers.push(
+        "--trailer",
+        `${COMMENT_TRAILER}: ${comment.id} ${commentFingerprint(comment.body)}`,
+      );
     }
     await this.git("commit", "--quiet", "--no-verify", "-m", message, ...trailers);
     return this.head();
   }
 
   /** The review comment this fix answered, even if the run stopped before replying. */
-  async fixedComment(commit: string): Promise<number | undefined> {
+  async fixedComment(commit: string): Promise<FixedComment | undefined> {
     if (!(await this.isOwn(commit))) {
       return undefined;
     }
     const format = `--format=%(trailers:key=${COMMENT_TRAILER},valueonly)`;
-    const id = (await this.git("log", "-1", format, commit)).trim();
-    return /^\d+$/.test(id) ? Number(id) : undefined;
+    const value = (await this.git("log", "-1", format, commit)).trim();
+    const match = /^(\d+)\s+([0-9a-f]{64})$/.exec(value);
+    return match ? { id: Number(match[1]), fingerprint: match[2] } : undefined;
   }
 
   /** Whether a commit object is present in the local repository. */

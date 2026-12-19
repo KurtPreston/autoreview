@@ -346,3 +346,48 @@ test("recovery is skipped when the pull request head moved before posting", asyn
   );
   assert.equal(readMarker(store.threads[0].comments[1].body)?.value, "reply");
 });
+
+test("editing the latest comment in place after a failed reply sends it back to the fixer", async (t) => {
+  t.mock.method(
+    MemoryForge.prototype,
+    "reply",
+    async () => {
+      throw new Error("reply failed");
+    },
+    { times: 1 },
+  );
+  const { store, origin, calls, run } = setup({
+    review: [{ ...review, findings: [finding] }],
+    fix: [
+      guard,
+      (dir, task) => {
+        assert.match(task, /Also clamp negatives to zero/);
+        return fix("Math.max(0, Math.min(n * 2, 100))")(dir);
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+  await assert.rejects(run(), /reply failed/);
+  const head = git(origin, "rev-parse", "ferns");
+  assert.equal(status(store.threads[0]), "fix");
+
+  // Edit the answered comment in place, keeping the same comment ID and PR head
+  const originalId = store.threads[0].comments[0].id;
+  store.threads[0].comments[0].body = store.threads[0].comments[0].body.replace(
+    "Doubling overflows.",
+    "Doubling overflows. Also clamp negatives to zero.",
+  );
+  assert.equal(store.threads[0].comments[0].id, originalId);
+  store.pr.headSha = head;
+
+  const resumed = await run();
+  const finalHead = git(origin, "rev-parse", "ferns");
+  assert.equal(calls.fix, 2);
+  assert.equal(resumed.resolved, 1);
+  assert.notEqual(finalHead, head);
+  assert.deepEqual(resumed.commits, [finalHead]);
+  assert.ok(
+    !store.threads[0].comments.some((comment) => comment.body.includes("An earlier run pushed")),
+  );
+  assert.ok(store.threads[0].comments[1].body.includes(`fixed in ${finalHead.slice(0, 7)}`));
+});

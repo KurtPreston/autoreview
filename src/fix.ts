@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_FILE, type FolderConfig } from "./config.ts";
 import type { PullRequest, Thread } from "./forge.ts";
+import { commentFingerprint, type FixedComment } from "./git.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, type Marker } from "./markers.ts";
 import { common, guidanceFor, modeText, render } from "./prompts.ts";
@@ -22,7 +23,7 @@ export async function fixRound(
   }
   let deny: string[] | undefined;
   for (const [index, thread] of threads.entries()) {
-    const commentId = thread.comments.at(-1)?.id;
+    const latest = thread.comments.at(-1);
 
     // A thread that keeps going back and forth goes to the author, unless the reviewer ruled
     if (exchanges(thread) >= run.config.maxExchanges && !ruled(thread)) {
@@ -58,7 +59,10 @@ export async function fixRound(
     // Only cite a commit after its push succeeds. Dry runs keep both sides local.
     const commit =
       answer.action === "fix"
-        ? await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, commentId)
+        ? await run.checkout.commitAll(
+            `${pr.headRef}: ${answer.commit}`,
+            latest ? { id: latest.id, body: latest.body } : undefined,
+          )
         : undefined;
     if (commit) {
       if (run.push) {
@@ -90,7 +94,7 @@ async function recoverMissingReply(
   if (fixed === undefined) {
     return threads;
   }
-  const candidate = threads.find((thread) => thread.comments.at(-1)?.id === fixed);
+  const candidate = threads.find((thread) => matchesFixed(thread, fixed));
   if (!candidate) {
     return threads;
   }
@@ -105,7 +109,7 @@ async function recoverMissingReply(
     currentHead === pr.headSha &&
     current &&
     status(current) === "fix" &&
-    current.comments.at(-1)?.id === fixed
+    matchesFixed(current, fixed)
   ) {
     await answerThread(run, {
       thread: current,
@@ -118,6 +122,15 @@ async function recoverMissingReply(
     return fresh.filter((thread) => thread.id !== current.id && status(thread) === "fix");
   }
   return fresh.filter((thread) => status(thread) === "fix");
+}
+
+function matchesFixed(thread: Thread, fixed: FixedComment): boolean {
+  const latest = thread.comments.at(-1);
+  return (
+    latest !== undefined &&
+    latest.id === fixed.id &&
+    commentFingerprint(latest.body) === fixed.fingerprint
+  );
 }
 
 /**

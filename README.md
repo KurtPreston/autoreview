@@ -45,7 +45,7 @@ Rules that keep a deliberation from running away:
 
 All state lives in the pull request. Each comment ends with a hidden marker (`<!-- autoreview {…} -->`), so a later run can verify posted answers without asking the fixer to repeat them.
 
-A push and its reply are separate operations. If a run stops between them, the fix commit's `Autoreview-Comment` trailer identifies the comment it answered. On the same head, if that comment is still last in the thread, the next deliberation posts a short reply citing the commit instead of fixing it again. It can't reconstruct the original explanation or decision text. A new head or a new comment sends the unanswered thread back to the fixer.
+A push and its reply are separate operations. If a run stops between them, the fix commit's `Autoreview-Comment` trailer identifies the comment it answered and its content fingerprint. On the same head, if that comment is still last and unchanged in the thread, the next deliberation posts a short reply citing the commit instead of fixing it again. It can't reconstruct the original explanation or decision text. A new head, a new comment or an edit to that comment sends the unanswered thread back to the fixer.
 
 ## Deferral modes
 
