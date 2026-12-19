@@ -73,7 +73,7 @@ test("each fix and reply lands before the next call, then verification sees both
   assert.equal(store.statuses?.[published[1]].state, "success");
   assert.equal(readMarker(store.comments.at(-1)?.body ?? "")?.head, published[1]);
   for (const sha of published) {
-    assert.equal(await ownPush(new Checkout(work), sha, "synchronize"), true);
+    assert.equal(await ownPush(new Checkout(work), sha, { event: "synchronize", sha }), true);
   }
 });
 
@@ -102,7 +102,7 @@ test("replies, deferrals and empty fixes are immediate and need no pushes", asyn
 });
 
 test("a later fixer failure leaves the first fix published and ready for verification on rerun", async () => {
-  const { store, origin, calls, run } = setup({
+  const { store, origin, work, calls, run } = setup({
     review: [review],
     fix: [
       guard,
@@ -116,11 +116,17 @@ test("a later fixer failure leaves the first fix published and ready for verific
     ],
     verify: [verdict("resolved")],
   });
+  const trigger = store.pr.headSha;
   await assert.rejects(run(), /fixer failed/);
   const head = git(origin, "rev-parse", "ferns");
-  assert.notEqual(head, store.pr.headSha);
+  assert.notEqual(head, trigger);
   assert.equal(store.statuses?.[head].state, "error");
   assert.deepEqual(store.threads.map(status), ["verify", "fix"]);
+  assert.equal(
+    await ownPush(new Checkout(work), head, { event: "synchronize", sha: trigger }),
+    false,
+  );
+  assert.equal(await ownPush(new Checkout(work), head, { event: "synchronize", sha: head }), true);
 
   store.pr.headSha = head;
   const resumed = await run();

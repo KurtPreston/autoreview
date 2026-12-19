@@ -272,7 +272,7 @@ async function prepare(options: {
     `+refs/pull/${number}/head:refs/remotes/origin/pull/${number}`,
   );
   if (options.devcontainer) {
-    if (baseSha !== sha && !(await hasCommit(source, baseSha))) {
+    if (baseSha !== sha && !(await source.hasCommit(baseSha))) {
       await source.git("fetch", "--quiet", "origin", baseSha);
     }
     return projectWorkspace(source, sha, baseSha);
@@ -290,15 +290,6 @@ async function prepare(options: {
       await source.git("worktree", "remove", "--force", worktree);
     },
   };
-}
-
-async function hasCommit(checkout: Checkout, sha: string): Promise<boolean> {
-  try {
-    await checkout.git("cat-file", "-e", `${sha}^{commit}`);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 await main();

@@ -118,11 +118,15 @@ test("autoreview's commits carry its trailer, and only its pushes skip a run", a
   assert.equal(await checkout.isOwn(person), false);
   assert.equal(await checkout.git("log", "-1", "--format=%s"), "branch: Fix it\n");
 
-  // Only a push of autoreview's own commit is skipped
-  assert.equal(await ownPush(checkout, own, "synchronize"), true);
-  assert.equal(await ownPush(checkout, own, "labeled"), false);
-  assert.equal(await ownPush(checkout, own, undefined), false);
-  assert.equal(await ownPush(checkout, person, "synchronize"), false);
+  // Only a push of autoreview's own commit is skipped, judged by the triggering commit when known
+  assert.equal(await ownPush(checkout, own, { event: "synchronize" }), true);
+  assert.equal(await ownPush(checkout, own, { event: "synchronize", sha: own }), true);
+  assert.equal(await ownPush(checkout, own, { event: "synchronize", sha: person }), false);
+  assert.equal(await ownPush(checkout, person, { event: "synchronize", sha: own }), true);
+  assert.equal(await ownPush(checkout, own, { event: "synchronize", sha: "0".repeat(40) }), false);
+  assert.equal(await ownPush(checkout, own, { event: "labeled", sha: own }), false);
+  assert.equal(await ownPush(checkout, own, {}), false);
+  assert.equal(await ownPush(checkout, person, { event: "synchronize" }), false);
 });
 
 test("uncommitted changes list every path, both sides of a rename, and checks run in a folder", async () => {

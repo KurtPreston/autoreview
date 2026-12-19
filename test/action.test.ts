@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 
 const HERE = new URL("..", import.meta.url).pathname;
 const action = readFileSync(join(HERE, "action.yml"), "utf8");
-const cli = ["autoreview.ts", "forges.ts"]
+const cli = ["autoreview.ts", "forges.ts", "trigger.ts"]
   .map((file) => readFileSync(join(HERE, "src", file), "utf8"))
   .join("\n");
 /** Overrides for local runs, which the action has no reason to set. */

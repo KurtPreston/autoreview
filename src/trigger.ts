@@ -1,16 +1,43 @@
 import type { Forge } from "./forge.ts";
 import type { Checkout } from "./git.ts";
 
+export interface Trigger {
+  event?: string;
+  sha?: string;
+}
+
 /**
  * Whether a push of autoreview's own commit started this run. Only pushes count: a label
- * or ready-for-review event on the same head still deliberates.
+ * or ready-for-review event on the same head still deliberates. Checks the commit that
+ * triggered the event when known, rather than the current pull request head, so rerunning
+ * a person's synchronize workflow after an earlier fix moved the branch still resumes.
  */
 export async function ownPush(
   checkout: Checkout,
   head: string,
-  event = process.env.AUTOREVIEW_EVENT,
+  trigger: Trigger = {
+    event: process.env.AUTOREVIEW_EVENT,
+    sha: process.env.AUTOREVIEW_EVENT_SHA,
+  },
 ): Promise<boolean> {
-  return event === "synchronize" && (await checkout.isOwn(head));
+  if (trigger.event !== "synchronize") {
+    return false;
+  }
+  const commit = trigger.sha?.trim() || head;
+  if (!(await checkout.hasCommit(commit))) {
+    if (!/^[0-9a-f]{7,40}$/i.test(commit)) {
+      return false;
+    }
+    try {
+      await checkout.git("fetch", "--quiet", "origin", commit);
+    } catch {
+      return false;
+    }
+    if (!(await checkout.hasCommit(commit))) {
+      return false;
+    }
+  }
+  return checkout.isOwn(commit);
 }
 
 /**

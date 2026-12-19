@@ -69,6 +69,19 @@ export class Checkout {
     return /^\d+$/.test(id) ? Number(id) : undefined;
   }
 
+  /** Whether a commit object is present in the local repository. */
+  async hasCommit(commit: string): Promise<boolean> {
+    if (commit.startsWith("-")) {
+      return false;
+    }
+    try {
+      await this.git("cat-file", "-e", `${commit}^{commit}`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Whether a commit is one of autoreview's own, by its trailer. */
   async isOwn(commit: string): Promise<boolean> {
     const format = `--format=%(trailers:key=${TRAILER.key},valueonly)`;

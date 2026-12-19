@@ -1,7 +1,7 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -112,6 +112,7 @@ function start(
   const { steps, flags = [], env: extraEnv = {} } = run;
   const script = join(work, "..", "steps.json");
   writeFileSync(script, JSON.stringify(steps));
+  rmSync(`${script}.count`, { force: true });
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
     if (!/^(AUTOREVIEW_|GITHUB_|GITEA_|GH_|COPILOT_)/.test(name)) {
@@ -474,4 +475,239 @@ test("a container cleanup failure does not mask an earlier deliberation error", 
   );
   assert.match(run.log(), /AgentError: .*agent exploded/);
   assert.ok(!writes.some((write) => write.path.endsWith("/dispatches")), run.log());
+});
+
+interface StubReviewComment {
+  id: number;
+  body: string;
+  user: { login: string };
+  path: string;
+  position: number;
+  original_position: number;
+  resolver: { login: string } | null;
+  created_at: string;
+}
+
+/** A stateful stub Gitea whose PR head, diff, reviews, replies and comments persist across reruns. */
+async function livePullRequest(config: object): Promise<{
+  url: string;
+  origin: string;
+  work: string;
+  writes: Write[];
+  reviews: Map<number, StubReviewComment[]>;
+}> {
+  const { origin, work } = repository();
+  writeFileSync(join(work, ".autoreview.json"), JSON.stringify(config));
+  git(work, "add", "-A");
+  git(work, "commit", "--quiet", "-m", "Configure autoreview");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  const baseSha = git(work, "rev-parse", "main");
+  const reviews = new Map<number, StubReviewComment[]>();
+  const issueComments: { id: number; body: string; user: { login: string }; created_at: string }[] =
+    [];
+  const writes: Write[] = [];
+  let nextReviewId = 1;
+  let nextCommentId = 10;
+
+  const server = createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) {
+      text += chunk;
+    }
+    const path = new URL(request.url ?? "/", "http://stub").pathname.replace("/api/v1", "");
+    const payload = text ? (JSON.parse(text) as Record<string, unknown>) : undefined;
+    if (request.method !== "GET") {
+      writes.push({
+        method: request.method ?? "",
+        path,
+        body: payload as Write["body"],
+      });
+      if (request.method === "POST" && path === "/repos/o/r/pulls/7/reviews") {
+        const id = nextReviewId++;
+        const rawComments = (payload?.comments ?? []) as {
+          path: string;
+          new_position: number;
+          body: string;
+        }[];
+        reviews.set(
+          id,
+          rawComments.map((comment) => ({
+            id: nextCommentId++,
+            body: comment.body,
+            user: { login: "fixer-bot" },
+            path: comment.path,
+            position: comment.new_position,
+            original_position: comment.new_position,
+            resolver: null,
+            created_at: "2026-01-01T00:00:00Z",
+          })),
+        );
+      } else if (request.method === "POST" && path === "/repos/o/r/issues/7/comments") {
+        issueComments.push({
+          id: nextCommentId++,
+          body: String(payload?.body ?? ""),
+          user: { login: "fixer-bot" },
+          created_at: "2026-01-01T00:00:00Z",
+        });
+      } else {
+        const replyMatch = /^\/repos\/o\/r\/pulls\/7\/comments\/(\d+)\/replies$/.exec(path);
+        const resolveMatch = /^\/repos\/o\/r\/pulls\/comments\/(\d+)\/resolve$/.exec(path);
+        if (replyMatch) {
+          const id = Number(replyMatch[1]);
+          for (const comments of reviews.values()) {
+            const target = comments.find((comment) => comment.id === id);
+            if (target) {
+              comments.push({
+                id: nextCommentId++,
+                body: String(payload?.body ?? ""),
+                user: { login: "fixer-bot" },
+                path: target.path,
+                position: target.position,
+                original_position: target.original_position,
+                resolver: null,
+                created_at: "2026-01-01T00:00:00Z",
+              });
+              break;
+            }
+          }
+        } else if (resolveMatch) {
+          const id = Number(resolveMatch[1]);
+          for (const comments of reviews.values()) {
+            const target = comments.find((comment) => comment.id === id);
+            if (target) {
+              target.resolver = { login: "fixer-bot" };
+              break;
+            }
+          }
+        }
+      }
+      response.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+      return;
+    }
+
+    if (path === "/user") {
+      response
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ login: "fixer-bot" }));
+    } else if (path === "/repos/o/r/pulls/7") {
+      const head = branch(origin);
+      execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", head]);
+      response.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({
+          number: 7,
+          title: "Add grow",
+          body: "",
+          user: { login: "kurt" },
+          state: "open",
+          labels: [{ name: "autoreview" }, { name: "autofix" }],
+          head: { ref: "ferns", sha: head, label: "ferns", repo_id: 1 },
+          base: { ref: "main", sha: baseSha, repo_id: 1 },
+        }),
+      );
+    } else if (path === "/repos/o/r/pulls/7.diff") {
+      response
+        .writeHead(200, { "Content-Type": "text/plain" })
+        .end(git(origin, "diff", "main..ferns"));
+    } else if (path === "/repos/o/r/pulls/7/reviews") {
+      response
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify([...reviews.keys()].map((id) => ({ id, state: "COMMENT" }))));
+    } else if (path === "/repos/o/r/issues/7/comments") {
+      response
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify(issueComments));
+    } else {
+      const commentsMatch = /^\/repos\/o\/r\/pulls\/7\/reviews\/(\d+)\/comments$/.exec(path);
+      const list = commentsMatch ? reviews.get(Number(commentsMatch[1])) : undefined;
+      if (list) {
+        response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(list));
+      } else {
+        response.writeHead(404).end("not found");
+      }
+    }
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return { url, origin, work, writes, reviews };
+}
+
+test("rerunning an interrupted synchronize workflow resumes on the fixer-authored head instead of skipping", async () => {
+  const { url, origin, work, writes, reviews } = await livePullRequest({ fixChecks: false });
+  const triggerSha = branch(origin);
+
+  // First attempt: human push triggers synchronize; fix 1 pushes, then fix 2 fails
+  const first = start(url, work, {
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: triggerSha },
+    steps: [
+      {
+        stdout: JSON.stringify({
+          summary: "Two problems.",
+          findings: [
+            {
+              path: "a.ts",
+              line: 2,
+              severity: "major",
+              body: "Doubling overflows.",
+              forAuthor: false,
+            },
+            {
+              path: "a.ts",
+              line: 1,
+              severity: "minor",
+              body: "Document the limit.",
+              forAuthor: false,
+            },
+          ],
+        }),
+      },
+      fixed,
+      { exit: 1, stdout: "fixer failed" },
+    ],
+  });
+  assert.notEqual(await within(first.exited, 20_000, "first run"), 0, first.log());
+  const pushed = branch(origin);
+  assert.notEqual(pushed, triggerSha);
+  assert.equal(git(origin, "rev-parse", "ferns^"), triggerSha);
+  const firstStatus = writes.filter((write) => write.path === `/repos/o/r/statuses/${pushed}`);
+  assert.equal(firstStatus.at(-1)?.body?.state, "error", first.log());
+
+  // Workflow rerun: same synchronize event and trigger commit, while PR head is now the fixer commit
+  const rerun = start(url, work, {
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: triggerSha },
+    steps: [
+      { stdout: JSON.stringify({ summary: "Looks fine.", findings: [] }) },
+      { stdout: JSON.stringify({ action: "reply", body: "It is self-explanatory." }) },
+      {
+        stdout: JSON.stringify({
+          threads: [
+            { key: "a.ts:+2", verdict: "resolved", body: "Fixed." },
+            { key: "a.ts:+1", verdict: "resolved", body: "Fair." },
+          ],
+          findings: [],
+        }),
+      },
+    ],
+  });
+  assert.equal(await within(rerun.exited, 20_000, "workflow rerun"), 0, rerun.log());
+  assert.doesNotMatch(rerun.log(), /skipped, since autoreview's own push started this run/);
+  assert.match(rerun.log(), /"resolved":2/);
+  const comments = [...reviews.values()].flat();
+  assert.equal(comments.filter((comment) => comment.resolver !== null).length, 2);
+  const rerunStatus = writes.filter((write) => write.path === `/repos/o/r/statuses/${pushed}`);
+  assert.equal(rerunStatus.at(-1)?.body?.state, "success", rerun.log());
+
+  // A synchronize event triggered by autoreview's own pushed commit is still skipped
+  const writesBefore = writes.length;
+  const selfTriggered = start(url, work, {
+    env: { AUTOREVIEW_EVENT: "synchronize", AUTOREVIEW_EVENT_SHA: pushed },
+    steps: [],
+  });
+  assert.equal(
+    await within(selfTriggered.exited, 20_000, "self-triggered run"),
+    0,
+    selfTriggered.log(),
+  );
+  assert.match(selfTriggered.log(), /skipped, since autoreview's own push started this run/);
+  assert.equal(writes.length, writesBefore);
 });
