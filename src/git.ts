@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { host, stopGroup, type Execution } from "./processes.ts";
+import { HostExecution, stopGroup, type Execution } from "./processes.ts";
 
 const exec = promisify(execFile);
 
@@ -27,7 +27,7 @@ export class Checkout {
   readonly dir: string;
   readonly execution: Execution;
 
-  constructor(dir: string, execution: Execution = host) {
+  constructor(dir: string, execution: Execution = new HostExecution()) {
     this.dir = dir;
     this.execution = execution;
   }
@@ -194,7 +194,7 @@ export class Checkout {
       child.stderr
         .setEncoding("utf8")
         .on("data", (chunk) => (stderr = (stderr + chunk).slice(-4001)));
-      const stop = () => stopGroup(child);
+      const stop = () => (this.execution.stop ? this.execution.stop(child) : stopGroup(child));
       signal?.addEventListener("abort", stop, { once: true });
       const settled = () => signal?.removeEventListener("abort", stop);
 

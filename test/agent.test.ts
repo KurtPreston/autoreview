@@ -1,5 +1,6 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,7 @@ import {
 import { copilotAgents } from "../src/agents.ts";
 import { DEFAULTS } from "../src/config.ts";
 import { Checkout } from "../src/git.ts";
+import { parseProcStat, parsePsOutput } from "../src/processes.ts";
 import { validateAnswer, type Answer } from "../src/schemas.ts";
 
 const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
@@ -164,6 +166,112 @@ test("a fixer timeout is distinct from other failures and starts a fresh session
   assert.deepEqual(await agents.fix("next thread"), answer);
   const ids = (await log()).map(({ args }) => args[args.indexOf("--session-id") + 1]);
   assert.notEqual(ids[0], ids[1]);
+});
+
+test("host recovery stops detached children that inherit stdio, double-fork, or clear their env", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-recover-"));
+  const pidFiles: string[] = [];
+  t.after(async () => {
+    for (const file of pidFiles) {
+      if (!existsSync(file)) {
+        continue;
+      }
+      const pid = Number((await readFile(file, "utf8")).trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already stopped
+        }
+      }
+    }
+  });
+
+  const cases = [
+    { name: "inherit-stdio", options: { inheritStdio: true }, delayMs: 10_000 },
+    { name: "double-fork", options: { doubleFork: true }, delayMs: 1500 },
+    { name: "clear-env", options: { clearEnv: true }, delayMs: 1500 },
+  ] as const;
+
+  for (const variant of cases) {
+    const pidFile = join(dir, `${variant.name}.pid`);
+    const leaked = join(dir, `${variant.name}.txt`);
+    pidFiles.push(pidFile);
+    await fake([
+      {
+        sleepMs: 60_000,
+        detachedWrite: {
+          delayMs: variant.delayMs,
+          files: { [leaked]: "leaked\n" },
+          pidFile,
+          ...variant.options,
+        },
+      },
+    ]);
+    const checkout = new Checkout(dir);
+    const agents = copilotAgents({
+      config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+      checkout,
+      usage: {},
+    });
+    const started = Date.now();
+    await assert.rejects(agents.fix(`slow ${variant.name}`), AgentTimeoutError);
+    assert.ok(Date.now() - started < 5000, `${variant.name} hung waiting for detached stdio`);
+    await checkout.execution.recoverAfterTimeout?.();
+
+    assert.equal(existsSync(pidFile), true, `${variant.name} child never started`);
+    const pid = Number((await readFile(pidFile, "utf8")).trim());
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.equal(existsSync(leaked), false);
+  }
+});
+
+test("process parsers handle unusual names, zombies, and macOS ps environment markers", () => {
+  const fields = Array.from({ length: 19 }, (_, index) => String(index + 10));
+  fields[0] = "1"; // ppid
+  fields[1] = "42"; // pgid
+  fields[18] = "98765"; // starttime
+  assert.deepEqual(parseProcStat(42, `42 (node (worker)) S ${fields.join(" ")}`), {
+    pid: 42,
+    ppid: 1,
+    pgid: 42,
+    start: "98765",
+    zombie: false,
+  });
+  assert.equal(parseProcStat(43, `43 (defunct) Z ${fields.join(" ")}`)?.zombie, true);
+
+  const marker = "AUTOREVIEW_EXECUTION_deadbeef=1";
+  const ps = [
+    `  101     1   101 S    Sun Dec  6 07:25:24 2026 /usr/bin/node worker.js PATH=/bin ${marker} HOME=/tmp`,
+    `  102   101   102 Z    Sun Dec  6 07:25:24 2026 <defunct> ${marker}`,
+    "  103     1   103 S    Sun Dec 20 07:25:24 2026 /usr/bin/node other.js PATH=/bin",
+  ].join("\n");
+  assert.deepEqual(parsePsOutput(ps, marker), [
+    {
+      pid: 101,
+      ppid: 1,
+      pgid: 101,
+      start: "Sun Dec  6 07:25:24 2026",
+      zombie: false,
+      tagged: true,
+    },
+    {
+      pid: 102,
+      ppid: 101,
+      pgid: 102,
+      start: "Sun Dec  6 07:25:24 2026",
+      zombie: true,
+      tagged: false,
+    },
+    {
+      pid: 103,
+      ppid: 1,
+      pgid: 103,
+      start: "Sun Dec 20 07:25:24 2026",
+      zombie: false,
+      tagged: false,
+    },
+  ]);
 });
 
 test("cancelling a call stops the CLI and throws the reason", async () => {

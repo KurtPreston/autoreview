@@ -3,7 +3,7 @@ import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
 import type { RoleConfig } from "./config.ts";
-import { host, stopGroup, type Execution } from "./processes.ts";
+import { HostExecution, stopGroup, type Execution } from "./processes.ts";
 import { extractJson, SchemaError, type Validator } from "./schemas.ts";
 
 /** Which tools an agent may use, in the Copilot CLI's permission syntax. */
@@ -230,7 +230,8 @@ function run(bin: string, args: string[], call: AgentCall<unknown>): Promise<str
       reject(signal.reason);
       return;
     }
-    const child = (call.execution ?? host).launch({
+    const execution = call.execution ?? new HostExecution();
+    const child = execution.launch({
       kind: "agent",
       bin,
       args,
@@ -244,7 +245,7 @@ function run(bin: string, args: string[], call: AgentCall<unknown>): Promise<str
 
     // Stop a run that takes too long or is cancelled, with the commands it started, forcefully
     // if they ignore the request
-    const stop = () => stopGroup(child);
+    const stop = () => (execution.stop ? execution.stop(child) : stopGroup(child));
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;

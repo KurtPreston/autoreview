@@ -1,17 +1,22 @@
 /** Observe the bare origin and thread markers while a round is still in progress. */
 import "./scratch.ts";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
+import { copilotAgents } from "../src/agents.ts";
+import { DEFAULTS } from "../src/config.ts";
 import { Checkout } from "../src/git.ts";
-import { status } from "../src/loop.ts";
+import { deliberate, status } from "../src/loop.ts";
 import { readMarker } from "../src/markers.ts";
 import { MemoryForge } from "../src/memory.ts";
 import { Progress } from "../src/progress.ts";
 import { ownPush } from "../src/trigger.ts";
 import { finding, fix, git, key, reply, seedFinding, setup, verdict } from "./harness.ts";
+
+const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
 
 const review = {
   summary: "Two problems.",
@@ -245,6 +250,94 @@ test("a timeout retrying failed checks discards the original fix too", async () 
   assert.deepEqual(store.threads.map(status), ["deferred", "resolved"]);
   assert.match(store.threads[0].comments[1].body, /timed out after 1 minute\./);
   assert.equal(git(work, "status", "--porcelain"), "");
+});
+
+test("host timeout recovery stops a detached child before the next thread commits", async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), "autoreview-detached-"));
+  const script = join(scratch, "steps.json");
+  const pidFile = join(scratch, "detached.pid");
+  const previousBin = process.env.AUTOREVIEW_COPILOT;
+  const previousScript = process.env.FAKE_COPILOT;
+  process.env.AUTOREVIEW_COPILOT = FAKE;
+  process.env.FAKE_COPILOT = script;
+  t.after(() => {
+    if (previousBin === undefined) {
+      delete process.env.AUTOREVIEW_COPILOT;
+    } else {
+      process.env.AUTOREVIEW_COPILOT = previousBin;
+    }
+    if (previousScript === undefined) {
+      delete process.env.FAKE_COPILOT;
+    } else {
+      process.env.FAKE_COPILOT = previousScript;
+    }
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already stopped by host recovery
+        }
+      }
+    }
+  });
+
+  writeFileSync(
+    script,
+    JSON.stringify([
+      { stdout: JSON.stringify(review) },
+      {
+        sleepMs: 60_000,
+        write: { partial: "unfinished" },
+        detachedWrite: {
+          delayMs: 1300,
+          files: { "leaked.txt": "written after timeout\n" },
+          pidFile,
+        },
+      },
+      {
+        sleepMs: 600,
+        write: { "README.md": "Growth is capped at 100.\n" },
+        stdout: JSON.stringify({
+          action: "fix",
+          body: "Documented it.",
+          commit: "Document the limit",
+        }),
+      },
+      { stdout: JSON.stringify(verdict("resolved")(["a.ts:+1"])) },
+    ]),
+  );
+
+  const { store, origin, work } = setup({});
+  const checkout = new Checkout(work);
+  const config = { ...DEFAULTS, checks: ["true"], agentTimeoutMinutes: 1 / 60 };
+  const usage = {};
+  const outcome = await deliberate({
+    number: 7,
+    config,
+    checkout,
+    reviewer: new MemoryForge(store, "reviewer-bot"),
+    fixer: new MemoryForge(store, "fixer-bot"),
+    agents: copilotAgents({ config, checkout, usage }),
+    usage,
+    push: true,
+    heavy: false,
+    force: false,
+    log: () => {},
+  });
+
+  assert.equal(existsSync(pidFile), true, "detached child never started");
+  const detachedPid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(Number.isInteger(detachedPid) && detachedPid > 0);
+  assert.throws(() => process.kill(detachedPid, 0), { code: "ESRCH" });
+  assert.equal(outcome.deferred, 1);
+  assert.equal(outcome.resolved, 1);
+  assert.deepEqual(store.threads.map(status), ["deferred", "resolved"]);
+  assert.equal(existsSync(join(work, "partial")), false);
+  assert.equal(existsSync(join(work, "leaked.txt")), false);
+  assert.equal(git(work, "status", "--porcelain"), "");
+  assert.equal(git(origin, "show", "--name-only", "--format=", "ferns"), "README.md");
 });
 
 test("a later fixer failure leaves the first fix published and ready for verification on rerun", async () => {
