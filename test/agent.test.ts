@@ -17,7 +17,7 @@ import {
 import { copilotAgents } from "../src/agents.ts";
 import { DEFAULTS } from "../src/config.ts";
 import { Checkout } from "../src/git.ts";
-import { parseProcStat, parsePsOutput } from "../src/processes.ts";
+import { HostExecution, parseProcStat, parsePsOutput } from "../src/processes.ts";
 import { validateAnswer, type Answer } from "../src/schemas.ts";
 
 const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
@@ -191,6 +191,11 @@ test("host recovery stops detached children that inherit stdio, double-fork, or 
     { name: "inherit-stdio", options: { inheritStdio: true }, delayMs: 10_000 },
     { name: "double-fork", options: { doubleFork: true }, delayMs: 1500 },
     { name: "clear-env", options: { clearEnv: true }, delayMs: 1500 },
+    {
+      name: "double-fork-clear-env",
+      options: { doubleFork: true, clearEnv: true, inheritStdio: true },
+      delayMs: 1500,
+    },
   ] as const;
 
   for (const variant of cases) {
@@ -208,7 +213,8 @@ test("host recovery stops detached children that inherit stdio, double-fork, or 
         },
       },
     ]);
-    const checkout = new Checkout(dir);
+    const execution = new HostExecution();
+    const checkout = new Checkout(dir, execution);
     const agents = copilotAgents({
       config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
       checkout,
@@ -217,12 +223,86 @@ test("host recovery stops detached children that inherit stdio, double-fork, or 
     const started = Date.now();
     await assert.rejects(agents.fix(`slow ${variant.name}`), AgentTimeoutError);
     assert.ok(Date.now() - started < 5000, `${variant.name} hung waiting for detached stdio`);
-    await checkout.execution.recoverAfterTimeout?.();
+    const contained = await execution.recoverAfterTimeout();
 
     assert.equal(existsSync(pidFile), true, `${variant.name} child never started`);
     const pid = Number((await readFile(pidFile, "utf8")).trim());
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-    assert.equal(existsSync(leaked), false);
+    if (execution.contained) {
+      assert.equal(contained, true);
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      assert.equal(existsSync(leaked), false);
+    } else {
+      assert.equal(contained, false);
+      if (variant.name !== "double-fork-clear-env") {
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+        assert.equal(existsSync(leaked), false);
+      }
+    }
+  }
+});
+
+test("uncontained host recovery reports false and still cleans up best-effort without hanging", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-uncontained-"));
+  const pidFiles: string[] = [];
+  t.after(async () => {
+    for (const file of pidFiles) {
+      if (!existsSync(file)) {
+        continue;
+      }
+      const pid = Number((await readFile(file, "utf8")).trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already stopped
+        }
+      }
+    }
+  });
+
+  const cases = [
+    { name: "double-fork", options: { doubleFork: true }, mustStop: true },
+    { name: "clear-env", options: { clearEnv: true }, mustStop: true },
+    {
+      name: "double-fork-clear-env",
+      options: { doubleFork: true, clearEnv: true, inheritStdio: true },
+      mustStop: false,
+    },
+  ] as const;
+
+  for (const variant of cases) {
+    const pidFile = join(dir, `${variant.name}.pid`);
+    const leaked = join(dir, `${variant.name}.txt`);
+    pidFiles.push(pidFile);
+    await fake([
+      {
+        sleepMs: 60_000,
+        detachedWrite: {
+          delayMs: 10_000,
+          files: { [leaked]: "leaked\n" },
+          pidFile,
+          ...variant.options,
+        },
+      },
+    ]);
+    const execution = new HostExecution({ containment: "none" });
+    assert.equal(execution.contained, false);
+    const checkout = new Checkout(dir, execution);
+    const agents = copilotAgents({
+      config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+      checkout,
+      usage: {},
+    });
+    const started = Date.now();
+    await assert.rejects(agents.fix(`slow ${variant.name}`), AgentTimeoutError);
+    assert.ok(Date.now() - started < 5000, `${variant.name} hung waiting for detached stdio`);
+    assert.equal(await execution.recoverAfterTimeout(), false);
+
+    assert.equal(existsSync(pidFile), true, `${variant.name} child never started`);
+    if (variant.mustStop) {
+      const pid = Number((await readFile(pidFile, "utf8")).trim());
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    }
   }
 });
 

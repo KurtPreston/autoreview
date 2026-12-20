@@ -282,16 +282,21 @@ async function prepare(options: {
     return projectWorkspace(source, sha, baseSha);
   } else if (detachInPlace) {
     await source.git("checkout", "--quiet", "--detach", sha);
-    return { checkout: source, cleanup: async () => {} };
+    return { checkout: source, cleanup: () => source.close() };
   }
 
   // Locally, never touch the user's own checkout
   const worktree = join(await mkdtemp(join(tmpdir(), "autoreview-checkout-")), "repo");
   await source.git("worktree", "add", "--quiet", "--detach", worktree, sha);
+  const checkout = new Checkout(worktree);
   return {
-    checkout: new Checkout(worktree),
+    checkout,
     cleanup: async () => {
-      await source.git("worktree", "remove", "--force", worktree);
+      try {
+        await checkout.close();
+      } finally {
+        await source.git("worktree", "remove", "--force", worktree);
+      }
     },
   };
 }

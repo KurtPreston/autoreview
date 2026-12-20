@@ -69,11 +69,15 @@ export async function fixRound(
 
       // A timeout on the initial call or a retry must not leak edits into the next commit.
       run.log(`${position}: ${error.message}; discarding changes`);
-      await run.checkout.execution.recoverAfterTimeout?.();
+      const contained = (await run.checkout.execution.recoverAfterTimeout?.()) !== false;
       await run.checkout.discard();
       const expectedHead = outcome.commits.at(-1) ?? pr.headSha;
       if ((await run.checkout.head()) !== expectedHead) {
         throw new Error(`checkout HEAD moved after ${position} timed out`, { cause: error });
+      }
+      if (!contained) {
+        run.log(`${position}: host containment unavailable; isolating checkout before continuing`);
+        await run.checkout.isolate(expectedHead, [pr.headSha, pr.baseSha, run.configSha]);
       }
       if (await run.checkout.dirty()) {
         throw new Error(`checkout still dirty after ${position} timed out`, { cause: error });

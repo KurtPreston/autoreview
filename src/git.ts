@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { HostExecution, stopGroup, type Execution } from "./processes.ts";
 
@@ -22,21 +23,98 @@ export function commentFingerprint(body: string): string {
   return createHash("sha256").update(body).digest("hex");
 }
 
+async function execGit(dir: string, ...args: string[]): Promise<string> {
+  const { stdout } = await exec("git", ["-C", dir, ...args], {
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return stdout;
+}
+
+async function pushFrom(dir: string, branch: string, commit: string): Promise<boolean> {
+  try {
+    await execGit(dir, "push", "--quiet", "origin", `${commit}:refs/heads/${branch}`);
+    return true;
+  } catch (error) {
+    const message = String((error as { stderr?: string }).stderr ?? error);
+    if (/rejected|non-fast-forward|fetch first/.test(message)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Initialize `target` as a standalone checkout at `head`, fetching `head` and any present
+ * `extra` commits from `source` without sharing remotes, credentials, or a linked worktree.
+ */
+export async function seedCheckout(
+  source: Checkout,
+  target: Checkout,
+  { head, extra = [] }: { head: string; extra?: (string | undefined)[] },
+): Promise<void> {
+  await mkdir(target.dir);
+  await target.git("init", "--quiet");
+  const commits = [head];
+  for (const sha of extra) {
+    if (sha && !commits.includes(sha) && (await source.hasCommit(sha))) {
+      commits.push(sha);
+    }
+  }
+  await target.git("fetch", "--quiet", "--no-write-fetch-head", resolve(source.dir), ...commits);
+  await target.git("checkout", "--quiet", "--detach", head);
+  for (const key of ["user.name", "user.email"]) {
+    const value = (await source.git("config", "--default", "", "--get", key)).trim();
+    if (value) {
+      await target.git("config", key, value);
+    }
+  }
+}
+
 /** Git and shell commands in one checkout. */
 export class Checkout {
-  readonly dir: string;
+  readonly #sourceDir: string;
+  readonly #isolatedRoots: string[] = [];
+  #dir: string;
   readonly execution: Execution;
 
   constructor(dir: string, execution: Execution = new HostExecution()) {
-    this.dir = dir;
+    this.#sourceDir = dir;
+    this.#dir = dir;
     this.execution = execution;
   }
 
+  get dir(): string {
+    return this.#dir;
+  }
+
   async git(...args: string[]): Promise<string> {
-    const { stdout } = await exec("git", ["-C", this.dir, ...args], {
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    return stdout;
+    return execGit(this.#dir, ...args);
+  }
+
+  /**
+   * Move this checkout to a fresh standalone repository at `head` so any surviving host
+   * process that still references the previous directory cannot modify future commits.
+   */
+  async isolate(head: string, extra: (string | undefined)[] = []): Promise<void> {
+    const root = await mkdtemp(join(tmpdir(), "autoreview-isolated-"));
+    const next = new Checkout(join(root, "repo"), this.execution);
+    try {
+      await seedCheckout(this, next, { head, extra });
+    } catch (error) {
+      await rm(root, { recursive: true, force: true });
+      throw error;
+    }
+    this.#isolatedRoots.push(root);
+    this.#dir = next.dir;
+  }
+
+  /** Remove any temporary checkouts created by `isolate()`. */
+  async close(): Promise<void> {
+    this.#dir = this.#sourceDir;
+    const roots = this.#isolatedRoots.splice(0);
+    for (const root of roots) {
+      await rm(root, { recursive: true, force: true });
+    }
   }
 
   async head(): Promise<string> {
@@ -110,16 +188,19 @@ export class Checkout {
 
   /** Push the checkout's head to a branch, never forcing. Returns false when the branch moved. */
   async push(branch: string, commit = "HEAD"): Promise<boolean> {
-    try {
-      await this.git("push", "--quiet", "origin", `${commit}:refs/heads/${branch}`);
-      return true;
-    } catch (error) {
-      const message = String((error as { stderr?: string }).stderr ?? error);
-      if (/rejected|non-fast-forward|fetch first/.test(message)) {
-        return false;
-      }
-      throw error;
+    if (this.#dir !== this.#sourceDir) {
+      const sha = commit === "HEAD" ? await this.head() : commit;
+      await execGit(
+        this.#sourceDir,
+        "fetch",
+        "--quiet",
+        "--no-write-fetch-head",
+        resolve(this.#dir),
+        sha,
+      );
+      return pushFrom(this.#sourceDir, branch, sha);
     }
+    return pushFrom(this.#dir, branch, commit);
   }
 
   /** The diff between two commits, optionally only in some paths. */

@@ -12,6 +12,7 @@ import { Checkout } from "../src/git.ts";
 import { deliberate, status } from "../src/loop.ts";
 import { readMarker } from "../src/markers.ts";
 import { MemoryForge } from "../src/memory.ts";
+import { HostExecution } from "../src/processes.ts";
 import { Progress } from "../src/progress.ts";
 import { ownPush } from "../src/trigger.ts";
 import { finding, fix, git, key, reply, seedFinding, setup, verdict } from "./harness.ts";
@@ -350,6 +351,9 @@ test("host timeout recovery stops a detached child before the next thread commit
           delayMs: 1300,
           files: { "leaked.txt": "written after timeout\n" },
           pidFile,
+          doubleFork: true,
+          clearEnv: true,
+          inheritStdio: true,
         },
       },
       {
@@ -366,7 +370,9 @@ test("host timeout recovery stops a detached child before the next thread commit
   );
 
   const { store, origin, work } = setup({});
-  const checkout = new Checkout(work);
+  const execution = new HostExecution();
+  const checkout = new Checkout(work, execution);
+  t.after(() => checkout.close());
   const config = { ...DEFAULTS, checks: ["true"], agentTimeoutMinutes: 1 / 60 };
   const usage = {};
   const outcome = await deliberate({
@@ -386,14 +392,114 @@ test("host timeout recovery stops a detached child before the next thread commit
   assert.equal(existsSync(pidFile), true, "detached child never started");
   const detachedPid = Number(readFileSync(pidFile, "utf8").trim());
   assert.ok(Number.isInteger(detachedPid) && detachedPid > 0);
-  assert.throws(() => process.kill(detachedPid, 0), { code: "ESRCH" });
+  if (execution.contained) {
+    assert.throws(() => process.kill(detachedPid, 0), { code: "ESRCH" });
+    assert.equal(checkout.dir, work);
+    assert.equal(existsSync(join(work, "leaked.txt")), false);
+  } else {
+    assert.notEqual(checkout.dir, work);
+  }
   assert.equal(outcome.deferred, 1);
   assert.equal(outcome.resolved, 1);
   assert.deepEqual(store.threads.map(status), ["deferred", "resolved"]);
-  assert.equal(existsSync(join(work, "partial")), false);
-  assert.equal(existsSync(join(work, "leaked.txt")), false);
-  assert.equal(git(work, "status", "--porcelain"), "");
+  assert.equal(existsSync(join(checkout.dir, "partial")), false);
+  assert.equal(existsSync(join(checkout.dir, "leaked.txt")), false);
+  assert.equal(git(checkout.dir, "status", "--porcelain"), "");
   assert.equal(git(origin, "show", "--name-only", "--format=", "ferns"), "README.md");
+});
+
+test("without OS containment, timeout recovery isolates the checkout so an escaped worker cannot pollute the next fix", async (t) => {
+  const previousBin = process.env.AUTOREVIEW_COPILOT;
+  const previousScript = process.env.FAKE_COPILOT;
+  const fakeDir = mkdtempSync(join(tmpdir(), "autoreview-isolated-timeout-"));
+  const script = join(fakeDir, "steps.json");
+  const pidFile = join(fakeDir, "detached.pid");
+  process.env.AUTOREVIEW_COPILOT = FAKE;
+  process.env.FAKE_COPILOT = script;
+  t.after(() => {
+    if (previousBin === undefined) {
+      delete process.env.AUTOREVIEW_COPILOT;
+    } else {
+      process.env.AUTOREVIEW_COPILOT = previousBin;
+    }
+    if (previousScript === undefined) {
+      delete process.env.FAKE_COPILOT;
+    } else {
+      process.env.FAKE_COPILOT = previousScript;
+    }
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited
+        }
+      }
+    }
+  });
+
+  writeFileSync(
+    script,
+    JSON.stringify([
+      { stdout: JSON.stringify(review) },
+      {
+        sleepMs: 60_000,
+        write: { partial: "unfinished" },
+        detachedWrite: {
+          delayMs: 1200,
+          files: { "leaked.txt": "written after timeout\n" },
+          pidFile,
+          doubleFork: true,
+          clearEnv: true,
+        },
+      },
+      {
+        sleepMs: 800,
+        write: { "README.md": "Growth is capped at 100.\n" },
+        stdout: JSON.stringify({
+          action: "fix",
+          body: "Documented it.",
+          commit: "Document the limit",
+        }),
+      },
+      { stdout: JSON.stringify(verdict("resolved")(["a.ts:+1"])) },
+    ]),
+  );
+
+  const { store, origin, work } = setup({});
+  const checkout = new Checkout(work, new HostExecution({ containment: "none" }));
+  t.after(() => checkout.close());
+  const config = { ...DEFAULTS, checks: ["true"], agentTimeoutMinutes: 1 / 60 };
+  const usage = {};
+  const outcome = await deliberate({
+    number: 7,
+    config,
+    checkout,
+    reviewer: new MemoryForge(store, "reviewer-bot"),
+    fixer: new MemoryForge(store, "fixer-bot"),
+    agents: copilotAgents({ config, checkout, usage }),
+    usage,
+    push: true,
+    heavy: false,
+    force: false,
+    log: () => {},
+  });
+
+  const isolatedDir = checkout.dir;
+  assert.notEqual(isolatedDir, work);
+  // The escaped double-forked, env-cleared worker wrote to the abandoned checkout only.
+  assert.equal(existsSync(join(work, "leaked.txt")), true);
+  assert.equal(existsSync(join(isolatedDir, "leaked.txt")), false);
+  assert.equal(outcome.deferred, 1);
+  assert.equal(outcome.resolved, 1);
+  assert.deepEqual(store.threads.map(status), ["deferred", "resolved"]);
+  assert.equal(git(isolatedDir, "status", "--porcelain"), "");
+  assert.equal(git(origin, "show", "--name-only", "--format=", "ferns"), "README.md");
+
+  await checkout.close();
+  assert.equal(checkout.dir, work);
+  assert.equal(existsSync(isolatedDir), false);
 });
 
 test("a later fixer failure leaves the first fix published and ready for verification on rerun", async () => {

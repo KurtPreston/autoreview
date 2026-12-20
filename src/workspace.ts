@@ -1,8 +1,8 @@
 /** A standalone checkout for a dev container, without the host's Git credentials. */
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { Checkout } from "./git.ts";
+import { join } from "node:path";
+import { Checkout, seedCheckout } from "./git.ts";
 import { DevContainer } from "./devcontainer.ts";
 
 class ProjectCheckout extends Checkout {
@@ -41,23 +41,7 @@ export async function projectWorkspace(source: Checkout, sha: string, baseSha?: 
   const checkout = new ProjectCheckout(container, source);
   try {
     // Fetch the head, base and their history without a remote, shared objects or linked worktree.
-    await mkdir(checkout.dir);
-    await checkout.git("init", "--quiet");
-    const commits = baseSha && baseSha !== sha ? [sha, baseSha] : [sha];
-    await checkout.git(
-      "fetch",
-      "--quiet",
-      "--no-write-fetch-head",
-      resolve(source.dir),
-      ...commits,
-    );
-    await checkout.git("checkout", "--quiet", "--detach", sha);
-    for (const key of ["user.name", "user.email"]) {
-      const value = (await source.git("config", "--default", "", "--get", key)).trim();
-      if (value) {
-        await checkout.git("config", key, value);
-      }
-    }
+    await seedCheckout(source, checkout, { head: sha, extra: [baseSha] });
     return { checkout, container, cleanup };
   } catch (error) {
     await cleanup();

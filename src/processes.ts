@@ -1,6 +1,7 @@
 /** Child processes stopped together with everything they start. */
 import {
   execFile,
+  execFileSync,
   spawn,
   type ChildProcess,
   type ChildProcessWithoutNullStreams,
@@ -17,8 +18,12 @@ export interface Execution {
   tasks?: { host: string; guest: string };
   /** Stop a launched command, including any escaped descendants. */
   stop?(child: ChildProcess): void;
-  /** Stop any work left behind after an agent call times out, such as detached or guest processes. */
-  recoverAfterTimeout?(): Promise<void>;
+  /**
+   * Stop any work left behind after an agent call times out, such as detached or guest processes.
+   * Returns `false` when the host could not contain every launched command and the checkout must
+   * be isolated before continuing.
+   */
+  recoverAfterTimeout?(): Promise<boolean | void>;
   /** Distinguish a failed project check from a failed execution transport. */
   checkResult?(code: number | null, stderr: string): { code: number; stderr: string };
   launch(command: {
@@ -46,19 +51,40 @@ export interface ProcessInfo {
   tagged: boolean;
 }
 
+export interface HostExecutionOptions {
+  /** `"auto"` uses OS cgroup containment when available; `"none"` disables it (mainly for tests). */
+  containment?: "auto" | "none";
+}
+
 /**
- * Host execution that tags every launched command with a unique environment variable so
- * timeout recovery can stop descendants that moved into separate process groups.
+ * Host execution that contains commands in a Linux user systemd scope when available so even
+ * double-forked, env-cleared descendants can be killed on timeout. Where OS containment is
+ * unavailable, it tracks tagged and observed descendants best-effort and reports uncontained
+ * runs from `recoverAfterTimeout()` so the caller can isolate the checkout.
  */
 export class HostExecution implements Execution {
   readonly #envKey = `AUTOREVIEW_EXECUTION_${randomBytes(16).toString("hex")}`;
-  #launched = false;
+  readonly #containment: "auto" | "none";
+  #systemd?: boolean;
+  #units = new Set<string>();
+  #childUnits = new WeakMap<ChildProcess, string>();
+  #launchedUncontained = false;
+  #uncontained = false;
   #tracked = new Map<number, string>();
   #exited = new WeakMap<ChildProcess, Promise<void>>();
   #closed = new WeakSet<ChildProcess>();
   #stopped = new WeakSet<ChildProcess>();
   #capturing = new Set<Promise<void>>();
-  #recovering?: Promise<void>;
+  #recovering?: Promise<boolean>;
+
+  constructor(options: HostExecutionOptions = {}) {
+    this.#containment = options.containment ?? "auto";
+  }
+
+  /** Whether this host can contain launched commands in a cgroup scope. */
+  get contained(): boolean {
+    return this.#useSystemd();
+  }
 
   launch({
     bin,
@@ -66,11 +92,24 @@ export class HostExecution implements Execution {
     cwd,
     env,
   }: Parameters<Execution["launch"]>[0]): ChildProcessWithoutNullStreams {
-    this.#launched = true;
-    const child = spawnGroup(bin, args, {
-      cwd,
-      env: { ...(env ?? process.env), [this.#envKey]: "1" },
-    });
+    let child: ChildProcessWithoutNullStreams;
+    if (this.#useSystemd(env)) {
+      const unit = `autoreview-${randomBytes(8).toString("hex")}.scope`;
+      this.#units.add(unit);
+      child = spawnGroup(
+        "systemd-run",
+        ["--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, "--", bin, ...args],
+        { cwd, env: env ?? process.env },
+      );
+      this.#childUnits.set(child, unit);
+    } else {
+      this.#launchedUncontained = true;
+      this.#uncontained = true;
+      child = spawnGroup(bin, args, {
+        cwd,
+        env: { ...(env ?? process.env), [this.#envKey]: "1" },
+      });
+    }
     const exited = new Promise<void>((resolve) => {
       child.once("exit", () => resolve());
       child.once("error", () => resolve());
@@ -85,12 +124,17 @@ export class HostExecution implements Execution {
       return;
     }
     this.#stopped.add(child);
-    void this.#stop(child);
+    const unit = this.#childUnits.get(child);
+    if (unit) {
+      void this.#stopUnit(child, unit);
+    } else {
+      void this.#stopUncontained(child);
+    }
   }
 
-  async recoverAfterTimeout(): Promise<void> {
-    if (!this.#launched) {
-      return;
+  async recoverAfterTimeout(): Promise<boolean> {
+    if (this.#units.size === 0 && !this.#launchedUncontained) {
+      return true;
     }
     await Promise.all(this.#capturing);
     return (this.#recovering ??= this.#recover().finally(() => {
@@ -98,7 +142,33 @@ export class HostExecution implements Execution {
     }));
   }
 
-  async #stop(child: ChildProcess): Promise<void> {
+  #useSystemd(env?: NodeJS.ProcessEnv): boolean {
+    if (this.#containment === "none") {
+      return false;
+    }
+    if (
+      env !== undefined &&
+      (env.XDG_RUNTIME_DIR !== process.env.XDG_RUNTIME_DIR ||
+        env.DBUS_SESSION_BUS_ADDRESS !== process.env.DBUS_SESSION_BUS_ADDRESS)
+    ) {
+      return false;
+    }
+    return (this.#systemd ??= probeSystemd());
+  }
+
+  async #stopUnit(child: ChildProcess, unit: string): Promise<void> {
+    stopGroup(child);
+    let timer: NodeJS.Timeout | undefined;
+    const grace = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, KILL_AFTER_MS);
+      timer.unref();
+    });
+    await Promise.race([this.#exited.get(child), grace]);
+    clearTimeout(timer);
+    await killSystemdUnit(unit).catch(() => {});
+  }
+
+  async #stopUncontained(child: ChildProcess): Promise<void> {
     // Record descendants before signaling so even env-clearing detached children stay tracked.
     const capture =
       child.pid !== undefined && child.exitCode === null && child.signalCode === null
@@ -114,7 +184,12 @@ export class HostExecution implements Execution {
       }
     }
     await this.#exited.get(child);
-    await this.recoverAfterTimeout().catch(() => {});
+    await this.#recoverProcesses().catch(() => {});
+    // An escaped process we cannot identify may still hold inherited stdio open; release it.
+    if (!this.#closed.has(child)) {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }
   }
 
   async #rememberDescendants(rootPid: number): Promise<void> {
@@ -137,7 +212,20 @@ export class HostExecution implements Execution {
     }
   }
 
-  async #recover(): Promise<void> {
+  async #recover(): Promise<boolean> {
+    for (const unit of this.#units) {
+      await stopSystemdUnit(unit);
+      this.#units.delete(unit);
+    }
+    if (this.#launchedUncontained) {
+      await this.#recoverProcesses();
+    }
+    const contained = !this.#uncontained;
+    this.#uncontained = false;
+    return contained;
+  }
+
+  async #recoverProcesses(): Promise<void> {
     const deadline = Date.now() + RECOVER_TIMEOUT_MS;
     for (;;) {
       const processes = await listProcesses(this.#envKey);
@@ -169,6 +257,59 @@ export class HostExecution implements Execution {
       }
       await delay(RECOVER_POLL_MS);
     }
+  }
+}
+
+function probeSystemd(): boolean {
+  if (process.platform !== "linux") {
+    return false;
+  }
+  try {
+    execFileSync("systemd-run", ["--user", "--scope", "--quiet", "--collect", "--", "true"], {
+      stdio: "ignore",
+      timeout: 2000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function stopSystemdUnit(unit: string): Promise<void> {
+  const deadline = Date.now() + RECOVER_TIMEOUT_MS;
+  for (;;) {
+    const state = await systemdUnitState(unit);
+    if (state === "inactive" || state === "failed") {
+      return;
+    }
+    await killSystemdUnit(unit);
+    if (Date.now() >= deadline) {
+      throw new Error(`timed-out host scope did not stop: ${unit}`);
+    }
+    await delay(RECOVER_POLL_MS);
+  }
+}
+
+async function systemdUnitState(unit: string): Promise<string> {
+  const { stdout } = await exec(
+    "systemctl",
+    ["--user", "show", "--property=ActiveState", "--value", unit],
+    { timeout: 5000 },
+  );
+  return stdout.trim();
+}
+
+async function killSystemdUnit(unit: string): Promise<void> {
+  try {
+    await exec("systemctl", ["--user", "kill", "--kill-whom=all", "-s", "SIGKILL", unit], {
+      timeout: 5000,
+    });
+  } catch (error) {
+    const state = await systemdUnitState(unit).catch(() => "");
+    if (state === "inactive" || state === "failed") {
+      return;
+    }
+    throw error;
   }
 }
 

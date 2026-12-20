@@ -76,6 +76,7 @@ setTimeout(() => {
 }, step.sleepMs ?? 0);
 
 function spawnDetachedWriter(spec: DetachedWrite): void {
+  const stdio = spec.inheritStdio ? "inherit" : "ignore";
   const writerScript = [
     'const fs = require("node:fs");',
     "const spec = JSON.parse(process.argv[1]);",
@@ -89,7 +90,7 @@ function spawnDetachedWriter(spec: DetachedWrite): void {
         'const { spawn } = require("node:child_process");',
         "const child = spawn(process.execPath, ['-e', process.argv[1], process.argv[2]], {",
         "  detached: true,",
-        "  stdio: 'ignore',",
+        `  stdio: ${JSON.stringify(stdio)},`,
         "  env: process.env,",
         "});",
         "child.unref();",
@@ -100,7 +101,7 @@ function spawnDetachedWriter(spec: DetachedWrite): void {
     : ["-e", script, JSON.stringify(spec)];
   const child = spawn(process.execPath, args, {
     detached: true,
-    stdio: spec.inheritStdio ? "inherit" : "ignore",
+    stdio,
     env: spec.clearEnv ? {} : process.env,
   });
   child.unref();

@@ -19,13 +19,13 @@ export function copilotAgents({
   signal,
 }: Pick<Deliberation, "config" | "checkout" | "usage"> &
   Partial<Pick<Deliberation, "log" | "signal">>): Agents {
-  const base = {
+  const base = () => ({
     cwd: checkout.dir,
     execution: checkout.execution,
     timeoutMs: config.agentTimeoutMinutes * 60_000,
     log,
     signal,
-  };
+  });
 
   // Reuse one session per role across the run so follow-up turns and retries keep their context
   const reviewerSession = randomUUID();
@@ -35,7 +35,7 @@ export function copilotAgents({
     review: (task) =>
       runAgent(
         {
-          ...base,
+          ...base(),
           name: "reviewer",
           role: config.reviewer,
           task,
@@ -49,7 +49,7 @@ export function copilotAgents({
       try {
         return await runAgent(
           {
-            ...base,
+            ...base(),
             name: "fixer",
             role: config.fixer,
             task,
@@ -70,7 +70,7 @@ export function copilotAgents({
     verify: (task, keys) =>
       runAgent(
         {
-          ...base,
+          ...base(),
           name: "verifier",
           role: config.reviewer,
           task,
