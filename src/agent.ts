@@ -42,6 +42,7 @@ const HEARTBEAT_MS = 30_000;
 export type Usage = Record<string, number>;
 
 export class AgentError extends Error {}
+export class AgentTimeoutError extends AgentError {}
 
 /** Commands that only read, which the reviewer may run. */
 const READ_ONLY = [
@@ -266,7 +267,9 @@ function run(bin: string, args: string[], call: AgentCall<unknown>): Promise<str
         reject(signal.reason);
       } else if (timedOut) {
         reject(
-          new AgentError(`${call.name}: timed out after ${Math.round(call.timeoutMs / 1000)}s`),
+          new AgentTimeoutError(
+            `${call.name}: timed out after ${Math.round(call.timeoutMs / 1000)}s`,
+          ),
         );
       } else if (code !== 0) {
         reject(

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  AgentError,
+  AgentTimeoutError,
   elapsed,
   fixerPermissions,
   reviewerPermissions,
@@ -143,7 +143,7 @@ test("elapsed time reads as seconds, then minutes and seconds", () => {
   assert.equal(elapsed(0, 65_000), "1m 05s");
 });
 
-test("two invalid answers, a failed run, or a timeout throw", async () => {
+test("two invalid answers or a failed run throw", async () => {
   await fake([{ stdout: "no json here" }]);
   await assert.rejects(
     runAgent(call(), {}),
@@ -151,8 +151,19 @@ test("two invalid answers, a failed run, or a timeout throw", async () => {
   );
   await fake([{ stdout: "Authentication failed", exit: 1 }]);
   await assert.rejects(runAgent(call(), {}), /exited 1: Authentication failed/);
-  await fake([{ stdout: JSON.stringify(answer), sleepMs: 2000 }]);
-  await assert.rejects(runAgent(call({ timeoutMs: 200 }), {}), AgentError);
+});
+
+test("a fixer timeout is distinct from other failures and starts a fresh session", async () => {
+  const { log } = await fake([{ sleepMs: 10_000 }, { stdout: JSON.stringify(answer) }]);
+  const agents = copilotAgents({
+    config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+    checkout: new Checkout(tmpdir()),
+    usage: {},
+  });
+  await assert.rejects(agents.fix("slow fix"), AgentTimeoutError);
+  assert.deepEqual(await agents.fix("next thread"), answer);
+  const ids = (await log()).map(({ args }) => args[args.indexOf("--session-id") + 1]);
+  assert.notEqual(ids[0], ids[1]);
 });
 
 test("cancelling a call stops the CLI and throws the reason", async () => {

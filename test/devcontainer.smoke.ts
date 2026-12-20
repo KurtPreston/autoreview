@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Checkout } from "../src/git.ts";
+import { AgentTimeoutError } from "../src/agent.ts";
 import { copilotAgents } from "../src/agents.ts";
 import { DEFAULTS, parseConfig } from "../src/config.ts";
 import { deliberate } from "../src/loop.ts";
@@ -356,6 +357,33 @@ for (const push of [true, false]) {
     assert.ok(calls[1].args.includes("shell(false)"));
   });
 }
+
+test("timeout recovery stops the guest fixer and leaves the next call usable", async (t) => {
+  const { checkout, container } = await fixture(t, { image });
+  await container.start(checkout, options);
+  const script = join(container.tasks.host, "steps.json");
+  const answer = { action: "reply", body: "OK" };
+  writeFileSync(
+    script,
+    JSON.stringify([
+      { sleepMs: 60_000, write: { partial: "unfinished" } },
+      { stdout: JSON.stringify(answer) },
+    ]),
+  );
+  const agents = copilotAgents({
+    checkout,
+    config: { ...DEFAULTS, agentTimeoutMinutes: 3 / 60 },
+    usage: {},
+  });
+
+  await assert.rejects(agents.fix("slow fix"), AgentTimeoutError);
+  assert.ok(existsSync(join(checkout.dir, "partial")));
+  await container.recoverAfterTimeout();
+  const processes = await checkout.check("ps -eo args");
+  assert.ok(processes.ok);
+  assert.doesNotMatch(processes.output, /fixture-tool\.ts/);
+  assert.deepEqual(await agents.fix("next thread"), answer);
+});
 
 test("only agents get the dedicated token and can read their task files", async (t) => {
   const { checkout, container } = await fixture(t, {

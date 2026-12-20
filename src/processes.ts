@@ -5,6 +5,8 @@ import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "n
 export interface Execution {
   /** Shared scratch space when the agent sees different paths than the host. */
   tasks?: { host: string; guest: string };
+  /** Stop any remote work left behind when the local agent process group was killed. */
+  recoverAfterTimeout?(): Promise<void>;
   /** Distinguish a failed project check from a failed execution transport. */
   checkResult?(code: number | null, stderr: string): { code: number; stderr: string };
   launch(command: {
