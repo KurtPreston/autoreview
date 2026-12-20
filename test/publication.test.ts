@@ -8,6 +8,7 @@ import { Checkout } from "../src/git.ts";
 import { status } from "../src/loop.ts";
 import { readMarker } from "../src/markers.ts";
 import { MemoryForge } from "../src/memory.ts";
+import { Progress } from "../src/progress.ts";
 import { ownPush } from "../src/trigger.ts";
 import { finding, fix, git, key, reply, seedFinding, setup, verdict } from "./harness.ts";
 
@@ -54,6 +55,9 @@ test("each fix and reply lands before the next call, then verification sees both
   store.onWrite = (author, action) => {
     if (author === "fixer-bot" && action.startsWith("reply ")) {
       const head = git(origin, "rev-parse", "ferns");
+      const previous = published.at(-1) ?? store.pr.headSha;
+      assert.equal(store.statuses?.[previous].state, "success");
+      assert.equal(store.statuses?.[previous].description, `Superseded by ${head.slice(0, 7)}`);
       published.push(head);
       assert.equal(store.statuses?.[head].state, "pending");
       assert.equal(
@@ -70,11 +74,94 @@ test("each fix and reply lands before the next call, then verification sees both
     git(origin, "rev-parse", "ferns"),
   ]);
   assert.deepEqual(outcome.commits, published);
-  assert.equal(store.statuses?.[published[1]].state, "success");
+  for (const sha of [store.pr.headSha, ...published]) {
+    assert.equal(store.statuses?.[sha].state, "success");
+  }
+  assert.equal(store.statuses?.[published[1]].description, "Done: 2 resolved, 0 for the author");
   assert.equal(readMarker(store.comments.at(-1)?.body ?? "")?.head, published[1]);
   for (const sha of published) {
     assert.equal(await ownPush(new Checkout(work), sha, { event: "synchronize", sha }), true);
   }
+});
+
+test("a delayed update on the same commit can't outlast its supersession", async () => {
+  const { store } = setup({});
+  const forge = new MemoryForge(store, "reviewer-bot");
+  const first = store.pr.headSha;
+  const progress = new Progress({ forge, sha: first, log: () => {} });
+  const writes: string[] = [];
+  store.onWrite = (_, action, detail) => writes.push(`${action} ${detail}`);
+
+  // Hold the first update until both the push and cancellation have started.
+  let release = () => {};
+  const delayed = new Promise<void>((resolve) => (release = resolve));
+  const setStatus = forge.setStatus.bind(forge);
+  forge.setStatus = async (sha, status) => {
+    if (status.description === "Reviewing") {
+      await delayed;
+    }
+    await setStatus(sha, status);
+  };
+  const reviewing = progress.working("Reviewing");
+  await progress.working("Fixing", first);
+  assert.deepEqual(writes, [`status ${first.slice(0, 7)} pending: Fixing`]);
+
+  const next = "abc123456";
+  const pushed = progress.working("Pushed fix", next);
+  const stopped = progress.failed("Stopped");
+  release();
+  await Promise.all([reviewing, pushed, stopped]);
+  assert.equal(store.statuses?.[first].state, "success");
+  assert.equal(store.statuses?.[first].description, "Superseded by abc1234");
+  assert.equal(store.statuses?.[next].state, "error");
+  assert.equal(store.statuses?.[next].description, "Stopped");
+});
+
+test("a stalled supersession on the previous head doesn't block cancellation on the new head", async () => {
+  const { store } = setup({});
+  const forge = new MemoryForge(store, "reviewer-bot");
+  const first = store.pr.headSha;
+  const next = "abc123456";
+  const progress = new Progress({ forge, sha: first, log: () => {} });
+  const writes: string[] = [];
+  store.onWrite = (_, action, detail) => writes.push(`${action} ${detail}`);
+
+  let releaseSupersession = () => {};
+  const stalledSupersession = new Promise<void>((resolve) => (releaseSupersession = resolve));
+  let releasePending = () => {};
+  const delayedPending = new Promise<void>((resolve) => (releasePending = resolve));
+  const setStatus = forge.setStatus.bind(forge);
+  forge.setStatus = async (sha, status) => {
+    if (sha === first && status.description.startsWith("Superseded by ")) {
+      await stalledSupersession;
+    } else if (sha === next && status.state === "pending") {
+      await delayedPending;
+    }
+    await setStatus(sha, status);
+  };
+
+  const pushed = progress.working("Pushed fix", next);
+  const stopped = progress.failed("Stopped");
+  assert.equal(store.statuses?.[next].state, "error");
+
+  // Release the new head's pending write while the previous head's supersession stays open.
+  releasePending();
+  await stopped;
+  assert.ok(!(first in (store.statuses ?? {})));
+  assert.equal(store.statuses?.[next].state, "error");
+  assert.equal(store.statuses?.[next].description, "Stopped");
+  assert.deepEqual(writes, [
+    `status ${next.slice(0, 7)} error: Stopped`,
+    `status ${next.slice(0, 7)} pending: Pushed fix`,
+    `status ${next.slice(0, 7)} error: Stopped`,
+  ]);
+
+  releaseSupersession();
+  await pushed;
+  assert.equal(store.statuses?.[first].state, "success");
+  assert.equal(store.statuses?.[first].description, "Superseded by abc1234");
+  assert.equal(store.statuses?.[next].state, "error");
+  assert.equal(store.statuses?.[next].description, "Stopped");
 });
 
 test("replies, deferrals and empty fixes are immediate and need no pushes", async (t) => {
@@ -149,11 +236,20 @@ test("a competing push between fixes leaves only the first answer and commit", a
       },
     ],
   });
+  // Even a temporary success for the rejected push could satisfy a required check.
+  const superseded: string[] = [];
+  store.onWrite = (_, action, detail) => {
+    if (action.startsWith("status ") && detail.includes("Superseded by")) {
+      superseded.push(detail);
+    }
+  };
   const outcome = await run();
   assert.match(outcome.stopped ?? "", /ferns moved/);
   assert.equal(git(origin, "log", "-1", "--format=%s", "ferns"), "Theirs");
   const first = git(origin, "rev-parse", "ferns^");
   assert.deepEqual(outcome.commits, [first]);
+  assert.deepEqual(superseded, [`success: Superseded by ${first.slice(0, 7)}`]);
+  assert.equal(store.statuses?.[first].description, `Stopped: ${outcome.stopped}`);
   assert.ok(store.threads[0].comments[1].body.includes(`fixed in ${first.slice(0, 7)}`));
   assert.equal(store.threads[1].comments.length, 1);
   assert.equal(calls.verify, 0);
@@ -238,6 +334,11 @@ test("missing-reply recovery runs before earlier threads move the head", async (
   });
   await assert.rejects(run(), /second reply failed/);
   recoveredHead = git(origin, "rev-parse", "ferns");
+  const first = git(origin, "rev-parse", "ferns^");
+  assert.equal(store.statuses?.[store.pr.headSha].state, "success");
+  assert.equal(store.statuses?.[first].description, `Superseded by ${recoveredHead.slice(0, 7)}`);
+  assert.equal(store.statuses?.[recoveredHead].state, "error");
+  assert.equal(store.statuses?.[recoveredHead].description, "Failed: second reply failed");
   assert.equal(status(store.threads[0]), "verify");
   assert.equal(status(store.threads[1]), "fix");
 
