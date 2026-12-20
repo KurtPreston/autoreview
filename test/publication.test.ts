@@ -229,6 +229,62 @@ test("a timeout defers only that thread and keeps partial edits out of the next 
   ]);
 });
 
+test("a timeout that advances HEAD stops recovery before any later push", async (t) => {
+  const pushes = t.mock.method(Checkout.prototype, "push");
+
+  // Against the original PR head (no prior fix commits)
+  const firstRun = setup({
+    review: [review],
+    fix: [
+      (dir) => {
+        writeFileSync(join(dir, "bump.txt"), "1.0.1\n");
+        git(dir, "add", "bump.txt");
+        git(dir, "commit", "--quiet", "-m", "Implicit version bump");
+        throw new AgentTimeoutError("fixer: timed out after 1800s");
+      },
+      (dir) => {
+        writeFileSync(join(dir, "README.md"), "Updated.\n");
+        return { action: "fix", body: "Updated.", commit: "Update docs" };
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+  await assert.rejects(firstRun.run(), /checkout HEAD moved after thread 1 of 2 timed out/);
+  assert.equal(firstRun.calls.fix, 1);
+  assert.equal(firstRun.calls.verify, 0);
+  assert.equal(pushes.mock.callCount(), 0);
+  assert.equal(git(firstRun.origin, "rev-parse", "ferns"), firstRun.store.pr.headSha);
+  assert.deepEqual(firstRun.store.threads.map(status), ["fix", "fix"]);
+
+  // Against the last accepted commit after an earlier fix pushed
+  const secondRun = setup({
+    review: [{ ...review, findings: [...review.findings, { ...finding, line: 3 }] }],
+    fix: [
+      guard,
+      (dir) => {
+        writeFileSync(join(dir, "bump.txt"), "1.0.1\n");
+        git(dir, "add", "bump.txt");
+        git(dir, "commit", "--quiet", "-m", "Implicit version bump");
+        throw new AgentTimeoutError("fixer: timed out after 1800s");
+      },
+      (dir) => {
+        writeFileSync(join(dir, "README.md"), "Updated.\n");
+        return { action: "fix", body: "Updated.", commit: "Update docs" };
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+  await assert.rejects(secondRun.run(), /checkout HEAD moved after thread 2 of 3 timed out/);
+  assert.equal(secondRun.calls.fix, 2);
+  assert.equal(secondRun.calls.verify, 0);
+  assert.equal(pushes.mock.callCount(), 1);
+  const published = git(secondRun.origin, "rev-parse", "ferns");
+  assert.notEqual(published, secondRun.store.pr.headSha);
+  assert.equal(git(secondRun.origin, "show", "--name-only", "--format=", "ferns"), "a.ts");
+  assert.equal(secondRun.store.statuses?.[published].state, "error");
+  assert.deepEqual(secondRun.store.threads.map(status), ["verify", "fix", "fix"]);
+});
+
 test("a timeout retrying failed checks discards the original fix too", async () => {
   const { store, run, work } = setup(
     {

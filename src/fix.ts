@@ -71,6 +71,10 @@ export async function fixRound(
       run.log(`${position}: ${error.message}; discarding changes`);
       await run.checkout.execution.recoverAfterTimeout?.();
       await run.checkout.discard();
+      const expectedHead = outcome.commits.at(-1) ?? pr.headSha;
+      if ((await run.checkout.head()) !== expectedHead) {
+        throw new Error(`checkout HEAD moved after ${position} timed out`, { cause: error });
+      }
       if (await run.checkout.dirty()) {
         throw new Error(`checkout still dirty after ${position} timed out`, { cause: error });
       }
