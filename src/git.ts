@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -70,10 +71,19 @@ export async function seedCheckout(
   }
 }
 
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 /** Git and shell commands in one checkout. */
 export class Checkout {
   readonly #sourceDir: string;
   readonly #isolatedRoots: string[] = [];
+  readonly #replacedDirs = new Set<string>();
   #dir: string;
   readonly execution: Execution;
 
@@ -85,6 +95,21 @@ export class Checkout {
 
   get dir(): string {
     return this.#dir;
+  }
+
+  /**
+   * Environment for commands run in this checkout, rebasing `GITHUB_WORKSPACE` when it names a
+   * checkout replaced by `isolate()`.
+   */
+  env(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+    const workspace = base.GITHUB_WORKSPACE;
+    if (!workspace || this.#replacedDirs.size === 0) {
+      return base;
+    }
+    if (!this.#replacedDirs.has(canonicalPath(workspace))) {
+      return base;
+    }
+    return { ...base, GITHUB_WORKSPACE: this.#dir };
   }
 
   async git(...args: string[]): Promise<string> {
@@ -104,6 +129,7 @@ export class Checkout {
       await rm(root, { recursive: true, force: true });
       throw error;
     }
+    this.#replacedDirs.add(canonicalPath(this.#dir));
     this.#isolatedRoots.push(root);
     this.#dir = next.dir;
   }
@@ -111,6 +137,7 @@ export class Checkout {
   /** Remove any temporary checkouts created by `isolate()`. */
   async close(): Promise<void> {
     this.#dir = this.#sourceDir;
+    this.#replacedDirs.clear();
     const roots = this.#isolatedRoots.splice(0);
     for (const root of roots) {
       await rm(root, { recursive: true, force: true });
@@ -264,6 +291,7 @@ export class Checkout {
         bin: "sh",
         args: ["-c", command],
         cwd: join(this.dir, cwd),
+        env: this.env(),
       });
 
       // Keep only what the tail could show, and a character more to tell it was cut

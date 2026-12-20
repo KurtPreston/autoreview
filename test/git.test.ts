@@ -185,3 +185,46 @@ test("uncommitted changes list every path, both sides of a rename, and checks ru
     "pkg",
   );
 });
+
+test("isolating a checkout rebases GITHUB_WORKSPACE only when it names a replaced checkout", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "autoreview-git-"));
+  const other = mkdtempSync(join(tmpdir(), "autoreview-other-"));
+  execFileSync("git", ["init", "--quiet", dir]);
+  writeFileSync(join(dir, "a.txt"), "one\n");
+  execFileSync("git", ["-C", dir, "add", "-A"]);
+  execFileSync("git", [
+    "-C",
+    dir,
+    "-c",
+    "user.name=T",
+    "-c",
+    "user.email=t@e",
+    "commit",
+    "-qm",
+    "init",
+  ]);
+
+  const checkout = new Checkout(dir);
+  t.after(() => checkout.close());
+  const head = await checkout.head();
+
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, dir);
+
+  await checkout.isolate(head);
+  const first = checkout.dir;
+  assert.notEqual(first, dir);
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, first);
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: `${dir}/` }).GITHUB_WORKSPACE, first);
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: other }).GITHUB_WORKSPACE, other);
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: "" }).GITHUB_WORKSPACE, "");
+  assert.equal(checkout.env({}).GITHUB_WORKSPACE, undefined);
+
+  await checkout.isolate(head);
+  const second = checkout.dir;
+  assert.notEqual(second, first);
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, second);
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: first }).GITHUB_WORKSPACE, second);
+
+  await checkout.close();
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, dir);
+});

@@ -53,7 +53,12 @@ const index = existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0;
 writeFileSync(counter, String(index + 1));
 appendFileSync(
   `${script}.log`,
-  `${JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), task: taskText() })}\n`,
+  `${JSON.stringify({
+    args: process.argv.slice(2),
+    cwd: process.cwd(),
+    workspace: process.env.GITHUB_WORKSPACE,
+    task: taskText(),
+  })}\n`,
 );
 
 /** The task file the prompt points at, read before the runner deletes it. */

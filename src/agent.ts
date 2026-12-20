@@ -21,6 +21,8 @@ export interface AgentCall<T> {
   role: RoleConfig;
   /** The checkout the agent works in. */
   cwd: string;
+  /** Base environment before stripping forge tokens. Defaults to `process.env`. */
+  env?: NodeJS.ProcessEnv;
   execution?: Execution;
   /** Full instructions, written to a file the agent reads. */
   task: string;
@@ -236,7 +238,7 @@ function run(bin: string, args: string[], call: AgentCall<unknown>): Promise<str
       bin,
       args,
       cwd: call.cwd,
-      env: agentEnv(),
+      env: agentEnv(call.env),
     });
     let stdout = "";
     let stderr = "";

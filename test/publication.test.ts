@@ -411,6 +411,7 @@ test("host timeout recovery stops a detached child before the next thread commit
 test("without OS containment, timeout recovery isolates the checkout so an escaped worker cannot pollute the next fix", async (t) => {
   const previousBin = process.env.AUTOREVIEW_COPILOT;
   const previousScript = process.env.FAKE_COPILOT;
+  const previousWorkspace = process.env.GITHUB_WORKSPACE;
   const fakeDir = mkdtempSync(join(tmpdir(), "autoreview-isolated-timeout-"));
   const script = join(fakeDir, "steps.json");
   const pidFile = join(fakeDir, "detached.pid");
@@ -426,6 +427,11 @@ test("without OS containment, timeout recovery isolates the checkout so an escap
       delete process.env.FAKE_COPILOT;
     } else {
       process.env.FAKE_COPILOT = previousScript;
+    }
+    if (previousWorkspace === undefined) {
+      delete process.env.GITHUB_WORKSPACE;
+    } else {
+      process.env.GITHUB_WORKSPACE = previousWorkspace;
     }
     if (existsSync(pidFile)) {
       const pid = Number(readFileSync(pidFile, "utf8").trim());
@@ -468,9 +474,14 @@ test("without OS containment, timeout recovery isolates the checkout so an escap
   );
 
   const { store, origin, work } = setup({});
+  process.env.GITHUB_WORKSPACE = work;
   const checkout = new Checkout(work, new HostExecution({ containment: "none" }));
   t.after(() => checkout.close());
-  const config = { ...DEFAULTS, checks: ["true"], agentTimeoutMinutes: 1 / 60 };
+  const config = {
+    ...DEFAULTS,
+    checks: ['cd "$GITHUB_WORKSPACE" && grep -q "capped at 100" README.md && test ! -e leaked.txt'],
+    agentTimeoutMinutes: 1 / 60,
+  };
   const usage = {};
   const outcome = await deliberate({
     number: 7,
@@ -488,6 +499,14 @@ test("without OS containment, timeout recovery isolates the checkout so an escap
 
   const isolatedDir = checkout.dir;
   assert.notEqual(isolatedDir, work);
+  const calls = readFileSync(`${script}.log`, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { cwd: string; workspace?: string });
+  assert.deepEqual(
+    calls.map((entry) => entry.workspace),
+    [work, work, isolatedDir, isolatedDir],
+  );
   // The escaped double-forked, env-cleared worker wrote to the abandoned checkout only.
   assert.equal(existsSync(join(work, "leaked.txt")), true);
   assert.equal(existsSync(join(isolatedDir, "leaked.txt")), false);
