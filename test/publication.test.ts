@@ -15,7 +15,7 @@ import { MemoryForge } from "../src/memory.ts";
 import { HostExecution, listProcesses } from "../src/processes.ts";
 import { Progress } from "../src/progress.ts";
 import { ownPush } from "../src/trigger.ts";
-import { finding, fix, git, key, reply, seedFinding, setup, verdict } from "./harness.ts";
+import { finding, fix, git, key, reply, running, seedFinding, setup, verdict } from "./harness.ts";
 
 const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
 
@@ -393,7 +393,7 @@ test("host timeout recovery stops a detached child before the next thread commit
   const detachedPid = Number(readFileSync(pidFile, "utf8").trim());
   assert.ok(Number.isInteger(detachedPid) && detachedPid > 0);
   if (execution.contained) {
-    assert.throws(() => process.kill(detachedPid, 0), { code: "ESRCH" });
+    assert.equal(running(detachedPid), false);
     assert.equal(checkout.dir, work);
     assert.equal(existsSync(join(work, "leaked.txt")), false);
   } else {
@@ -688,7 +688,7 @@ test("when a detached child holds stdio open and stop recovery fails, deliberate
 
   assert.ok(Date.now() - started < 5000, "deliberate hung waiting for inherited pipes to close");
   assert.equal(existsSync(pidFile), true, "detached child never started");
-  process.kill(Number(readFileSync(pidFile, "utf8").trim()), 0);
+  assert.equal(running(Number(readFileSync(pidFile, "utf8").trim())), true);
   assert.deepEqual(store.threads.map(status), ["fix", "fix"]);
   assert.equal(store.threads[0].comments.length, 1);
   assert.equal(store.threads[1].comments.length, 1);

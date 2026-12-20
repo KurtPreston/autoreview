@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { Checkout } from "../src/git.ts";
-import { FILE, git, repository } from "./harness.ts";
+import { FILE, git, repository, running } from "./harness.ts";
 
 const CLI = new URL("../src/autoreview.ts", import.meta.url).pathname;
 const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
@@ -189,20 +189,6 @@ function branch(origin: string): string {
   return execFileSync("git", ["--git-dir", origin, "rev-parse", "ferns"], {
     encoding: "utf8",
   }).trim();
-}
-
-/** Whether a process is still running, rather than gone or a zombie waiting to be reaped. */
-function running(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  try {
-    return !/^\d+ \(.*\) Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
-  } catch {
-    return true;
-  }
 }
 
 test("two incremental pushes dispatch configured CI just once, after the final head", async () => {

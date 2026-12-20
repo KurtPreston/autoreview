@@ -19,6 +19,7 @@ import { DEFAULTS } from "../src/config.ts";
 import { Checkout } from "../src/git.ts";
 import { HostExecution, listProcesses, parseProcStat, parsePsOutput } from "../src/processes.ts";
 import { validateAnswer, type Answer } from "../src/schemas.ts";
+import { running } from "./harness.ts";
 
 const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
 
@@ -229,12 +230,12 @@ test("host recovery stops detached children that inherit stdio, double-fork, or 
     const pid = Number((await readFile(pidFile, "utf8")).trim());
     if (execution.contained) {
       assert.equal(contained, true);
-      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      assert.equal(running(pid), false);
       assert.equal(existsSync(leaked), false);
     } else {
       assert.equal(contained, false);
       if (variant.name !== "double-fork-clear-env") {
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+        assert.equal(running(pid), false);
         assert.equal(existsSync(leaked), false);
       }
     }
@@ -301,7 +302,7 @@ test("uncontained host recovery reports false and still cleans up best-effort wi
     assert.equal(existsSync(pidFile), true, `${variant.name} child never started`);
     if (variant.mustStop) {
       const pid = Number((await readFile(pidFile, "utf8")).trim());
-      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      assert.equal(running(pid), false);
     }
   }
 });
@@ -418,7 +419,7 @@ test("stop failures reject promptly without waiting for inherited stdio pipes to
   );
   assert.ok(Date.now() - started < 5000, "runner waited indefinitely for inherited pipes");
   assert.equal(existsSync(uncontainedPid), true, "detached child never started");
-  process.kill(Number((await readFile(uncontainedPid, "utf8")).trim()), 0);
+  assert.equal(running(Number((await readFile(uncontainedPid, "utf8")).trim())), true);
 
   // Contained path: systemd scope cleanup fails while a detached child still holds stdio open
   if (new HostExecution().contained) {
@@ -449,7 +450,7 @@ test("stop failures reject promptly without waiting for inherited stdio pipes to
     await assert.rejects(containedAgents.fix("unbounded contained"), /systemctl kill failed/);
     assert.ok(Date.now() - started < 5000, "contained runner waited indefinitely for pipes");
     assert.equal(existsSync(containedPid), true, "detached child never started");
-    process.kill(Number((await readFile(containedPid, "utf8")).trim()), 0);
+    assert.equal(running(Number((await readFile(containedPid, "utf8")).trim())), true);
   }
 });
 
