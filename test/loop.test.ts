@@ -22,6 +22,59 @@ import {
   verdict,
 } from "./harness.ts";
 
+test("a stacked pull request waits without setup or writes, then resumes on retarget", async () => {
+  let starts = 0;
+  const { store, run, reviews } = setup(
+    {},
+    {
+      prepareEnvironment: async () => {
+        starts++;
+      },
+    },
+  );
+  store.pr.baseRef = "dashboard";
+  store.stackParent = async (pr) => (pr.baseRef === "dashboard" ? 5 : undefined);
+  assert.match((await run()).skipped ?? "", /waiting for #5/);
+  assert.equal(starts, 0);
+  assert.equal(reviews.length, 0);
+  assert.equal(store.statuses, undefined);
+  assert.deepEqual(store.comments, []);
+  assert.deepEqual(store.pr.labels, ["autoreview", "autofix"]);
+
+  store.pr.baseRef = "release";
+  await run();
+  assert.equal(starts, 1);
+  assert.equal(reviews.length, 1);
+});
+
+test("a fixer alone also waits for the stack parent", async () => {
+  const { store, run } = setup({});
+  store.pr.labels = ["autofix"];
+  store.stackParent = async () => 5;
+  assert.match((await run()).skipped ?? "", /waiting for #5/);
+});
+
+test("opting out skips the lookup, but retargeting still invalidates the review", async () => {
+  const { store, run, reviews } = setup({}, { config: { waitForStack: false } });
+  store.stackParent = async () => assert.fail("unexpected parent lookup");
+  await run();
+  store.pr.baseRef = "release";
+  await run();
+  await run();
+  assert.equal(reviews.length, 2);
+  assert.match(reviews[1], /\+  return n \* 2;/);
+});
+
+test("restacking reviews the full diff even when the previous commit is still readable", async () => {
+  const { store, run, reviews, work } = setup({});
+  await run();
+  git(work, "commit", "--amend", "-m", "Rewritten with the same tree");
+  store.pr.headSha = git(work, "rev-parse", "HEAD");
+  await run();
+  assert.equal(reviews.length, 2);
+  assert.match(reviews[1], /\+  return n \* 2;/);
+});
+
 test("a clear finding is fixed, pushed, verified and resolved", async () => {
   const { store, work, origin, run } = setup({
     review: [{ summary: "One problem.", findings: [finding] }],
@@ -120,6 +173,7 @@ test("a rerun resumes: it verifies an answered thread and reviews nothing old", 
           role: "reviewer" as const,
           kind: "review" as const,
           head: store.pr.headSha,
+          baseRef: store.pr.baseRef,
         };
         store.comments.push({
           id: 1,

@@ -59,6 +59,7 @@ async function pullRequest(
   // The stub answers reads from what's above, and accepts every write
   const routes: Record<string, unknown> = {
     "/user": { login: "fixer-bot" },
+    "/repos/o/r/pulls": [],
     "/repos/o/r/pulls/7.diff": git(work, "diff", "main..ferns"),
     "/repos/o/r/pulls/7/reviews": [{ id: 1, state: "COMMENT" }],
     "/repos/o/r/pulls/7/reviews/1/comments": lines.map((line, index) => ({
@@ -650,6 +651,8 @@ async function livePullRequest(config: object): Promise<{
           base: { ref: "main", sha: baseSha, repo_id: 1 },
         }),
       );
+    } else if (path === "/repos/o/r/pulls") {
+      response.end("[]");
     } else if (path === "/repos/o/r/pulls/7.diff") {
       response
         .writeHead(200, { "Content-Type": "text/plain" })

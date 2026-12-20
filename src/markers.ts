@@ -19,6 +19,8 @@ export interface Marker {
   decision?: Decision;
   /** For reviews and summaries, and reasons for reopening: the head commit they cover. */
   head?: string;
+  /** The target branch covered by a review or summary. */
+  baseRef?: string;
 }
 
 const PATTERN = /\n*<!-- autoreview (\{.*?\}) -->\s*$/s;

@@ -53,6 +53,14 @@ All state lives in the pull request. Each comment ends with a hidden marker (`<!
 
 A push and its reply are separate operations. If a run stops between them, the fix commit's `Autoreview-Comment` trailer identifies the comment it answered and its content fingerprint. On the same head, if that comment is still last and unchanged in the thread, the next deliberation posts a short reply citing the commit instead of fixing it again. It can't reconstruct the original explanation or decision text. A new head, a new comment or an edit to that comment sends the unanswered thread back to the fixer.
 
+## Stacked pull requests
+
+By default, both roles wait if the pull request targets the branch of another open pull request in the same repository, even if that parent is unlabelled or a draft. The run logs the parent's number and skips agent calls, container startup, comments and statuses. Labels stay in place. Set `"waitForStack": false` to work on every layer independently.
+
+After merging a parent, restack and retarget the child. Autoreview checks again on a push or base edit; it doesn't merge or rebase branches itself. A parent merge alone doesn't start a child run. If your forge sends neither event, reapply a role label. Existing workflows should add `edited` to `pull_request.types` to pick up retargets.
+
+Changing the target branch or rewriting the reviewed history triggers a full review of the current diff. Reviews from before Autoreview recorded the target branch also get one full review on the next run.
+
 ## Deferral modes
 
 `defer` in the config sets how readily a thread goes to the author.
@@ -70,7 +78,7 @@ For everything else, such as trade-offs, design choices within the pull request'
 
 ## Knowing when a run is done
 
-A run that deliberated ends with a summary comment whose hidden marker records the head it covered: `<!-- autoreview {"role":"reviewer","kind":"summary","head":"<sha>"} -->`. With only `autofix` on, the fixer posts it, with `"role":"fixer"`. Autoreview is done with the pull request when the newest summary's `head` is the pull request's current head and no autoreview workflow run is queued or running. A run with nothing new to do posts nothing, so the earlier summary still stands. Then:
+A run that deliberated ends with a summary comment whose hidden marker records the head and target it covered: `<!-- autoreview {"role":"reviewer","kind":"summary","head":"<sha>","baseRef":"main"} -->`. With only `autofix` on, the fixer posts it, with `"role":"fixer"`. Autoreview is done with the pull request when the newest summary's `head` and `baseRef` match the current head and target branch and no autoreview workflow run is queued or running. A run with nothing new to do posts nothing, so the earlier summary still stands. Then:
 
 - `needs-author` present: threads wait on the author ("For you to decide" in the summary).
 - `author-review` present: nothing blocks, but decisions are listed for review.
@@ -171,6 +179,7 @@ The container sees a disposable checkout with Git history but no authenticated r
 | `heavyChecks`             | `[]`                                                    | Slower checks (tests, renders), run only with `heavy: true` on the action. Until then the fixer may not run them                                                                                                                                                                              |
 | `visual`                  | `false`                                                 | Whether visual results can be checked. While it's false, findings that can only be judged by eye are deferred                                                                                                                                                                                 |
 | `fixChecks`               | `true`                                                  | When `autofix` is on, notice failing CI checks on the pull request and fix them (up to two consecutive attempts before deferring to the author)                                                                                                                                               |
+| `waitForStack`            | `true`                                                  | [Wait for an open pull request on the base branch](#stacked-pull-requests) before reviewing or fixing                                                                                                                                                                                         |
 | `defer`                   | `best-effort`                                           | `best-effort`: the agents decide judgement calls themselves and flag them; only what they truly can't settle is deferred. `blocking`: any judgement call is deferred. See [Deferral modes](#deferral-modes)                                                                                   |
 | `maxRounds`               | `3`                                                     | Fix-and-verify rounds per run                                                                                                                                                                                                                                                                 |
 | `maxExchanges`            | `2`                                                     | Answers a thread may get before it is deferred as a disagreement                                                                                                                                                                                                                              |

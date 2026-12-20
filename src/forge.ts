@@ -75,6 +75,8 @@ export interface Forge {
   /** The login this forge posts as. */
   login(): Promise<string>;
   pullRequest(number: number): Promise<PullRequest>;
+  /** Another open pull request whose same-repository head is this one's base. */
+  stackParent(pr: PullRequest): Promise<number | undefined>;
   /** The pull request's unified diff against its base. */
   diff(number: number): Promise<string>;
   /** Review threads, oldest first. */

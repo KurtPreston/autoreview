@@ -141,6 +141,17 @@ export class GitHub implements Forge {
     };
   }
 
+  async stackParent(pr: PullRequest): Promise<number | undefined> {
+    const head = encodeURIComponent(`${this.options.owner}:${pr.baseRef}`);
+    const pulls = await this.#pages<RawPull>(`${this.#repo}/pulls?state=open&head=${head}`);
+    return pulls.find(
+      (p) =>
+        p.number !== pr.number &&
+        p.head.ref === pr.baseRef &&
+        p.head.repo?.full_name === p.base.repo.full_name,
+    )?.number;
+  }
+
   async diff(number: number): Promise<string> {
     const path = `${this.#repo}/pulls/${number}`;
     const response = await this.#send("GET", path, { accept: "application/vnd.github.diff" });
@@ -356,7 +367,10 @@ export class GitHub implements Forge {
   async #pages<T>(path: string): Promise<T[]> {
     const all: T[] = [];
     for (let page = 1; ; page++) {
-      const batch = await this.#json<T[]>("GET", `${path}?per_page=${PAGE}&page=${page}`);
+      const batch = await this.#json<T[]>(
+        "GET",
+        `${path}${path.includes("?") ? "&" : "?"}per_page=${PAGE}&page=${page}`,
+      );
       all.push(...batch);
       if (batch.length < PAGE) {
         return all;

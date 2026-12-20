@@ -139,6 +139,17 @@ export class Gitea implements Forge {
     return pulls.find((pull) => pull.head.sha === sha)?.number;
   }
 
+  async stackParent(pr: PullRequest): Promise<number | undefined> {
+    const pulls = await this.#pages<RawPull>(`${this.#repo}/pulls`);
+    return pulls.find(
+      (p) =>
+        p.number !== pr.number &&
+        p.state === "open" &&
+        p.head.ref === pr.baseRef &&
+        p.head.repo_id === p.base.repo_id,
+    )?.number;
+  }
+
   async diff(number: number): Promise<string> {
     const response = await this.#request("GET", `${this.#repo}/pulls/${number}.diff`);
     return response.text();

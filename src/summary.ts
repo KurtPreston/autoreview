@@ -73,7 +73,12 @@ export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Pr
   // Record the head reviewed, so the next run looks only at newer commits
   const head = await run.checkout.head();
   const { forge, role } = voice(run);
-  const marker: Marker = { role, kind: "summary", head: run.push ? head : pr.headSha };
+  const marker: Marker = {
+    role,
+    kind: "summary",
+    head: run.push ? head : pr.headSha,
+    baseRef: pr.baseRef,
+  };
   await forge.comment(
     run.number,
     compose("**Autoreview** · summary", sections.join("\n\n"), marker),

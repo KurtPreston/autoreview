@@ -61,6 +61,18 @@ const pull = (head: object) => ({
   base: { ref: "main", sha: "def", repo: { full_name: "o/r" } },
 });
 
+test("stack lookup scopes the exact base branch to this repository", async () => {
+  const ref = "feature/a+b";
+  const { forge } = stub({
+    "GET /repos/o/r/pulls/7": { ...pull({}), base: { ref, repo: { full_name: "o/r" } } },
+    "GET /repos/o/r/pulls?state=open&head=o%3Afeature%2Fa%2Bb&per_page=100&page=1": [
+      { ...pull({ ref, repo: { full_name: "fork/r" } }), number: 3 },
+      { ...pull({ ref, repo: { full_name: "o/r" } }), number: 4 },
+    ],
+  });
+  assert.equal(await forge.stackParent(await forge.pullRequest(7)), 4);
+});
+
 test("a pull request is read; heads from forks or deleted repositories can't take fixes", async () => {
   const { forge } = stub({
     "GET /repos/o/r/pulls/7": pull({ repo: { full_name: "o/r" } }),

@@ -14,13 +14,15 @@ const MAX_FINDINGS = 10;
 export async function newChanges(
   run: Run,
   pr: PullRequest,
-): Promise<{ last?: string; diff: string } | undefined> {
+): Promise<{ last?: string; diff: string; recheck: boolean } | undefined> {
   // Only the reviewer's reviews and summaries count: a fixer-only run reviewed nothing
   const markers = (await run.reviewer.comments(run.number)).map((c) => readMarker(c.body));
-  const last = markers
+  const previous = markers
     .filter((m) => m?.role === "reviewer" && (m.kind === "review" || m.kind === "summary"))
-    .at(-1)?.head;
-  if (last === pr.headSha) {
+    .at(-1);
+  const last = previous?.head;
+  const sameBase = previous?.baseRef === pr.baseRef;
+  if (sameBase && last === pr.headSha) {
     run.log("no new commits to review");
     return undefined;
   }
@@ -28,16 +30,21 @@ export async function newChanges(
   // Since the last run, only the new commits, in files the pull request changes (so a merge
   // from the base isn't reviewed as its own); everything if history was rewritten
   const whole = await run.reviewer.diff(run.number);
-  let diff: string | undefined;
-  if (last) {
+  // A restack can leave the old head readable but no longer in the branch's history.
+  if (sameBase && last && /^[0-9a-f]{40,64}$/.test(last)) {
     const files = changedFiles(whole);
-    diff =
-      files.length === 0
-        ? ""
-        : await run.checkout.diff(last, pr.headSha, files).catch(() => undefined);
+    if (files.length === 0) {
+      return undefined;
+    }
+    try {
+      await run.checkout.git("merge-base", "--is-ancestor", last, pr.headSha);
+      const diff = await run.checkout.diff(last, pr.headSha, files);
+      return diff.trim() === "" ? undefined : { last, diff, recheck: true };
+    } catch {
+      run.log("couldn't diff from the previous review; reviewing the whole pull request");
+    }
   }
-  diff ??= whole;
-  return diff.trim() === "" ? undefined : { last, diff };
+  return whole.trim() === "" ? undefined : { diff: whole, recheck: !!last && last !== pr.headSha };
 }
 
 /**
@@ -176,6 +183,7 @@ export async function reviewNew(
       role: "reviewer",
       kind: "review",
       head: pr.headSha,
+      baseRef: pr.baseRef,
     }),
   );
   return true;
