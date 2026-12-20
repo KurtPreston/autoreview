@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { changedFiles, Checkout, commentFingerprint, diffLines, seedCheckout } from "../src/git.ts";
 import { compose, plainText, readMarker } from "../src/markers.ts";
+import { spawnGroup, stopGroup, type Execution } from "../src/processes.ts";
 import { ownPush } from "../src/trigger.ts";
 
 const DIFF = [
@@ -300,4 +301,72 @@ test("closing a checkout during in-flight isolation aborts seeding, removes its 
   assert.equal(checkout.dir, dir);
   assert.equal(checkout.isolated, false);
   assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, dir);
+});
+
+test("cancelled checks wait for stop completion and reject promptly when stop fails", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "autoreview-git-check-"));
+  const children: ReturnType<typeof spawnGroup>[] = [];
+  t.after(() => {
+    for (const child of children) {
+      stopGroup(child);
+    }
+  });
+
+  // Wait for stop() even when the child closes before stop() resolves.
+  let releaseStop!: () => void;
+  const stopGate = new Promise<void>((resolve) => {
+    releaseStop = resolve;
+  });
+  let closed = false;
+  const slowStop: Execution = {
+    launch(command) {
+      const child = spawnGroup(command.bin, command.args, { cwd: command.cwd, env: command.env });
+      children.push(child);
+      child.once("close", () => {
+        closed = true;
+      });
+      return child;
+    },
+    async stop(child) {
+      stopGroup(child);
+      await stopGate;
+    },
+  };
+  const firstAbort = new AbortController();
+  let firstSettled = false;
+  const first = new Checkout(dir, slowStop).check("sleep 30", { signal: firstAbort.signal }).then(
+    () => {
+      firstSettled = true;
+    },
+    (error) => {
+      firstSettled = true;
+      throw error;
+    },
+  );
+  firstAbort.abort(new Error("cancelled"));
+  for (let i = 0; i < 40 && !closed; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(closed, true);
+  assert.equal(firstSettled, false);
+  releaseStop();
+  await assert.rejects(first, /cancelled/);
+
+  // Reject promptly with the stop error even while the child holds stdio open.
+  const failingStop: Execution = {
+    launch(command) {
+      const child = spawnGroup(command.bin, command.args, { cwd: command.cwd, env: command.env });
+      children.push(child);
+      return child;
+    },
+    async stop() {
+      throw new Error("stop failed");
+    },
+  };
+  const secondAbort = new AbortController();
+  const started = Date.now();
+  const second = new Checkout(dir, failingStop).check("sleep 30", { signal: secondAbort.signal });
+  secondAbort.abort(new Error("cancelled"));
+  await assert.rejects(second, /stop failed/);
+  assert.ok(Date.now() - started < 2000, "check waited for stdio pipes after stop failed");
 });

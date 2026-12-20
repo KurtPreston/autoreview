@@ -12,6 +12,28 @@ import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 
+/** A command launched through an `Execution`. */
+export interface ExecutionCommand {
+  kind: "agent" | "check";
+  bin: string;
+  args: string[];
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** How a command launched through `runCommand()` ended. */
+export type CommandOutcome =
+  | { kind: "exit"; code: number | null; timedOut: boolean }
+  | { kind: "error"; error: Error };
+
+export interface RunCommandOptions {
+  command: ExecutionCommand;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+}
+
 /** Only agent and check commands use the project environment. Git stays on the host. */
 export interface Execution {
   /** Shared scratch space when the agent sees different paths than the host. */
@@ -26,13 +48,7 @@ export interface Execution {
   recoverAfterTimeout?(): Promise<boolean | void>;
   /** Distinguish a failed project check from a failed execution transport. */
   checkResult?(code: number | null, stderr: string): { code: number; stderr: string };
-  launch(command: {
-    kind: "agent" | "check";
-    bin: string;
-    args: string[];
-    cwd: string;
-    env?: NodeJS.ProcessEnv;
-  }): ReturnType<typeof spawnGroup>;
+  launch(command: ExecutionCommand): ReturnType<typeof spawnGroup>;
 }
 
 /** How long a process group has to stop after SIGTERM before it's killed. */
@@ -294,8 +310,91 @@ export class HostExecution implements Execution {
   }
 }
 
+/**
+ * Launch a command through `execution` and coordinate its stop-promise, timeout, cancellation,
+ * close-event, and single-settlement lifecycle, leaving output buffering and exit
+ * interpretation to the caller.
+ */
+export function runCommand(
+  execution: Execution,
+  options: RunCommandOptions,
+): Promise<CommandOutcome> {
+  const { command, signal, timeoutMs, onStdout, onStderr } = options;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const child = execution.launch(command);
+    if (onStdout) {
+      child.stdout.setEncoding("utf8").on("data", onStdout);
+    } else {
+      child.stdout.resume();
+    }
+    if (onStderr) {
+      child.stderr.setEncoding("utf8").on("data", onStderr);
+    } else {
+      child.stderr.resume();
+    }
+
+    // Stop a command that times out or is cancelled, settling once any in-flight stop finishes
+    // (or immediately if stop itself fails).
+    let done = false;
+    let timer: NodeJS.Timeout | undefined;
+    let stopPromise: Promise<void> | undefined;
+    let timedOut = false;
+    const finish = (settle: () => void) => {
+      if (done) {
+        return;
+      }
+      done = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      signal?.removeEventListener("abort", stop);
+      settle();
+    };
+    const stop = () => {
+      if (stopPromise) {
+        return;
+      }
+      stopPromise = stopChild(execution, child);
+      stopPromise.catch((error) => {
+        finish(() => reject(error));
+      });
+    };
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        stop();
+      }, timeoutMs);
+    }
+    signal?.addEventListener("abort", stop, { once: true });
+
+    child.on("error", (error) => {
+      finish(() => resolve({ kind: "error", error }));
+    });
+    child.on("close", (code) => {
+      const settle = () => {
+        finish(() => {
+          if (signal?.aborted) {
+            reject(signal.reason);
+          } else {
+            resolve({ kind: "exit", code, timedOut });
+          }
+        });
+      };
+      if (stopPromise) {
+        void stopPromise.then(settle, (error) => finish(() => reject(error)));
+      } else {
+        settle();
+      }
+    });
+  });
+}
+
 /** Stop a child through its execution (or `stopGroup`), returning its completion promise. */
-export function stopChild(execution: Execution, child: ChildProcess): Promise<void> {
+function stopChild(execution: Execution, child: ChildProcess): Promise<void> {
   try {
     return Promise.resolve(execution.stop ? execution.stop(child) : stopGroup(child));
   } catch (error) {

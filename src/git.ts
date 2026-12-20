@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { HostExecution, spawnGroup, stopChild, stopGroup, type Execution } from "./processes.ts";
+import { HostExecution, runCommand, spawnGroup, stopGroup, type Execution } from "./processes.ts";
 
 const exec = promisify(execFile);
 
@@ -406,92 +406,40 @@ export class Checkout {
    * passed and the tail of its output. Aborting the signal stops the command and everything it
    * started, then throws once they've stopped.
    */
-  check(
+  async check(
     command: string,
     { cwd = ".", signal }: { cwd?: string; signal?: AbortSignal } = {},
   ): Promise<{ ok: boolean; output: string }> {
-    return new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(signal.reason);
-        return;
-      }
-      const child = this.execution.launch({
+    // Keep only what the tail could show, and a character more to tell it was cut
+    let stdout = "";
+    let stderr = "";
+    const outcome = await runCommand(this.execution, {
+      command: {
         kind: "check",
         bin: "sh",
         args: ["-c", command],
         cwd: join(this.dir, cwd),
         env: this.env(),
-      });
-
-      // Keep only what the tail could show, and a character more to tell it was cut
-      let stdout = "";
-      let stderr = "";
-      child.stdout
-        .setEncoding("utf8")
-        .on("data", (chunk) => (stdout = (stdout + chunk).slice(-4001)));
-      child.stderr
-        .setEncoding("utf8")
-        .on("data", (chunk) => (stderr = (stderr + chunk).slice(-4001)));
-      let done = false;
-      const finish = (settle: () => void) => {
-        if (done) {
-          return;
-        }
-        done = true;
-        signal?.removeEventListener("abort", stop);
-        settle();
-      };
-      let stopPromise: Promise<void> | undefined;
-      const stop = () => {
-        if (stopPromise) {
-          return;
-        }
-        stopPromise = stopChild(this.execution, child);
-        stopPromise.catch((error) => {
-          finish(() => reject(error));
-        });
-      };
-      signal?.addEventListener("abort", stop, { once: true });
-
-      // Settle once the command and anything holding its output have stopped, or if stop fails
-      child.on("error", (error) => {
-        finish(() => {
-          if (this.execution.checkResult) {
-            reject(error);
-            return;
-          }
-          resolve({ ok: false, output: tail(error.message) });
-        });
-      });
-      child.on("close", (code) => {
-        const settle = () => {
-          finish(() => {
-            if (signal?.aborted) {
-              reject(signal.reason);
-              return;
-            }
-            try {
-              if (this.execution.checkResult) {
-                ({ code, stderr } = this.execution.checkResult(code, stderr));
-              }
-            } catch (error) {
-              reject(error);
-              return;
-            }
-            const output = tail(stdout + stderr);
-            resolve({
-              ok: code === 0,
-              output: code === 0 || output ? output : `Command failed: ${command}`,
-            });
-          });
-        };
-        if (stopPromise) {
-          void stopPromise.then(settle, (error) => finish(() => reject(error)));
-        } else {
-          settle();
-        }
-      });
+      },
+      signal,
+      onStdout: (chunk) => (stdout = (stdout + chunk).slice(-4001)),
+      onStderr: (chunk) => (stderr = (stderr + chunk).slice(-4001)),
     });
+    if (outcome.kind === "error") {
+      if (this.execution.checkResult) {
+        throw outcome.error;
+      }
+      return { ok: false, output: tail(outcome.error.message) };
+    }
+    let { code } = outcome;
+    if (this.execution.checkResult) {
+      ({ code, stderr } = this.execution.checkResult(code, stderr));
+    }
+    const output = tail(stdout + stderr);
+    return {
+      ok: code === 0,
+      output: code === 0 || output ? output : `Command failed: ${command}`,
+    };
   }
 }
 

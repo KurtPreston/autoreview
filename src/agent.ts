@@ -3,7 +3,7 @@ import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
 import type { RoleConfig } from "./config.ts";
-import { HostExecution, stopChild, type Execution } from "./processes.ts";
+import { HostExecution, runCommand, type Execution } from "./processes.ts";
 import { extractJson, SchemaError, type Validator } from "./schemas.ts";
 
 /** Which tools an agent may use, in the Copilot CLI's permission syntax. */
@@ -225,88 +225,37 @@ function retryTask(answer: string, problem: string): string {
 }
 
 /** Run the CLI, returning its output, or throwing on failure, timeout or cancellation. */
-function run(bin: string, args: string[], call: AgentCall<unknown>): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const { signal } = call;
-    if (signal?.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    const execution = call.execution ?? new HostExecution();
-    const child = execution.launch({
+async function run(bin: string, args: string[], call: AgentCall<unknown>): Promise<string> {
+  const execution = call.execution ?? new HostExecution();
+  let stdout = "";
+  let stderr = "";
+  const outcome = await runCommand(execution, {
+    command: {
       kind: "agent",
       bin,
       args,
       cwd: call.cwd,
       env: agentEnv(call.env),
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => (stdout += chunk));
-    child.stderr.on("data", (chunk: Buffer) => (stderr += chunk));
-
-    // Stop a run that takes too long or is cancelled, with the commands it started, forcefully
-    // if they ignore the request
-    let done = false;
-    const finish = (settle: () => void) => {
-      if (done) {
-        return;
-      }
-      done = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", stop);
-      settle();
-    };
-    let stopPromise: Promise<void> | undefined;
-    let timedOut = false;
-    const stop = () => {
-      if (stopPromise) {
-        return;
-      }
-      stopPromise = stopChild(execution, child);
-      stopPromise.catch((error) => {
-        finish(() => reject(error));
-      });
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, call.timeoutMs);
-    signal?.addEventListener("abort", stop, { once: true });
-
-    // Settle on exit, after any in-flight stop finishes (or immediately if stop fails)
-    child.on("error", (error) => {
-      finish(() => reject(new AgentError(`${call.name}: can't run ${bin}: ${error.message}`)));
-    });
-    child.on("close", (code) => {
-      const settle = () => {
-        finish(() => {
-          if (signal?.aborted) {
-            reject(signal.reason);
-          } else if (timedOut) {
-            reject(
-              new AgentTimeoutError(
-                `${call.name}: timed out after ${Math.round(call.timeoutMs / 1000)}s`,
-              ),
-            );
-          } else if (code !== 0) {
-            reject(
-              new AgentError(
-                `${call.name}: ${bin} exited ${code}: ${(stderr || stdout).trim().slice(-2000)}`,
-              ),
-            );
-          } else {
-            resolve(stdout);
-          }
-        });
-      };
-      if (stopPromise) {
-        void stopPromise.then(settle, (error) => finish(() => reject(error)));
-      } else {
-        settle();
-      }
-    });
+    },
+    signal: call.signal,
+    timeoutMs: call.timeoutMs,
+    onStdout: (chunk) => (stdout += chunk),
+    onStderr: (chunk) => (stderr += chunk),
   });
+  if (outcome.kind === "error") {
+    throw new AgentError(`${call.name}: can't run ${bin}: ${outcome.error.message}`);
+  }
+  if (outcome.timedOut) {
+    throw new AgentTimeoutError(
+      `${call.name}: timed out after ${Math.round(call.timeoutMs / 1000)}s`,
+    );
+  }
+  if (outcome.code !== 0) {
+    throw new AgentError(
+      `${call.name}: ${bin} exited ${outcome.code}: ${(stderr || stdout).trim().slice(-2000)}`,
+    );
+  }
+  return stdout;
 }
 
 /** Tokens the loop posts and pushes with, which agents must not hold. */
