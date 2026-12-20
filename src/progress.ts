@@ -12,8 +12,8 @@ export class Progress {
   #sha: string;
   /** How the run ended, once it has. */
   #ending: CommitStatus | undefined;
-  /** Writes not yet answered, which could land after a later one. */
-  readonly #inFlight = new Set<Promise<unknown>>();
+  /** Pending writes not yet answered per commit, which could land after a terminal status. */
+  readonly #inFlight = new Map<string, Set<Promise<void>>>();
 
   constructor(options: {
     forge: Forge;
@@ -58,14 +58,8 @@ export class Progress {
             description: `Superseded by ${sha.slice(0, 7)}`,
           })
         : undefined;
-    const pending = this.#write(sha, { state: "pending", description });
-    const writes = Promise.all([superseded, pending]);
-    this.#inFlight.add(writes);
-    try {
-      await writes;
-    } finally {
-      this.#inFlight.delete(writes);
-    }
+    const pending = this.#writePending(sha, description);
+    await Promise.all([superseded, pending]);
   }
 
   /**
@@ -90,13 +84,31 @@ export class Progress {
 
   /** Keep the terminal write and any retry on the same commit, even if a later push lands. */
   async #finish(sha: string, status: CommitStatus): Promise<void> {
-    const earlier = [...this.#inFlight];
+    const earlier = [...(this.#inFlight.get(sha) ?? [])];
     await this.#write(sha, status);
 
     // An earlier write answered after this one could have replaced it, so set the ending again
     if (earlier.length > 0) {
       await Promise.all(earlier);
       await this.#write(sha, status);
+    }
+  }
+
+  async #writePending(sha: string, description: string): Promise<void> {
+    const write = this.#write(sha, { state: "pending", description });
+    let pending = this.#inFlight.get(sha);
+    if (!pending) {
+      pending = new Set();
+      this.#inFlight.set(sha, pending);
+    }
+    pending.add(write);
+    try {
+      await write;
+    } finally {
+      pending.delete(write);
+      if (pending.size === 0) {
+        this.#inFlight.delete(sha);
+      }
     }
   }
 

@@ -117,6 +117,53 @@ test("a delayed update on the same commit can't outlast its supersession", async
   assert.equal(store.statuses?.[next].description, "Stopped");
 });
 
+test("a stalled supersession on the previous head doesn't block cancellation on the new head", async () => {
+  const { store } = setup({});
+  const forge = new MemoryForge(store, "reviewer-bot");
+  const first = store.pr.headSha;
+  const next = "abc123456";
+  const progress = new Progress({ forge, sha: first, log: () => {} });
+  const writes: string[] = [];
+  store.onWrite = (_, action, detail) => writes.push(`${action} ${detail}`);
+
+  let releaseSupersession = () => {};
+  const stalledSupersession = new Promise<void>((resolve) => (releaseSupersession = resolve));
+  let releasePending = () => {};
+  const delayedPending = new Promise<void>((resolve) => (releasePending = resolve));
+  const setStatus = forge.setStatus.bind(forge);
+  forge.setStatus = async (sha, status) => {
+    if (sha === first && status.description.startsWith("Superseded by ")) {
+      await stalledSupersession;
+    } else if (sha === next && status.state === "pending") {
+      await delayedPending;
+    }
+    await setStatus(sha, status);
+  };
+
+  const pushed = progress.working("Pushed fix", next);
+  const stopped = progress.failed("Stopped");
+  assert.equal(store.statuses?.[next].state, "error");
+
+  // Release the new head's pending write while the previous head's supersession stays open.
+  releasePending();
+  await stopped;
+  assert.ok(!(first in (store.statuses ?? {})));
+  assert.equal(store.statuses?.[next].state, "error");
+  assert.equal(store.statuses?.[next].description, "Stopped");
+  assert.deepEqual(writes, [
+    `status ${next.slice(0, 7)} error: Stopped`,
+    `status ${next.slice(0, 7)} pending: Pushed fix`,
+    `status ${next.slice(0, 7)} error: Stopped`,
+  ]);
+
+  releaseSupersession();
+  await pushed;
+  assert.equal(store.statuses?.[first].state, "success");
+  assert.equal(store.statuses?.[first].description, "Superseded by abc1234");
+  assert.equal(store.statuses?.[next].state, "error");
+  assert.equal(store.statuses?.[next].description, "Stopped");
+});
+
 test("replies, deferrals and empty fixes are immediate and need no pushes", async (t) => {
   const pushes = t.mock.method(Checkout.prototype, "push");
   const { store, run } = setup({
