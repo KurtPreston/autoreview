@@ -17,7 +17,7 @@ Agents and checks run on the host by default. If your project needs its own tool
 
 ## How it works
 
-A deterministic loop (`src/loop.ts`) does all the git and forge work, through a `Forge` interface (`src/forge.ts`) with GitHub and Gitea implementations. Each agent call is one `copilot -p` run that answers with a JSON verdict, which is checked against a schema (`src/schemas.ts`) and retried once if invalid. Within a run, each role reuses one CLI session across turns and retries so it keeps its context. Agents never post, push or resolve anything themselves.
+A deterministic loop (`src/loop.ts`) does all the git and forge work, through a `Forge` interface (`src/forge.ts`) with GitHub and Gitea implementations. Each agent call is one `copilot -p` run that answers with a JSON verdict, which is checked against a schema (`src/schemas.ts`) and retried once if invalid. Within a run, each role reuses its CLI session across turns and retries unless a call times out. Agents never post, push or resolve anything themselves.
 
 The [reviewer](prompts/review.md) looks beyond the diff for existing helpers, simpler rules and alternative designs. A [finding](prompts/common.md) needs a realistic failure, an unmet requirement or a concrete maintenance cost, such as having to update the same rule in two places. A design alternative worth discussing but not clearly better belongs in the review summary, where it won't trigger a fix.
 
@@ -30,6 +30,8 @@ Each step runs only when its role's label is on.
 3. **Fix.** For each open thread, whoever opened it, the fixer answers `fix`, `reply` or `defer`. When it agrees with another bot or person but the fix would materially change the pull request's structure or behaviour, it defers, and mentions the person who commented (never a bot). A fix or reply that rests on a judgement call carries a `decision`: what was chosen, and the main alternative. A fix must pass the root config's `checks`, and those of the [folder configs](#folder-configs) over the files it changes. It gets one retry with the failure in hand; if it still fails, it is dropped and the thread deferred, with the output.
 
    Before starting the next thread, autoreview commits each passing fix with the branch name as a prefix, pushes it without force, moves the pending status to it, then posts the reply citing that commit. Replies and deferrals that change no code go straight to the thread.
+
+   Each call, including a retry, gets its own timer. If the fixer times out on a thread, autoreview discards the unfinished changes, defers that thread to you and continues in a fresh fixer session. Earlier pushes stand. Reply in the thread to ask the fixer to try again on the next run.
 
 4. **Verify.** Once the fixer finishes the round, the reviewer sees all its changes together and gives every answered thread a verdict: `resolved` (the thread is resolved, unless a person opened it, who resolves it themselves), `follow-up` (back to the fixer) or `defer`. It may raise new findings, but only on lines that round changed.
 5. Rounds repeat up to `maxRounds`. A thread whose agents still disagree after `maxExchanges` answers is deferred in blocking mode. In best-effort mode the reviewer decides it instead: it accepts the fixer's answer as a decision, or rules its own way, and the fixer carries out the ruling. A ruling that is still disputed is deferred, and so is anything open at the round cap, in either mode.
@@ -60,7 +62,7 @@ A push and its reply are separate operations. If a run stops between them, the f
 - intent or outside constraints that neither the pull request's description, a plan it links to, nor the repository's documents reveal;
 - anything destructive or irreversible: deleting data, dropping a feature, or rewriting history;
 - visual judgement, while `visual` is false;
-- a fix that still fails the checks after its retry.
+- a fix that times out or still fails the checks after its retry.
 
 For everything else, such as trade-offs, design choices within the pull request's scope, or interface and format changes a fix needs, the fixer picks the most conservative reasonable fix, commits it, and flags it as a decision. The summary lists decisions under "Decided for you, to review", with the file and line, what was chosen, and the alternative. The `author-review` label (`decisionLabel`) means "look at these when you review", not "blocked". A decision stays listed until a person replies in its thread.
 
@@ -156,7 +158,7 @@ PATH="$PWD/node_modules/.bin:$PATH" ./src/autoreview.ts run --repo path/to/repo 
 
 Look for `dev container ready` before the first agent call. If startup fails, check `docker info`, the setup command in the log, and whether setup changed tracked files or created unignored files. Setup has 15 minutes. The host stages the Linux Copilot executable with `npm` and `tar`; the image doesn't need Node for autoreview.
 
-The container sees a disposable checkout with Git history but no authenticated remote. The host commits, pushes and posts. Only agent calls receive the Copilot token, not setup or the checks run by the loop. The container and scratch checkout are removed after the run.
+The container sees a disposable checkout with Git history but no authenticated remote. The host commits, pushes and posts. Only agent calls receive the Copilot token, not setup or the checks run by the loop. If a fixer times out on a thread, autoreview restarts the container to stop leftover processes before discarding edits. This also stops background services started by lifecycle commands, which aren't rerun. The container and scratch checkout are removed after the run.
 
 ## Configuration
 
@@ -176,7 +178,7 @@ The container sees a disposable checkout with Git history but no authenticated r
 | `reviewLabel`, `fixLabel` | `autoreview`, `autofix`                                 | The labels that run the reviewer and the fixer                                                                                                                                                                                                                                                |
 | `deferLabel`              | `needs-author`                                          | The label marking threads left to you                                                                                                                                                                                                                                                         |
 | `decisionLabel`           | `author-review`                                         | The label marking decisions the agents made for you to look over. It doesn't block anything                                                                                                                                                                                                   |
-| `agentTimeoutMinutes`     | `20`                                                    | How long one agent call may run                                                                                                                                                                                                                                                               |
+| `agentTimeoutMinutes`     | `30`                                                    | Minutes per agent call, separate from the workflow's overall job limit (120 minutes in the templates)                                                                                                                                                                                         |
 | `dispatch`                | `[]`                                                    | Workflow files, such as `["checks.yml"]`, to start on the branch after a run pushes fixes. Pushes made with a workflow's own token start no workflows, so list the checks that should see the fixes. Each needs a `workflow_dispatch` trigger                                                 |
 
 The config is read from the pull request's head, so a pull request can change its own checks.

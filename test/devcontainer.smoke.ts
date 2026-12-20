@@ -16,14 +16,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Checkout } from "../src/git.ts";
-import { AgentTimeoutError } from "../src/agent.ts";
 import { copilotAgents } from "../src/agents.ts";
 import { DEFAULTS, parseConfig } from "../src/config.ts";
-import { deliberate } from "../src/loop.ts";
+import { deliberate, status } from "../src/loop.ts";
 import { readMarker } from "../src/markers.ts";
 import { followCheckout, MemoryForge } from "../src/memory.ts";
 import { projectWorkspace } from "../src/workspace.ts";
-import { finding, git, key, setup, verdict } from "./harness.ts";
+import { finding, git, key, seedFinding, setup, verdict } from "./harness.ts";
 
 const image = "node:22-bookworm";
 const options = { log: console.log, usesToken: () => false };
@@ -359,7 +358,10 @@ for (const push of [true, false]) {
 }
 
 test("timeout recovery stops the guest fixer and leaves the next call usable", async (t) => {
-  const { checkout, container } = await fixture(t, { image });
+  const { checkout, container, store } = await fixture(t, { image });
+  store.pr.labels = ["autofix"];
+  seedFinding(store);
+  store.threads.push({ ...structuredClone(store.threads[0]), id: "3", line: 3, key: "a.ts:+3" });
   await container.start(checkout, options);
   const script = join(container.tasks.host, "steps.json");
   const answer = { action: "reply", body: "OK" };
@@ -370,19 +372,29 @@ test("timeout recovery stops the guest fixer and leaves the next call usable", a
       { stdout: JSON.stringify(answer) },
     ]),
   );
-  const agents = copilotAgents({
+  const config = { ...DEFAULTS, agentTimeoutMinutes: 3 / 60 };
+  const usage = {};
+  const agents = copilotAgents({ checkout, config, usage });
+  const result = await deliberate({
+    number: 7,
     checkout,
-    config: { ...DEFAULTS, agentTimeoutMinutes: 3 / 60 },
-    usage: {},
+    config,
+    usage,
+    agents,
+    reviewer: new MemoryForge(store, "reviewer"),
+    fixer: new MemoryForge(store, "fixer"),
+    push: false,
+    heavy: false,
+    force: false,
+    log: console.log,
   });
 
-  await assert.rejects(agents.fix("slow fix"), AgentTimeoutError);
-  assert.ok(existsSync(join(checkout.dir, "partial")));
-  await container.recoverAfterTimeout();
+  assert.equal(result.deferred, 1);
+  assert.deepEqual(store.threads.map(status), ["deferred", "verify"]);
+  assert.equal(await checkout.dirty(), false);
   const processes = await checkout.check("ps -eo args");
   assert.ok(processes.ok);
   assert.doesNotMatch(processes.output, /fixture-tool\.ts/);
-  assert.deepEqual(await agents.fix("next thread"), answer);
 });
 
 test("only agents get the dedicated token and can read their task files", async (t) => {

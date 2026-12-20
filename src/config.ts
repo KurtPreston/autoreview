@@ -73,7 +73,7 @@ export const DEFAULTS: Config = {
   fixLabel: "autofix",
   deferLabel: "needs-author",
   decisionLabel: "author-review",
-  agentTimeoutMinutes: 20,
+  agentTimeoutMinutes: 30,
   dispatch: [],
 };
 

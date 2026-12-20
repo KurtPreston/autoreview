@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { AgentTimeoutError } from "../src/agent.ts";
 import { Checkout } from "../src/git.ts";
 import { status } from "../src/loop.ts";
 import { readMarker } from "../src/markers.ts";
@@ -186,6 +187,64 @@ test("replies, deferrals and empty fixes are immediate and need no pushes", asyn
   assert.equal(outcome.deferred, 1);
   assert.deepEqual(outcome.commits, []);
   assert.equal(pushes.mock.callCount(), 0);
+});
+
+test("a timeout defers only that thread and keeps partial edits out of the next push", async () => {
+  const { store, origin, run } = setup({
+    review: [{ ...review, findings: [...review.findings, { ...finding, line: 3 }] }],
+    fix: [
+      guard,
+      (dir) => {
+        writeFileSync(join(dir, "a.ts"), "partial");
+        writeFileSync(join(dir, "unfinished"), "partial");
+        throw new AgentTimeoutError("fixer: timed out after 1800s");
+      },
+      (dir) => {
+        assert.equal(status(store.threads[1]), "deferred");
+        assert.equal(git(dir, "status", "--porcelain"), "");
+        assert.match(git(dir, "show", "HEAD:a.ts"), /Math\.min/);
+        writeFileSync(join(dir, "README.md"), "Updated.\n");
+        return { action: "fix", body: "Updated.", commit: "Update docs" };
+      },
+    ],
+    verify: [
+      (keys) => {
+        assert.deepEqual(keys, [key, "a.ts:+3"]);
+        return verdict("resolved")(keys);
+      },
+    ],
+  });
+  const outcome = await run();
+  assert.match(store.threads[1].comments[1].body, /timed out after 30 minutes/);
+  assert.equal(outcome.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.deepEqual(outcome.commits, [
+    git(origin, "rev-parse", "ferns^"),
+    git(origin, "rev-parse", "ferns"),
+  ]);
+});
+
+test("a timeout retrying failed checks discards the original fix too", async () => {
+  const { store, run, work } = setup(
+    {
+      review: [review],
+      fix: [
+        guard,
+        (_, task) => {
+          assert.match(task, /Your fix failed the checks/);
+          throw new AgentTimeoutError("fixer: timed out after 60s");
+        },
+        reply,
+      ],
+      verify: [verdict("resolved")],
+    },
+    { config: { checks: ["false"], agentTimeoutMinutes: 1 } },
+  );
+  const outcome = await run();
+  assert.deepEqual(outcome.commits, []);
+  assert.deepEqual(store.threads.map(status), ["deferred", "resolved"]);
+  assert.match(store.threads[0].comments[1].body, /timed out after 1 minute\./);
+  assert.equal(git(work, "status", "--porcelain"), "");
 });
 
 test("a later fixer failure leaves the first fix published and ready for verification on rerun", async () => {

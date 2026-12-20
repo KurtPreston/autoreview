@@ -1,6 +1,7 @@
 /** The fixer's round: answering threads, checking and committing fixes. */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { AgentTimeoutError } from "./agent.ts";
 import { CONFIG_FILE, type FolderConfig } from "./config.ts";
 import type { PullRequest, Thread } from "./forge.ts";
 import { commentFingerprint, type FixedComment } from "./git.ts";
@@ -53,11 +54,33 @@ export async function fixRound(
       thread: describe(thread),
       excerpt: await run.checkout.excerpt(thread.path, thread.line),
     });
-    let answer = await run.agents.fix(task, deny);
-    if (answer.action === "fix") {
-      answer = await checked(run, { answer, deny });
-    } else {
+    let answer: Answer;
+    try {
+      answer = await run.agents.fix(task, deny);
+      if (answer.action === "fix") {
+        answer = await checked(run, { answer, deny });
+      } else {
+        await run.checkout.discard();
+      }
+    } catch (error) {
+      if (!(error instanceof AgentTimeoutError)) {
+        throw error;
+      }
+
+      // A timeout on the initial call or a retry must not leak edits into the next commit.
+      run.log(`${position}: ${error.message}; discarding changes`);
+      await run.checkout.execution.recoverAfterTimeout?.();
       await run.checkout.discard();
+      if (await run.checkout.dirty()) {
+        throw new Error(`checkout still dirty after ${position} timed out`, { cause: error });
+      }
+      const minutes = run.config.agentTimeoutMinutes;
+      await notice(
+        run,
+        thread,
+        `The fixer timed out after ${minutes} ${minutes === 1 ? "minute" : "minutes"}. I discarded its unfinished changes and left this thread for you. Reply here to ask the fixer to try again.`,
+      );
+      continue;
     }
 
     // Only cite a commit after its push succeeds. Dry runs keep both sides local.
