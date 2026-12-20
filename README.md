@@ -76,7 +76,9 @@ A run that deliberated ends with a summary comment whose hidden marker records t
 
 While a run works, the `autoreview/deliberation` status follows each push. The status and log show steps such as `Round 1: fixing thread 3 of 10`, `Round 1: pushed fix for thread 3 of 10` and `Round 1: verifying answers`. The numbers count threads that need answers, not commits. The log also notes when each agent call starts and ends, and every 30 seconds while one is still working.
 
-The status stays pending until the run ends, then shows success with the run's counts, or error when the run fails or the job is cancelled or times out. On GitHub it links to the run. Setting it needs the workflow's `statuses: write` permission; without that, the run logs a note and carries on. A branch rule can require the status, but only pull requests with a label get one.
+Only the current head stays pending. After each successful push, autoreview marks the previous head (including the original pull request head) as successful with `Superseded by abc1234`, naming the next commit. This means the run moved on, not that the review passed. The last commit gets the run's result: success with counts, or error if the run fails, is cancelled or times out.
+
+On GitHub the status links to the run. Setting it needs the workflow's `statuses: write` permission; without that, the run logs a note and carries on. A branch rule can require the status, but only labelled pull requests get one. If a superseded commit becomes a branch head again, its success can satisfy that rule until a new run updates it.
 
 Autoreview starts the workflows in `dispatch` once at the end of a run that pushed fixes, not after each thread. A run interrupted before dispatch may leave its pushes without those checks. Workflows the host triggers directly on push follow the repository's own rules.
 

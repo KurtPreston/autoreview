@@ -695,6 +695,7 @@ test("the commit status is pending while working, follows pushed fixes, and ends
     `${first} pending: Reviewing`,
     `${first} pending: Round 1: 1 open thread`,
     `${first} pending: Round 1: fixing thread 1 of 1`,
+    `${first} success: Superseded by ${pushed}`,
     `${pushed} pending: Round 1: pushed fix for thread 1 of 1`,
     `${pushed} pending: Round 1: verifying answers`,
     `${pushed} success: Done: 1 resolved, 0 for the author`,
@@ -825,6 +826,7 @@ test("a push that lands after a run is cancelled gets the stopped status too", a
   const pushed = git(cancelled.origin, "rev-parse", "ferns");
   assert.notEqual(pushed, cancelled.store.pr.headSha);
   const status = cancelled.store.statuses?.[pushed];
+  assert.deepEqual(cancelled.store.statuses?.[cancelled.store.pr.headSha], status);
   assert.deepEqual(
     [status?.state, status?.description],
     ["error", "Stopped: cancelled by SIGTERM"],

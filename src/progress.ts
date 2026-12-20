@@ -11,9 +11,9 @@ export class Progress {
   readonly #log: (message: string) => void;
   #sha: string;
   /** How the run ended, once it has. */
-  #ending: { state: CommitStatus["state"]; description: string } | undefined;
+  #ending: CommitStatus | undefined;
   /** Writes not yet answered, which could land after a later one. */
-  readonly #inFlight = new Set<Promise<void>>();
+  readonly #inFlight = new Set<Promise<unknown>>();
 
   constructor(options: {
     forge: Forge;
@@ -40,15 +40,31 @@ export class Progress {
    * The run is still going; with a sha, the pull request has moved to that commit. A push that
    * lands after the run ended, as when it was cancelled mid-push, gets the ending instead.
    */
-  async working(description: string, sha?: string): Promise<void> {
-    const moved = sha !== undefined && sha !== this.#sha;
-    if (sha) {
-      this.#sha = sha;
+  async working(description: string, sha = this.#sha): Promise<void> {
+    // Move before either write so cancellation always targets the new head.
+    const previous = this.#sha;
+    this.#sha = sha;
+    if (this.#ending) {
+      if (sha !== previous) {
+        await this.#write(sha, this.#ending);
+      }
+      return;
     }
-    if (!this.#ending) {
-      await this.#set("pending", description);
-    } else if (moved) {
-      await this.#set(this.#ending.state, this.#ending.description);
+
+    const superseded =
+      sha !== previous
+        ? this.#finish(previous, {
+            state: "success",
+            description: `Superseded by ${sha.slice(0, 7)}`,
+          })
+        : undefined;
+    const pending = this.#write(sha, { state: "pending", description });
+    const writes = Promise.all([superseded, pending]);
+    this.#inFlight.add(writes);
+    try {
+      await writes;
+    } finally {
+      this.#inFlight.delete(writes);
     }
   }
 
@@ -69,33 +85,24 @@ export class Progress {
       return;
     }
     this.#ending = { state, description };
+    await this.#finish(this.#sha, this.#ending);
+  }
+
+  /** Keep the terminal write and any retry on the same commit, even if a later push lands. */
+  async #finish(sha: string, status: CommitStatus): Promise<void> {
     const earlier = [...this.#inFlight];
-    await this.#set(state, description);
+    await this.#write(sha, status);
 
     // An earlier write answered after this one could have replaced it, so set the ending again
     if (earlier.length > 0) {
       await Promise.all(earlier);
-      await this.#set(state, description);
+      await this.#write(sha, status);
     }
   }
 
-  async #set(state: CommitStatus["state"], description: string): Promise<void> {
-    const write = this.#write(state, description);
-    this.#inFlight.add(write);
+  async #write(sha: string, status: CommitStatus): Promise<void> {
     try {
-      await write;
-    } finally {
-      this.#inFlight.delete(write);
-    }
-  }
-
-  async #write(state: CommitStatus["state"], description: string): Promise<void> {
-    try {
-      await this.#forge.setStatus(this.#sha, {
-        state,
-        description,
-        url: this.#url,
-      });
+      await this.#forge.setStatus(sha, { ...status, url: this.#url });
     } catch (error) {
       this.#log(`couldn't set the commit status: ${(error as Error).message}`);
     }
