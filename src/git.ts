@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { HostExecution, stopGroup, type Execution } from "./processes.ts";
+import { HostExecution, stopChild, type Execution } from "./processes.ts";
 
 const exec = promisify(execFile);
 
@@ -275,38 +275,64 @@ export class Checkout {
       child.stderr
         .setEncoding("utf8")
         .on("data", (chunk) => (stderr = (stderr + chunk).slice(-4001)));
-      const stop = () => (this.execution.stop ? this.execution.stop(child) : stopGroup(child));
-      signal?.addEventListener("abort", stop, { once: true });
-      const settled = () => signal?.removeEventListener("abort", stop);
-
-      // Settle once the command and anything holding its output have stopped
-      child.on("error", (error) => {
-        settled();
-        if (this.execution.checkResult) {
-          reject(error);
+      let done = false;
+      const finish = (settle: () => void) => {
+        if (done) {
           return;
         }
-        resolve({ ok: false, output: tail(error.message) });
+        done = true;
+        signal?.removeEventListener("abort", stop);
+        settle();
+      };
+      let stopPromise: Promise<void> | undefined;
+      const stop = () => {
+        if (stopPromise) {
+          return;
+        }
+        stopPromise = stopChild(this.execution, child);
+        stopPromise.catch((error) => {
+          finish(() => reject(error));
+        });
+      };
+      signal?.addEventListener("abort", stop, { once: true });
+
+      // Settle once the command and anything holding its output have stopped, or if stop fails
+      child.on("error", (error) => {
+        finish(() => {
+          if (this.execution.checkResult) {
+            reject(error);
+            return;
+          }
+          resolve({ ok: false, output: tail(error.message) });
+        });
       });
       child.on("close", (code) => {
-        settled();
-        if (signal?.aborted) {
-          reject(signal.reason);
-          return;
+        const settle = () => {
+          finish(() => {
+            if (signal?.aborted) {
+              reject(signal.reason);
+              return;
+            }
+            try {
+              if (this.execution.checkResult) {
+                ({ code, stderr } = this.execution.checkResult(code, stderr));
+              }
+            } catch (error) {
+              reject(error);
+              return;
+            }
+            const output = tail(stdout + stderr);
+            resolve({
+              ok: code === 0,
+              output: code === 0 || output ? output : `Command failed: ${command}`,
+            });
+          });
+        };
+        if (stopPromise) {
+          void stopPromise.then(settle, (error) => finish(() => reject(error)));
+        } else {
+          settle();
         }
-        try {
-          if (this.execution.checkResult) {
-            ({ code, stderr } = this.execution.checkResult(code, stderr));
-          }
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        const output = tail(stdout + stderr);
-        resolve({
-          ok: code === 0,
-          output: code === 0 || output ? output : `Command failed: ${command}`,
-        });
       });
     });
   }

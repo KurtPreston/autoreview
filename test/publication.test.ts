@@ -598,6 +598,103 @@ test("a descendant snapshot failure during timeout recovery stops the run withou
   assert.equal(git(origin, "rev-parse", "ferns"), store.pr.headSha);
 });
 
+test("when a detached child holds stdio open and stop recovery fails, deliberate rejects without hanging or deferring", async (t) => {
+  const previousBin = process.env.AUTOREVIEW_COPILOT;
+  const previousScript = process.env.FAKE_COPILOT;
+  const fakeDir = mkdtempSync(join(tmpdir(), "autoreview-stop-deadline-"));
+  const script = join(fakeDir, "steps.json");
+  const pidFile = join(fakeDir, "detached.pid");
+  process.env.AUTOREVIEW_COPILOT = FAKE;
+  process.env.FAKE_COPILOT = script;
+  t.after(() => {
+    if (previousBin === undefined) {
+      delete process.env.AUTOREVIEW_COPILOT;
+    } else {
+      process.env.AUTOREVIEW_COPILOT = previousBin;
+    }
+    if (previousScript === undefined) {
+      delete process.env.FAKE_COPILOT;
+    } else {
+      process.env.FAKE_COPILOT = previousScript;
+    }
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited
+        }
+      }
+    }
+  });
+
+  writeFileSync(
+    script,
+    JSON.stringify([
+      { stdout: JSON.stringify(review) },
+      {
+        sleepMs: 60_000,
+        write: { partial: "unfinished" },
+        detachedWrite: {
+          delayMs: 60_000,
+          files: { "leaked.txt": "written after timeout\n" },
+          pidFile,
+          inheritStdio: true,
+        },
+      },
+      {
+        write: { "README.md": "Growth is capped at 100.\n" },
+        stdout: JSON.stringify({
+          action: "fix",
+          body: "Documented it.",
+          commit: "Document the limit",
+        }),
+      },
+    ]),
+  );
+
+  const { store, origin, work } = setup({});
+  const checkout = new Checkout(
+    work,
+    new HostExecution({
+      containment: "none",
+      recoverTimeoutMs: 200,
+      listProcesses: async () => [
+        { pid: 99_999_999, ppid: 1, pgid: 99_999_999, start: "1", zombie: false, tagged: true },
+      ],
+    }),
+  );
+  t.after(() => checkout.close());
+  const config = { ...DEFAULTS, checks: ["true"], agentTimeoutMinutes: 1 / 60 };
+  const usage = {};
+  const started = Date.now();
+  await assert.rejects(
+    deliberate({
+      number: 7,
+      config,
+      checkout,
+      reviewer: new MemoryForge(store, "reviewer-bot"),
+      fixer: new MemoryForge(store, "fixer-bot"),
+      agents: copilotAgents({ config, checkout, usage }),
+      usage,
+      push: true,
+      heavy: false,
+      force: false,
+      log: () => {},
+    }),
+    /timed-out host processes did not stop: 99999999/,
+  );
+
+  assert.ok(Date.now() - started < 5000, "deliberate hung waiting for inherited pipes to close");
+  assert.equal(existsSync(pidFile), true, "detached child never started");
+  process.kill(Number(readFileSync(pidFile, "utf8").trim()), 0);
+  assert.deepEqual(store.threads.map(status), ["fix", "fix"]);
+  assert.equal(store.threads[0].comments.length, 1);
+  assert.equal(store.threads[1].comments.length, 1);
+  assert.equal(git(origin, "rev-parse", "ferns"), store.pr.headSha);
+});
+
 test("a later fixer failure leaves the first fix published and ready for verification on rerun", async () => {
   const { store, origin, work, calls, run } = setup({
     review: [review],

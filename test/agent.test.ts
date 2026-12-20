@@ -354,15 +354,103 @@ test("a transient failure snapshotting descendants still stops the CLI and fails
   });
 
   const started = Date.now();
-  await assert.rejects(agents.fix("slow clear-env"), AgentTimeoutError);
-  assert.ok(Date.now() - started < 5000, "the CLI was not stopped after snapshot failure");
-  await assert.rejects(execution.recoverAfterTimeout(), (error: unknown) => {
+  const isSnapshotFailure = (error: unknown) => {
     assert.ok(error instanceof Error);
     assert.match(error.message, /transient process scan failure/);
     assert.equal(error.cause, failure);
     return true;
-  });
+  };
+  await assert.rejects(agents.fix("slow clear-env"), isSnapshotFailure);
+  assert.ok(Date.now() - started < 5000, "the CLI was not stopped after snapshot failure");
+  await assert.rejects(execution.recoverAfterTimeout(), isSnapshotFailure);
   assert.ok(scans >= 2, "subsequent recovery scan should still run");
+});
+
+test("stop failures reject promptly without waiting for inherited stdio pipes to close", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-stop-fail-"));
+  const pidFiles: string[] = [];
+  t.after(async () => {
+    for (const file of pidFiles) {
+      if (!existsSync(file)) {
+        continue;
+      }
+      const pid = Number((await readFile(file, "utf8")).trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already stopped
+        }
+      }
+    }
+  });
+
+  // Uncontained path: detached child keeps stdout/stderr open for 60s while recovery misses its deadline
+  const uncontainedPid = join(dir, "uncontained.pid");
+  pidFiles.push(uncontainedPid);
+  await fake([
+    {
+      sleepMs: 60_000,
+      detachedWrite: {
+        delayMs: 60_000,
+        files: { [join(dir, "uncontained.txt")]: "leaked\n" },
+        pidFile: uncontainedPid,
+        inheritStdio: true,
+      },
+    },
+  ]);
+  const uncontained = new HostExecution({
+    containment: "none",
+    recoverTimeoutMs: 200,
+    listProcesses: async () => [
+      { pid: 99_999_999, ppid: 1, pgid: 99_999_999, start: "1", zombie: false, tagged: true },
+    ],
+  });
+  const uncontainedAgents = copilotAgents({
+    config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+    checkout: new Checkout(dir, uncontained),
+    usage: {},
+  });
+  let started = Date.now();
+  await assert.rejects(
+    uncontainedAgents.fix("unbounded uncontained"),
+    /timed-out host processes did not stop: 99999999/,
+  );
+  assert.ok(Date.now() - started < 5000, "runner waited indefinitely for inherited pipes");
+  assert.equal(existsSync(uncontainedPid), true, "detached child never started");
+  process.kill(Number((await readFile(uncontainedPid, "utf8")).trim()), 0);
+
+  // Contained path: systemd scope cleanup fails while a detached child still holds stdio open
+  if (new HostExecution().contained) {
+    const containedPid = join(dir, "contained.pid");
+    pidFiles.push(containedPid);
+    await fake([
+      {
+        sleepMs: 60_000,
+        detachedWrite: {
+          delayMs: 60_000,
+          files: { [join(dir, "contained.txt")]: "leaked\n" },
+          pidFile: containedPid,
+          inheritStdio: true,
+        },
+      },
+    ]);
+    const contained = new HostExecution({
+      stopUnit: async () => {
+        throw new Error("systemctl kill failed");
+      },
+    });
+    const containedAgents = copilotAgents({
+      config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+      checkout: new Checkout(dir, contained),
+      usage: {},
+    });
+    started = Date.now();
+    await assert.rejects(containedAgents.fix("unbounded contained"), /systemctl kill failed/);
+    assert.ok(Date.now() - started < 5000, "contained runner waited indefinitely for pipes");
+    assert.equal(existsSync(containedPid), true, "detached child never started");
+    process.kill(Number((await readFile(containedPid, "utf8")).trim()), 0);
+  }
 });
 
 test("process parsers handle unusual names, zombies, and macOS ps environment markers", () => {

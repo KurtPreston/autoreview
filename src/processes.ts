@@ -17,7 +17,7 @@ export interface Execution {
   /** Shared scratch space when the agent sees different paths than the host. */
   tasks?: { host: string; guest: string };
   /** Stop a launched command, including any escaped descendants. */
-  stop?(child: ChildProcess): void;
+  stop?(child: ChildProcess): Promise<void> | void;
   /**
    * Stop any work left behind after an agent call times out, such as detached or guest processes.
    * Returns `false` when the host could not contain every launched command and the checkout must
@@ -56,6 +56,10 @@ export interface HostExecutionOptions {
   containment?: "auto" | "none";
   /** Injected for tests. */
   listProcesses?: (envKey: string) => Promise<ProcessInfo[]>;
+  /** Injected for tests. */
+  recoverTimeoutMs?: number;
+  /** Injected for tests. */
+  stopUnit?: (unit: string, timeoutMs: number) => Promise<void>;
 }
 
 /**
@@ -68,6 +72,8 @@ export class HostExecution implements Execution {
   readonly #envKey = `AUTOREVIEW_EXECUTION_${randomBytes(16).toString("hex")}`;
   readonly #containment: "auto" | "none";
   readonly #listProcesses: (envKey: string) => Promise<ProcessInfo[]>;
+  readonly #recoverTimeoutMs: number;
+  readonly #stopUnitScope: (unit: string, timeoutMs: number) => Promise<void>;
   #systemd?: boolean;
   #units = new Set<string>();
   #childUnits = new WeakMap<ChildProcess, string>();
@@ -76,7 +82,7 @@ export class HostExecution implements Execution {
   #tracked = new Map<number, string>();
   #exited = new WeakMap<ChildProcess, Promise<void>>();
   #closed = new WeakSet<ChildProcess>();
-  #stopped = new WeakSet<ChildProcess>();
+  #stopping = new WeakMap<ChildProcess, Promise<void>>();
   #capturing = new Set<Promise<void>>();
   #captureError?: unknown;
   #recovering?: Promise<boolean>;
@@ -84,6 +90,8 @@ export class HostExecution implements Execution {
   constructor(options: HostExecutionOptions = {}) {
     this.#containment = options.containment ?? "auto";
     this.#listProcesses = options.listProcesses ?? listProcesses;
+    this.#recoverTimeoutMs = options.recoverTimeoutMs ?? RECOVER_TIMEOUT_MS;
+    this.#stopUnitScope = options.stopUnit ?? stopSystemdUnit;
   }
 
   /** Whether this host can contain launched commands in a cgroup scope. */
@@ -124,17 +132,14 @@ export class HostExecution implements Execution {
     return child;
   }
 
-  stop(child: ChildProcess): void {
-    if (this.#stopped.has(child)) {
-      return;
+  stop(child: ChildProcess): Promise<void> {
+    let pending = this.#stopping.get(child);
+    if (!pending) {
+      const unit = this.#childUnits.get(child);
+      pending = unit ? this.#stopUnit(child, unit) : this.#stopUncontained(child);
+      this.#stopping.set(child, pending);
     }
-    this.#stopped.add(child);
-    const unit = this.#childUnits.get(child);
-    if (unit) {
-      void this.#stopUnit(child, unit);
-    } else {
-      void this.#stopUncontained(child);
-    }
+    return pending;
   }
 
   async recoverAfterTimeout(): Promise<boolean> {
@@ -162,22 +167,28 @@ export class HostExecution implements Execution {
   }
 
   async #stopUnit(child: ChildProcess, unit: string): Promise<void> {
-    stopGroup(child);
-    let timer: NodeJS.Timeout | undefined;
-    const grace = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, KILL_AFTER_MS);
-      timer.unref();
-    });
-    await Promise.race([this.#exited.get(child), grace]);
-    clearTimeout(timer);
-    await killSystemdUnit(unit).catch(() => {});
+    if (!this.#closed.has(child)) {
+      stopGroup(child);
+    }
+    await waitForExitOrGrace(this.#exited.get(child));
+    try {
+      await this.#stopUnitScope(unit, this.#recoverTimeoutMs);
+      this.#units.delete(unit);
+    } catch (error) {
+      child.unref();
+      throw error;
+    } finally {
+      destroyStdio(child, this.#closed);
+    }
   }
 
   async #stopUncontained(child: ChildProcess): Promise<void> {
     // Record descendants before signaling so even env-clearing detached children stay tracked.
+    let captureError: unknown;
     const capture =
       child.pid !== undefined && child.exitCode === null && child.signalCode === null
         ? this.#rememberDescendants(child.pid).catch((error: unknown) => {
+            captureError = error;
             this.#captureError ??= error;
           })
         : Promise.resolve();
@@ -190,12 +201,18 @@ export class HostExecution implements Execution {
         stopGroup(child);
       }
     }
-    await this.#exited.get(child);
-    await this.#recoverProcesses().catch(() => {});
-    // An escaped process we cannot identify may still hold inherited stdio open; release it.
-    if (!this.#closed.has(child)) {
-      child.stdout?.destroy();
-      child.stderr?.destroy();
+    await waitForExitOrGrace(this.#exited.get(child));
+    try {
+      await this.#recoverProcesses();
+    } catch (error) {
+      child.unref();
+      throw error;
+    } finally {
+      // An escaped process we cannot identify may still hold inherited stdio open; release it.
+      destroyStdio(child, this.#closed);
+    }
+    if (captureError !== undefined) {
+      throw captureFailure(captureError);
     }
   }
 
@@ -203,6 +220,10 @@ export class HostExecution implements Execution {
     const processes = await this.#listProcesses(this.#envKey);
     const byPid = new Map(processes.map((info) => [info.pid, info]));
     const ancestors = ancestorsOf(byPid, process.pid);
+    const root = byPid.get(rootPid);
+    if (root && !root.zombie && !ancestors.has(rootPid)) {
+      this.#tracked.set(root.pid, root.start);
+    }
     const children = childrenByParent(processes);
     const queue = [rootPid];
     const seen = new Set<number>([rootPid]);
@@ -221,7 +242,7 @@ export class HostExecution implements Execution {
 
   async #recover(): Promise<boolean> {
     for (const unit of this.#units) {
-      await stopSystemdUnit(unit);
+      await this.#stopUnitScope(unit, this.#recoverTimeoutMs);
       this.#units.delete(unit);
     }
     if (this.#launchedUncontained) {
@@ -230,11 +251,7 @@ export class HostExecution implements Execution {
     if (this.#captureError !== undefined) {
       const cause = this.#captureError;
       this.#captureError = undefined;
-      const detail = cause instanceof Error ? cause.message : String(cause);
-      throw new Error(
-        `failed to snapshot host descendants before stopping timed-out command: ${detail}`,
-        { cause },
-      );
+      throw captureFailure(cause);
     }
     const contained = !this.#uncontained;
     this.#uncontained = false;
@@ -242,7 +259,7 @@ export class HostExecution implements Execution {
   }
 
   async #recoverProcesses(): Promise<void> {
-    const deadline = Date.now() + RECOVER_TIMEOUT_MS;
+    const deadline = Date.now() + this.#recoverTimeoutMs;
     for (;;) {
       const processes = await this.#listProcesses(this.#envKey);
       const { targets, protectedPgids, canSignalGroup } = findTargets(processes, this.#tracked);
@@ -276,6 +293,48 @@ export class HostExecution implements Execution {
   }
 }
 
+/** Stop a child through its execution (or `stopGroup`), returning its completion promise. */
+export function stopChild(execution: Execution, child: ChildProcess): Promise<void> {
+  try {
+    return Promise.resolve(execution.stop ? execution.stop(child) : stopGroup(child));
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+async function waitForExitOrGrace(exited: Promise<void> | undefined): Promise<void> {
+  if (!exited) {
+    return;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  const grace = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, KILL_AFTER_MS);
+    timer.unref();
+  });
+  try {
+    await Promise.race([exited, grace]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function destroyStdio(child: ChildProcess, closed: WeakSet<ChildProcess>): void {
+  if (closed.has(child)) {
+    return;
+  }
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
+function captureFailure(cause: unknown): Error {
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  return new Error(
+    `failed to snapshot host descendants before stopping timed-out command: ${detail}`,
+    { cause },
+  );
+}
+
 function probeSystemd(): boolean {
   if (process.platform !== "linux") {
     return false;
@@ -291,8 +350,8 @@ function probeSystemd(): boolean {
   }
 }
 
-async function stopSystemdUnit(unit: string): Promise<void> {
-  const deadline = Date.now() + RECOVER_TIMEOUT_MS;
+async function stopSystemdUnit(unit: string, timeoutMs = RECOVER_TIMEOUT_MS): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     const state = await systemdUnitState(unit);
     if (state === "inactive" || state === "failed") {

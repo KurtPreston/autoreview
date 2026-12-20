@@ -3,7 +3,7 @@ import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
 import type { RoleConfig } from "./config.ts";
-import { HostExecution, stopGroup, type Execution } from "./processes.ts";
+import { HostExecution, stopChild, type Execution } from "./processes.ts";
 import { extractJson, SchemaError, type Validator } from "./schemas.ts";
 
 /** Which tools an agent may use, in the Copilot CLI's permission syntax. */
@@ -245,41 +245,63 @@ function run(bin: string, args: string[], call: AgentCall<unknown>): Promise<str
 
     // Stop a run that takes too long or is cancelled, with the commands it started, forcefully
     // if they ignore the request
-    const stop = () => (execution.stop ? execution.stop(child) : stopGroup(child));
+    let done = false;
+    const finish = (settle: () => void) => {
+      if (done) {
+        return;
+      }
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      settle();
+    };
+    let stopPromise: Promise<void> | undefined;
     let timedOut = false;
+    const stop = () => {
+      if (stopPromise) {
+        return;
+      }
+      stopPromise = stopChild(execution, child);
+      stopPromise.catch((error) => {
+        finish(() => reject(error));
+      });
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       stop();
     }, call.timeoutMs);
     signal?.addEventListener("abort", stop, { once: true });
-    const settled = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", stop);
-    };
 
-    // Settle on exit
+    // Settle on exit, after any in-flight stop finishes (or immediately if stop fails)
     child.on("error", (error) => {
-      settled();
-      reject(new AgentError(`${call.name}: can't run ${bin}: ${error.message}`));
+      finish(() => reject(new AgentError(`${call.name}: can't run ${bin}: ${error.message}`)));
     });
     child.on("close", (code) => {
-      settled();
-      if (signal?.aborted) {
-        reject(signal.reason);
-      } else if (timedOut) {
-        reject(
-          new AgentTimeoutError(
-            `${call.name}: timed out after ${Math.round(call.timeoutMs / 1000)}s`,
-          ),
-        );
-      } else if (code !== 0) {
-        reject(
-          new AgentError(
-            `${call.name}: ${bin} exited ${code}: ${(stderr || stdout).trim().slice(-2000)}`,
-          ),
-        );
+      const settle = () => {
+        finish(() => {
+          if (signal?.aborted) {
+            reject(signal.reason);
+          } else if (timedOut) {
+            reject(
+              new AgentTimeoutError(
+                `${call.name}: timed out after ${Math.round(call.timeoutMs / 1000)}s`,
+              ),
+            );
+          } else if (code !== 0) {
+            reject(
+              new AgentError(
+                `${call.name}: ${bin} exited ${code}: ${(stderr || stdout).trim().slice(-2000)}`,
+              ),
+            );
+          } else {
+            resolve(stdout);
+          }
+        });
+      };
+      if (stopPromise) {
+        void stopPromise.then(settle, (error) => finish(() => reject(error)));
       } else {
-        resolve(stdout);
+        settle();
       }
     });
   });
