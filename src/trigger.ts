@@ -4,6 +4,7 @@ import type { Checkout } from "./git.ts";
 export interface Trigger {
   event?: string;
   sha?: string;
+  before?: string;
 }
 
 /**
@@ -11,6 +12,9 @@ export interface Trigger {
  * or ready-for-review event on the same head still deliberates. Checks the commit that
  * triggered the event when known, rather than the current pull request head, so rerunning
  * a person's synchronize workflow after an earlier fix moved the branch still resumes.
+ * When the event's `before` commit is also known, requires the triggering commit to have
+ * `before` as its sole parent so a rebase or amend that replays a fixer-authored tip still
+ * runs a review.
  */
 export async function ownPush(
   checkout: Checkout,
@@ -18,6 +22,7 @@ export async function ownPush(
   trigger: Trigger = {
     event: process.env.AUTOREVIEW_EVENT,
     sha: process.env.AUTOREVIEW_EVENT_SHA,
+    before: process.env.AUTOREVIEW_EVENT_BEFORE,
   },
 ): Promise<boolean> {
   if (trigger.event !== "synchronize") {
@@ -25,7 +30,7 @@ export async function ownPush(
   }
   const commit = trigger.sha?.trim() || head;
   if (!(await checkout.hasCommit(commit))) {
-    if (!/^[0-9a-f]{7,40}$/i.test(commit)) {
+    if (!/^[0-9a-f]{7,64}$/i.test(commit)) {
       return false;
     }
     try {
@@ -37,7 +42,29 @@ export async function ownPush(
       return false;
     }
   }
-  return checkout.isOwn(commit);
+  if (!(await checkout.isOwn(commit))) {
+    return false;
+  }
+  const before = trigger.before?.trim().toLowerCase();
+  if (!before) {
+    return true;
+  }
+  const parents = await parentsOf(checkout, commit);
+  return parents.length === 1 && parents[0] === before;
+}
+
+/** Raw parent SHAs of a commit object, unaffected by shallow grafts. */
+async function parentsOf(checkout: Checkout, commit: string): Promise<string[]> {
+  const raw = await checkout.git("cat-file", "commit", `${commit}^{commit}`);
+  const header = raw.split("\n\n", 1)[0] ?? "";
+  const parents: string[] = [];
+  for (const line of header.split("\n")) {
+    const match = /^parent ([0-9a-f]+)$/i.exec(line);
+    if (match) {
+      parents.push(match[1].toLowerCase());
+    }
+  }
+  return parents;
 }
 
 /**

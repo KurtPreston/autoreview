@@ -548,7 +548,6 @@ async function livePullRequest(config: object): Promise<{
   git(work, "add", "-A");
   git(work, "commit", "--quiet", "-m", "Configure autoreview");
   git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
-  const baseSha = git(work, "rev-parse", "main");
   const reviews = new Map<number, StubReviewComment[]>();
   const issueComments: { id: number; body: string; user: { login: string }; created_at: string }[] =
     [];
@@ -638,6 +637,7 @@ async function livePullRequest(config: object): Promise<{
         .end(JSON.stringify({ login: "fixer-bot" }));
     } else if (path === "/repos/o/r/pulls/7") {
       const head = branch(origin);
+      const baseSha = git(origin, "rev-parse", "main");
       execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", head]);
       response.writeHead(200, { "Content-Type": "application/json" }).end(
         JSON.stringify({
@@ -807,4 +807,100 @@ test("dev-container mode skips a self-triggered push even when force-pushed outs
   );
   assert.match(fromOrigin.log(), /skipped, since autoreview's own push started this run/);
   assert.deepEqual(writes, [], fromOrigin.log());
+});
+
+test("rebasing a fixer-authored tip runs a full review instead of skipping as an own push", async () => {
+  const { url, origin, work, writes } = await livePullRequest({ fixChecks: false });
+  const initialHead = branch(origin);
+
+  // First run: reviewer raises a finding and the fixer pushes a commit with the fixer trailer
+  const first = start(url, work, {
+    env: { AUTOREVIEW_EVENT: "opened", AUTOREVIEW_EVENT_SHA: initialHead },
+    steps: [
+      {
+        stdout: JSON.stringify({
+          summary: "One problem.",
+          findings: [
+            {
+              path: "a.ts",
+              line: 2,
+              severity: "major",
+              body: "Doubling overflows.",
+              forAuthor: false,
+            },
+          ],
+        }),
+      },
+      fixed,
+      {
+        stdout: JSON.stringify({
+          threads: [{ key: "a.ts:+2", verdict: "resolved", body: "Fixed." }],
+          findings: [],
+        }),
+      },
+    ],
+  });
+  assert.equal(await within(first.exited, 20_000, "initial run"), 0, first.log());
+  const pushed = branch(origin);
+  assert.notEqual(pushed, initialHead);
+  assert.equal(await new Checkout(work).isOwn(pushed), true);
+
+  // A synchronize event for the fixer's own fast-forward push is skipped
+  const writesBeforeSkip = writes.length;
+  const selfTriggered = start(url, work, {
+    env: {
+      AUTOREVIEW_EVENT: "synchronize",
+      AUTOREVIEW_EVENT_SHA: pushed,
+      AUTOREVIEW_EVENT_BEFORE: initialHead,
+    },
+    steps: [],
+  });
+  assert.equal(
+    await within(selfTriggered.exited, 20_000, "self-triggered run"),
+    0,
+    selfTriggered.log(),
+  );
+  assert.match(selfTriggered.log(), /skipped, since autoreview's own push started this run/);
+  assert.equal(writes.length, writesBeforeSkip);
+
+  // Advance main and rebase the branch (replaying the fixer commit at the tip), then force-push
+  git(work, "checkout", "--quiet", "main");
+  writeFileSync(join(work, "README.md"), "updated main\n");
+  git(work, "commit", "--quiet", "-am", "Advance main");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/main");
+  git(work, "checkout", "--quiet", "-B", "ferns", pushed);
+  git(work, "rebase", "--quiet", "main");
+  const rebased = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "--force", "origin", "HEAD:refs/heads/ferns");
+  assert.notEqual(rebased, pushed);
+  assert.equal(await new Checkout(work).isOwn(rebased), true);
+  assert.throws(() => git(work, "merge-base", "--is-ancestor", pushed, rebased));
+
+  // The synchronize event for the author's force-push runs a full review
+  const afterRebase = start(url, work, {
+    env: {
+      AUTOREVIEW_EVENT: "synchronize",
+      AUTOREVIEW_EVENT_SHA: rebased,
+      AUTOREVIEW_EVENT_BEFORE: pushed,
+    },
+    steps: [{ stdout: JSON.stringify({ summary: "Reviewed restack.", findings: [] }) }],
+  });
+  assert.equal(await within(afterRebase.exited, 20_000, "post-rebase run"), 0, afterRebase.log());
+  assert.doesNotMatch(afterRebase.log(), /skipped, since autoreview's own push started this run/);
+  assert.match(
+    afterRebase.log(),
+    /couldn't diff from the previous review; reviewing the whole pull request/,
+  );
+  assert.match(afterRebase.log(), /reviewing the pull request/);
+  const comments = writes
+    .filter((write) => write.path === "/repos/o/r/issues/7/comments")
+    .map((write) => write.body?.body ?? "");
+  assert.ok(
+    comments.some((body) => body.includes("Reviewed restack.")),
+    afterRebase.log(),
+  );
+  assert.ok(
+    comments.some((body) => body.includes(`"kind":"summary","head":"${rebased}"`)),
+    afterRebase.log(),
+  );
 });
