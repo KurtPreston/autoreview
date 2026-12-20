@@ -208,10 +208,12 @@ test("isolating a checkout rebases GITHUB_WORKSPACE only when it names a replace
   t.after(() => checkout.close());
   const head = await checkout.head();
 
+  assert.equal(checkout.isolated, false);
   assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, dir);
 
   await checkout.isolate(head);
   const first = checkout.dir;
+  assert.equal(checkout.isolated, true);
   assert.notEqual(first, dir);
   assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, first);
   assert.equal(checkout.env({ GITHUB_WORKSPACE: `${dir}/` }).GITHUB_WORKSPACE, first);
@@ -221,10 +223,12 @@ test("isolating a checkout rebases GITHUB_WORKSPACE only when it names a replace
 
   await checkout.isolate(head);
   const second = checkout.dir;
+  assert.equal(checkout.isolated, true);
   assert.notEqual(second, first);
   assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, second);
   assert.equal(checkout.env({ GITHUB_WORKSPACE: first }).GITHUB_WORKSPACE, second);
 
   await checkout.close();
+  assert.equal(checkout.isolated, false);
   assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, dir);
 });

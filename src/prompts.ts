@@ -98,3 +98,11 @@ export function clip(text: string, limit: number, rest: string): string {
   }
   return `${text.slice(0, limit)}\n… (cut at ${limit} characters; ${rest})`;
 }
+
+/** Prompt note telling a fixer when host timeout recovery moved to a fresh checkout. */
+export function isolatedCheckoutNote(isolated: boolean): string {
+  if (!isolated) {
+    return "";
+  }
+  return "\n\nAn earlier fixer call timed out without host process containment, so this run moved to a fresh standalone checkout without gitignored workflow setup (such as installed dependencies). If the checks need prerequisites that aren't installed in this checkout yet, restore them here before running the checks and leave them gitignored so they aren't committed.";
+}

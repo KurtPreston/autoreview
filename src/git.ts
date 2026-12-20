@@ -97,6 +97,11 @@ export class Checkout {
     return this.#dir;
   }
 
+  /** Whether `isolate()` has moved this checkout to a fresh standalone repository. */
+  get isolated(): boolean {
+    return this.#isolatedRoots.length > 0;
+  }
+
   /**
    * Environment for commands run in this checkout, rebasing `GITHUB_WORKSPACE` when it names a
    * checkout replaced by `isolate()`.

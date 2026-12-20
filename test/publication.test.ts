@@ -1,7 +1,14 @@
 /** Observe the bare origin and thread markers while a round is still in progress. */
 import "./scratch.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -502,11 +509,13 @@ test("without OS containment, timeout recovery isolates the checkout so an escap
   const calls = readFileSync(`${script}.log`, "utf8")
     .trim()
     .split("\n")
-    .map((line) => JSON.parse(line) as { cwd: string; workspace?: string });
+    .map((line) => JSON.parse(line) as { cwd: string; workspace?: string; task: string });
   assert.deepEqual(
     calls.map((entry) => entry.workspace),
     [work, work, isolatedDir, isolatedDir],
   );
+  assert.doesNotMatch(calls[1].task, /fresh standalone checkout/);
+  assert.match(calls[2].task, /fresh standalone checkout without gitignored workflow setup/);
   // The escaped double-forked, env-cleared worker wrote to the abandoned checkout only.
   assert.equal(existsSync(join(work, "leaked.txt")), true);
   assert.equal(existsSync(join(isolatedDir, "leaked.txt")), false);
@@ -519,6 +528,88 @@ test("without OS containment, timeout recovery isolates the checkout so an escap
   await checkout.close();
   assert.equal(checkout.dir, work);
   assert.equal(existsSync(isolatedDir), false);
+});
+
+test("after uncontained checkout isolation, subsequent fixers are told about the reset so checks depending on workflow setup can pass", async (t) => {
+  const { store, origin, work } = setup({});
+  // Commit a .gitignore for workflow-installed tools and install one in the starting checkout.
+  writeFileSync(join(work, ".gitignore"), "node_modules/\n");
+  git(work, "add", ".gitignore");
+  git(work, "commit", "--quiet", "-m", "Ignore dependencies");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  const head = git(work, "rev-parse", "HEAD");
+  store.pr.headSha = head;
+  store.diff = git(work, "diff", "main..ferns");
+  store.failedChecks = {
+    [head]: [
+      {
+        name: "Checks / lint",
+        summary: "1 lint error",
+        output: "unused import",
+        url: "https://ci.example/runs/1",
+      },
+    ],
+  };
+
+  const installTool = (dir: string) => {
+    const binDir = join(dir, "node_modules", ".bin");
+    mkdirSync(binDir, { recursive: true });
+    const tool = join(binDir, "check-tool");
+    writeFileSync(tool, '#!/bin/sh\ngrep -q "capped at 100" README.md\n');
+    chmodSync(tool, 0o755);
+  };
+  installTool(work);
+
+  const execution = new HostExecution({ containment: "none" });
+  execution.recoverAfterTimeout = async () => false;
+  const checkout = new Checkout(work, execution);
+  t.after(() => checkout.close());
+
+  let fixCalls = 0;
+  const config = { ...DEFAULTS, checks: ["./node_modules/.bin/check-tool"] };
+  const outcome = await deliberate({
+    number: 7,
+    config,
+    checkout,
+    reviewer: new MemoryForge(store, "reviewer-bot"),
+    fixer: new MemoryForge(store, "fixer-bot"),
+    agents: {
+      review: async () => review,
+      fix: async (task) => {
+        fixCalls++;
+        if (fixCalls === 1) {
+          assert.doesNotMatch(task, /fresh standalone checkout/);
+          throw new AgentTimeoutError("fixer: timed out after 1800s");
+        }
+        if (fixCalls === 2) {
+          assert.match(task, /fresh standalone checkout without gitignored workflow setup/);
+          // Isolation dropped the gitignored tool from the new checkout without touching `work`.
+          assert.equal(existsSync(join(checkout.dir, "node_modules", ".bin", "check-tool")), false);
+          assert.equal(existsSync(join(work, "node_modules", ".bin", "check-tool")), true);
+          // Seeing the reset notice, the fixer restores prerequisites in the isolated checkout.
+          installTool(checkout.dir);
+          writeFileSync(join(checkout.dir, "README.md"), "Growth is capped at 100.\n");
+          return { action: "fix", body: "Documented it.", commit: "Document the limit" };
+        }
+        // Later CI fix calls in the same isolated run also receive the reset notice.
+        assert.match(task, /fresh standalone checkout without gitignored workflow setup/);
+        return { action: "reply", body: "Already covered by the pushed fix." };
+      },
+      verify: async (_task, keys) => verdict("resolved")(keys),
+    },
+    usage: {},
+    push: true,
+    heavy: false,
+    force: false,
+    log: () => {},
+  });
+
+  assert.equal(fixCalls, 3);
+  assert.equal(checkout.isolated, true);
+  assert.equal(outcome.deferred, 1);
+  assert.equal(outcome.resolved, 1);
+  assert.equal(git(origin, "show", "--name-only", "--format=", "ferns"), "README.md");
+  assert.equal(git(checkout.dir, "status", "--porcelain"), "");
 });
 
 test("a descendant snapshot failure during timeout recovery stops the run without deferring or continuing", async (t) => {
