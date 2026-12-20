@@ -4,7 +4,7 @@ import { changedFiles, type Checkout } from "./git.ts";
 import { checked, checkSets, checksList, heavyDeny, runnable } from "./fix.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
-import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
+import { clip, common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
 import type { Answer } from "./schemas.ts";
 import { decisionText } from "./threads.ts";
 
@@ -77,6 +77,7 @@ export async function fixCi(run: Run, pr: PullRequest, outcome: Outcome): Promis
   const task = render("ci-fix", {
     ...modeText(run.config),
     common: common(pr, run.config, guidanceFor(run, "fixer")),
+    isolatedNote: isolatedCheckoutNote(run.checkout.isolated),
     checks: checksList(runnable(run, sets)),
     failures: formatFailures(failed),
   });

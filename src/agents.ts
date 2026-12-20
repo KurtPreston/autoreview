@@ -1,6 +1,6 @@
 /** Agents backed by the Copilot CLI. */
 import { randomUUID } from "node:crypto";
-import { fixerPermissions, reviewerPermissions, runAgent } from "./agent.ts";
+import { AgentTimeoutError, fixerPermissions, reviewerPermissions, runAgent } from "./agent.ts";
 import type { Agents, Deliberation } from "./loop.ts";
 import {
   SchemaError,
@@ -19,23 +19,24 @@ export function copilotAgents({
   signal,
 }: Pick<Deliberation, "config" | "checkout" | "usage"> &
   Partial<Pick<Deliberation, "log" | "signal">>): Agents {
-  const base = {
+  const base = () => ({
     cwd: checkout.dir,
+    env: checkout.env(),
     execution: checkout.execution,
     timeoutMs: config.agentTimeoutMinutes * 60_000,
     log,
     signal,
-  };
+  });
 
   // Reuse one session per role across the run so follow-up turns and retries keep their context
   const reviewerSession = randomUUID();
-  const fixerSession = randomUUID();
+  let fixerSession = randomUUID();
 
   return {
     review: (task) =>
       runAgent(
         {
-          ...base,
+          ...base(),
           name: "reviewer",
           role: config.reviewer,
           task,
@@ -45,23 +46,32 @@ export function copilotAgents({
         },
         usage,
       ),
-    fix: (task, deny) =>
-      runAgent(
-        {
-          ...base,
-          name: "fixer",
-          role: config.fixer,
-          task,
-          sessionId: fixerSession,
-          validate: validateAnswer,
-          permissions: fixerPermissions(deny),
-        },
-        usage,
-      ),
+    fix: async (task, deny) => {
+      try {
+        return await runAgent(
+          {
+            ...base(),
+            name: "fixer",
+            role: config.fixer,
+            task,
+            sessionId: fixerSession,
+            validate: validateAnswer,
+            permissions: fixerPermissions(deny),
+          },
+          usage,
+        );
+      } catch (error) {
+        // Don't resume a killed turn that still expects its partial edits to exist.
+        if (error instanceof AgentTimeoutError) {
+          fixerSession = randomUUID();
+        }
+        throw error;
+      }
+    },
     verify: (task, keys) =>
       runAgent(
         {
-          ...base,
+          ...base(),
           name: "verifier",
           role: config.reviewer,
           task,

@@ -381,6 +381,18 @@ export class DevContainer implements Execution {
     });
   }
 
+  async recoverAfterTimeout(): Promise<void> {
+    // Killing `devcontainer exec` doesn't stop its guest processes. Restart only this
+    // run's disposable container before cleaning the checkout or starting another turn.
+    if (!this.#id || this.#closing) {
+      throw new Error("dev container is not running");
+    }
+    await exec("docker", ["restart", "--time", "0", this.#id], {
+      env: containerEnv(),
+      timeout: 60_000,
+    });
+  }
+
   checkResult(code: number | null, stderr: string) {
     const status = /\nautoreview-exit:(\d+)\s*$/.exec(stderr);
     if (code !== 0 || !status) {

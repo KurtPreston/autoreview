@@ -1,12 +1,13 @@
 /** The fixer's round: answering threads, checking and committing fixes. */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { AgentTimeoutError } from "./agent.ts";
 import { CONFIG_FILE, type FolderConfig } from "./config.ts";
 import type { PullRequest, Thread } from "./forge.ts";
 import { commentFingerprint, type FixedComment } from "./git.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, type Marker } from "./markers.ts";
-import { common, guidanceFor, modeText, render } from "./prompts.ts";
+import { common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
 import type { Answer } from "./schemas.ts";
 import { latestPerson, status } from "./status.ts";
 import { decisionText, describe, exchanges, notice, ruled } from "./threads.ts";
@@ -47,17 +48,50 @@ export async function fixRound(
     const task = render("fix", {
       ...modeText(run.config),
       common: common(pr, run.config, guidanceFor(run, "fixer")),
+      isolatedNote: isolatedCheckoutNote(run.checkout.isolated),
       path: thread.path,
       line: thread.line,
       checks: checksList(runnable(run, sets)),
       thread: describe(thread),
       excerpt: await run.checkout.excerpt(thread.path, thread.line),
     });
-    let answer = await run.agents.fix(task, deny);
-    if (answer.action === "fix") {
-      answer = await checked(run, { answer, deny });
-    } else {
+    let answer: Answer;
+    try {
+      answer = await run.agents.fix(task, deny);
+      if (answer.action === "fix") {
+        answer = await checked(run, { answer, deny });
+      } else {
+        await run.checkout.discard();
+      }
+    } catch (error) {
+      if (!(error instanceof AgentTimeoutError)) {
+        throw error;
+      }
+
+      // A timeout on the initial call or a retry must not leak edits into the next commit.
+      run.log(`${position}: ${error.message}; discarding changes`);
+      const contained = (await run.checkout.execution.recoverAfterTimeout?.()) !== false;
       await run.checkout.discard();
+      const expectedHead = outcome.commits.at(-1) ?? pr.headSha;
+      if ((await run.checkout.head()) !== expectedHead) {
+        throw new Error(`checkout HEAD moved after ${position} timed out`, { cause: error });
+      }
+      if (!contained) {
+        run.log(`${position}: host containment unavailable; isolating checkout before continuing`);
+        await run.checkout.isolate(expectedHead, [pr.headSha, pr.baseSha, run.configSha], {
+          signal: run.signal,
+        });
+      }
+      if (await run.checkout.dirty()) {
+        throw new Error(`checkout still dirty after ${position} timed out`, { cause: error });
+      }
+      const minutes = run.config.agentTimeoutMinutes;
+      await notice(
+        run,
+        thread,
+        `The fixer timed out after ${minutes} ${minutes === 1 ? "minute" : "minutes"}. I discarded its unfinished changes and left this thread for you. Reply here to ask the fixer to try again.`,
+      );
+      continue;
     }
 
     // Only cite a commit after its push succeeds. Dry runs keep both sides local.

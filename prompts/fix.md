@@ -2,7 +2,7 @@
 
 ## Your role: fixer
 
-Answer the review thread below, on `{{path}}` line {{line}}. If you answered earlier threads in this session, any committed fixes are in place and any failed or non-fix edits were reverted.
+Answer the review thread below, on `{{path}}` line {{line}}. If you answered earlier threads in this session, any committed fixes are in place and any failed or non-fix edits were reverted.{{isolatedNote}}
 
 Check the claim against the current code, even when it came from your reviewer. Before adding a special case, abstraction, dependency or configuration option, look for an existing helper or a simpler shared rule. Prefer the simplest design that fixes the cause within scope, not necessarily the smallest diff. Choose one action:
 

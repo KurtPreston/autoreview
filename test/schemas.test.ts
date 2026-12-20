@@ -168,7 +168,15 @@ test("each deferral mode fills the prompts with its own criteria", () => {
   const pr = { number: 7, title: "t", body: "", author: "kurt", headRef: "h", baseRef: "b" };
   const text = (defer: "best-effort" | "blocking", visual = false) => {
     const config = { ...DEFAULTS, defer, visual };
-    const slots = { path: "a.ts", line: 1, checks: "", thread: "", excerpt: "", baseSha: "b" };
+    const slots = {
+      path: "a.ts",
+      line: 1,
+      checks: "",
+      thread: "",
+      excerpt: "",
+      isolatedNote: "",
+      baseSha: "b",
+    };
     const vars = {
       ...slots,
       ...modeText(config),
@@ -204,7 +212,10 @@ test("each prompt's example answer passes the check its real answer must pass", 
     baseSha: "b",
     maxFindings: 3,
     ...Object.fromEntries(
-      ["checks", "thread", "excerpt", "diff", "threads", "changes"].map((k) => [k, ""]),
+      ["checks", "thread", "excerpt", "isolatedNote", "diff", "threads", "changes"].map((k) => [
+        k,
+        "",
+      ]),
     ),
   };
   const example = (name: string) => extractJson(render(name, vars).split("## Answer")[1] ?? "");

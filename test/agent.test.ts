@@ -1,11 +1,12 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  AgentError,
+  AgentTimeoutError,
   elapsed,
   fixerPermissions,
   reviewerPermissions,
@@ -16,7 +17,9 @@ import {
 import { copilotAgents } from "../src/agents.ts";
 import { DEFAULTS } from "../src/config.ts";
 import { Checkout } from "../src/git.ts";
+import { HostExecution, listProcesses, parseProcStat, parsePsOutput } from "../src/processes.ts";
 import { validateAnswer, type Answer } from "../src/schemas.ts";
+import { running } from "./harness.ts";
 
 const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
 
@@ -143,7 +146,7 @@ test("elapsed time reads as seconds, then minutes and seconds", () => {
   assert.equal(elapsed(0, 65_000), "1m 05s");
 });
 
-test("two invalid answers, a failed run, or a timeout throw", async () => {
+test("two invalid answers or a failed run throw", async () => {
   await fake([{ stdout: "no json here" }]);
   await assert.rejects(
     runAgent(call(), {}),
@@ -151,8 +154,372 @@ test("two invalid answers, a failed run, or a timeout throw", async () => {
   );
   await fake([{ stdout: "Authentication failed", exit: 1 }]);
   await assert.rejects(runAgent(call(), {}), /exited 1: Authentication failed/);
-  await fake([{ stdout: JSON.stringify(answer), sleepMs: 2000 }]);
-  await assert.rejects(runAgent(call({ timeoutMs: 200 }), {}), AgentError);
+});
+
+test("a fixer timeout is distinct from other failures and starts a fresh session", async () => {
+  const { log } = await fake([{ sleepMs: 10_000 }, { stdout: JSON.stringify(answer) }]);
+  const agents = copilotAgents({
+    config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+    checkout: new Checkout(tmpdir()),
+    usage: {},
+  });
+  await assert.rejects(agents.fix("slow fix"), AgentTimeoutError);
+  assert.deepEqual(await agents.fix("next thread"), answer);
+  const ids = (await log()).map(({ args }) => args[args.indexOf("--session-id") + 1]);
+  assert.notEqual(ids[0], ids[1]);
+});
+
+test("host recovery stops detached children that inherit stdio, double-fork, or clear their env", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-recover-"));
+  const pidFiles: string[] = [];
+  t.after(async () => {
+    for (const file of pidFiles) {
+      if (!existsSync(file)) {
+        continue;
+      }
+      const pid = Number((await readFile(file, "utf8")).trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already stopped
+        }
+      }
+    }
+  });
+
+  const cases = [
+    { name: "inherit-stdio", options: { inheritStdio: true }, delayMs: 10_000 },
+    { name: "double-fork", options: { doubleFork: true }, delayMs: 1500 },
+    { name: "clear-env", options: { clearEnv: true }, delayMs: 1500 },
+    {
+      name: "double-fork-clear-env",
+      options: { doubleFork: true, clearEnv: true, inheritStdio: true },
+      delayMs: 1500,
+    },
+  ] as const;
+
+  for (const variant of cases) {
+    const pidFile = join(dir, `${variant.name}.pid`);
+    const leaked = join(dir, `${variant.name}.txt`);
+    pidFiles.push(pidFile);
+    await fake([
+      {
+        sleepMs: 60_000,
+        detachedWrite: {
+          delayMs: variant.delayMs,
+          files: { [leaked]: "leaked\n" },
+          pidFile,
+          ...variant.options,
+        },
+      },
+    ]);
+    const execution = new HostExecution();
+    const checkout = new Checkout(dir, execution);
+    const agents = copilotAgents({
+      config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+      checkout,
+      usage: {},
+    });
+    const started = Date.now();
+    await assert.rejects(agents.fix(`slow ${variant.name}`), AgentTimeoutError);
+    assert.ok(Date.now() - started < 5000, `${variant.name} hung waiting for detached stdio`);
+    const contained = await execution.recoverAfterTimeout();
+
+    assert.equal(existsSync(pidFile), true, `${variant.name} child never started`);
+    const pid = Number((await readFile(pidFile, "utf8")).trim());
+    if (execution.contained) {
+      assert.equal(contained, true);
+      assert.equal(running(pid), false);
+      assert.equal(existsSync(leaked), false);
+    } else {
+      assert.equal(contained, false);
+      if (variant.name !== "double-fork-clear-env") {
+        assert.equal(running(pid), false);
+        assert.equal(existsSync(leaked), false);
+      }
+    }
+  }
+});
+
+test("uncontained host recovery reports false and still cleans up best-effort without hanging", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-uncontained-"));
+  const pidFiles: string[] = [];
+  t.after(async () => {
+    for (const file of pidFiles) {
+      if (!existsSync(file)) {
+        continue;
+      }
+      const pid = Number((await readFile(file, "utf8")).trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already stopped
+        }
+      }
+    }
+  });
+
+  const cases = [
+    { name: "double-fork", options: { doubleFork: true }, mustStop: true },
+    { name: "clear-env", options: { clearEnv: true }, mustStop: true },
+    {
+      name: "double-fork-clear-env",
+      options: { doubleFork: true, clearEnv: true, inheritStdio: true },
+      mustStop: false,
+    },
+  ] as const;
+
+  for (const variant of cases) {
+    const pidFile = join(dir, `${variant.name}.pid`);
+    const leaked = join(dir, `${variant.name}.txt`);
+    pidFiles.push(pidFile);
+    await fake([
+      {
+        sleepMs: 60_000,
+        detachedWrite: {
+          delayMs: 10_000,
+          files: { [leaked]: "leaked\n" },
+          pidFile,
+          ...variant.options,
+        },
+      },
+    ]);
+    const execution = new HostExecution({ containment: "none" });
+    assert.equal(execution.contained, false);
+    const checkout = new Checkout(dir, execution);
+    const agents = copilotAgents({
+      config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+      checkout,
+      usage: {},
+    });
+    const started = Date.now();
+    await assert.rejects(agents.fix(`slow ${variant.name}`), AgentTimeoutError);
+    assert.ok(Date.now() - started < 5000, `${variant.name} hung waiting for detached stdio`);
+    assert.equal(await execution.recoverAfterTimeout(), false);
+
+    assert.equal(existsSync(pidFile), true, `${variant.name} child never started`);
+    if (variant.mustStop) {
+      const pid = Number((await readFile(pidFile, "utf8")).trim());
+      assert.equal(running(pid), false);
+    }
+  }
+});
+
+test("a transient failure snapshotting descendants still stops the CLI and fails recovery", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-capture-fail-"));
+  const pidFile = join(dir, "clear-env.pid");
+  t.after(async () => {
+    if (!existsSync(pidFile)) {
+      return;
+    }
+    const pid = Number((await readFile(pidFile, "utf8")).trim());
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already stopped
+      }
+    }
+  });
+
+  await fake([
+    {
+      sleepMs: 60_000,
+      detachedWrite: {
+        delayMs: 10_000,
+        files: { [join(dir, "leaked.txt")]: "leaked\n" },
+        pidFile,
+        clearEnv: true,
+      },
+    },
+  ]);
+
+  const failure = new Error("transient process scan failure");
+  let scans = 0;
+  const execution = new HostExecution({
+    containment: "none",
+    listProcesses: async (envKey) => {
+      if (++scans === 1) {
+        throw failure;
+      }
+      return listProcesses(envKey);
+    },
+  });
+  const checkout = new Checkout(dir, execution);
+  const agents = copilotAgents({
+    config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+    checkout,
+    usage: {},
+  });
+
+  const started = Date.now();
+  const isSnapshotFailure = (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /transient process scan failure/);
+    assert.equal(error.cause, failure);
+    return true;
+  };
+  await assert.rejects(agents.fix("slow clear-env"), isSnapshotFailure);
+  assert.ok(Date.now() - started < 5000, "the CLI was not stopped after snapshot failure");
+  await assert.rejects(execution.recoverAfterTimeout(), isSnapshotFailure);
+  assert.ok(scans >= 2, "subsequent recovery scan should still run");
+});
+
+test("stop failures reject promptly without waiting for inherited stdio pipes to close", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-stop-fail-"));
+  const pidFiles: string[] = [];
+  t.after(async () => {
+    for (const file of pidFiles) {
+      if (!existsSync(file)) {
+        continue;
+      }
+      const pid = Number((await readFile(file, "utf8")).trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already stopped
+        }
+      }
+    }
+  });
+
+  // Uncontained path: detached child keeps stdout/stderr open for 60s while recovery misses its deadline
+  const uncontainedPid = join(dir, "uncontained.pid");
+  pidFiles.push(uncontainedPid);
+  await fake([
+    {
+      sleepMs: 60_000,
+      detachedWrite: {
+        delayMs: 60_000,
+        files: { [join(dir, "uncontained.txt")]: "leaked\n" },
+        pidFile: uncontainedPid,
+        inheritStdio: true,
+      },
+    },
+  ]);
+  const uncontained = new HostExecution({
+    containment: "none",
+    recoverTimeoutMs: 200,
+    listProcesses: async () => [
+      { pid: 99_999_999, ppid: 1, pgid: 99_999_999, start: "1", zombie: false, tagged: true },
+    ],
+  });
+  const uncontainedAgents = copilotAgents({
+    config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+    checkout: new Checkout(dir, uncontained),
+    usage: {},
+  });
+  let started = Date.now();
+  await assert.rejects(
+    uncontainedAgents.fix("unbounded uncontained"),
+    /timed-out host processes did not stop: 99999999/,
+  );
+  assert.ok(Date.now() - started < 5000, "runner waited indefinitely for inherited pipes");
+  assert.equal(existsSync(uncontainedPid), true, "detached child never started");
+  assert.equal(running(Number((await readFile(uncontainedPid, "utf8")).trim())), true);
+
+  // Contained path: systemd scope cleanup fails while a detached child still holds stdio open
+  if (new HostExecution().contained) {
+    const containedPid = join(dir, "contained.pid");
+    pidFiles.push(containedPid);
+    await fake([
+      {
+        sleepMs: 60_000,
+        detachedWrite: {
+          delayMs: 60_000,
+          files: { [join(dir, "contained.txt")]: "leaked\n" },
+          pidFile: containedPid,
+          inheritStdio: true,
+        },
+      },
+    ]);
+    const contained = new HostExecution({
+      stopUnit: async () => {
+        throw new Error("systemctl kill failed");
+      },
+    });
+    const containedAgents = copilotAgents({
+      config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+      checkout: new Checkout(dir, contained),
+      usage: {},
+    });
+    started = Date.now();
+    await assert.rejects(containedAgents.fix("unbounded contained"), /systemctl kill failed/);
+    assert.ok(Date.now() - started < 5000, "contained runner waited indefinitely for pipes");
+    assert.equal(existsSync(containedPid), true, "detached child never started");
+    assert.equal(running(Number((await readFile(containedPid, "utf8")).trim())), true);
+  }
+});
+
+test("host execution preserves shell-local variables and literal dollar signs in check and agent args", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-args-"));
+  const execution = new HostExecution();
+  const checkout = new Checkout(dir, execution);
+  const checkCommand =
+    'value=ok; test "${value}" = ok && printf "%s|%s|%s" "${value}" \'$HOME\' \'${value}\'';
+  const result = await checkout.check(checkCommand);
+  assert.equal(result.ok, true, result.output);
+  assert.equal(result.output, "ok|$HOME|${value}");
+
+  const denied = 'value=ok; test "${value}" = ok && echo $HOME ${HOME} $$';
+  const { log } = await fake([{ stdout: JSON.stringify(answer) }]);
+  assert.deepEqual(
+    await runAgent(call({ cwd: dir, execution, permissions: fixerPermissions([denied]) }), {}),
+    answer,
+  );
+  const [{ args }] = await log();
+  assert.ok(args.includes(`shell(${denied})`), `agent args were expanded: ${JSON.stringify(args)}`);
+});
+
+test("process parsers handle unusual names, zombies, and macOS ps environment markers", () => {
+  const fields = Array.from({ length: 19 }, (_, index) => String(index + 10));
+  fields[0] = "1"; // ppid
+  fields[1] = "42"; // pgid
+  fields[18] = "98765"; // starttime
+  assert.deepEqual(parseProcStat(42, `42 (node (worker)) S ${fields.join(" ")}`), {
+    pid: 42,
+    ppid: 1,
+    pgid: 42,
+    start: "98765",
+    zombie: false,
+  });
+  assert.equal(parseProcStat(43, `43 (defunct) Z ${fields.join(" ")}`)?.zombie, true);
+
+  const marker = "AUTOREVIEW_EXECUTION_deadbeef=1";
+  const ps = [
+    `  101     1   101 S    Sun Dec  6 07:25:24 2026 /usr/bin/node worker.js PATH=/bin ${marker} HOME=/tmp`,
+    `  102   101   102 Z    Sun Dec  6 07:25:24 2026 <defunct> ${marker}`,
+    "  103     1   103 S    Sun Dec 20 07:25:24 2026 /usr/bin/node other.js PATH=/bin",
+  ].join("\n");
+  assert.deepEqual(parsePsOutput(ps, marker), [
+    {
+      pid: 101,
+      ppid: 1,
+      pgid: 101,
+      start: "Sun Dec  6 07:25:24 2026",
+      zombie: false,
+      tagged: true,
+    },
+    {
+      pid: 102,
+      ppid: 101,
+      pgid: 102,
+      start: "Sun Dec  6 07:25:24 2026",
+      zombie: true,
+      tagged: false,
+    },
+    {
+      pid: 103,
+      ppid: 1,
+      pgid: 103,
+      start: "Sun Dec 20 07:25:24 2026",
+      zombie: false,
+      tagged: false,
+    },
+  ]);
 });
 
 test("cancelling a call stops the CLI and throws the reason", async () => {

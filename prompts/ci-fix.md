@@ -8,7 +8,7 @@ One or more CI checks failed on this pull request. Diagnose the failures below a
 - `reply`: change nothing, and explain why no code change is needed — for example, the failure is transient/flaky, caused by an external outage, or already fixed by an earlier commit in this run.
 {{deferAction}}
 
-Your reply is posted as a top-level comment on the pull request: say briefly which check(s) failed, what caused the failure, and what you did or why it needs the author.
+Your reply is posted as a top-level comment on the pull request: say briefly which check(s) failed, what caused the failure, and what you did or why it needs the author.{{isolatedNote}}
 
 ## Answer
 

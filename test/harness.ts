@@ -1,7 +1,7 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseConfig, type Config } from "../src/config.ts";
@@ -9,6 +9,7 @@ import { Checkout } from "../src/git.ts";
 import { compose } from "../src/markers.ts";
 import { deliberate, type Agents, type Outcome } from "../src/loop.ts";
 import { followCheckout, MemoryForge, type Store } from "../src/memory.ts";
+import { parseProcStat } from "../src/processes.ts";
 import type { Answer, Review, Verification } from "../src/schemas.ts";
 
 export const FILE = ["export function grow(n) {", "  return n * 2;", "}", ""].join("\n");
@@ -17,6 +18,37 @@ export function git(dir: string, ...args: string[]): string {
   // Name a bare repository with --git-dir, which works even when safe.bareRepository is explicit
   const target = dir.endsWith(".git") ? ["--git-dir", dir] : ["-C", dir];
   return execFileSync("git", [...target, ...args], { encoding: "utf8" }).trim();
+}
+
+/** Whether a process is still running, rather than gone or a zombie waiting to be reaped. */
+export function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") {
+      return false;
+    }
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return !(parseProcStat(pid, stat)?.zombie ?? false);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code !== "ENOENT" && code !== "ESRCH";
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], {
+        encoding: "utf8",
+      }).trim();
+      return stat !== "" && !stat.startsWith("Z");
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** A bare origin, and a clone whose `ferns` branch adds `a.ts` over `main`. */

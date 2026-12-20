@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { host, stopGroup, type Execution } from "./processes.ts";
+import { HostExecution, runCommand, spawnGroup, stopGroup, type Execution } from "./processes.ts";
 
 const exec = promisify(execFile);
 
@@ -22,21 +24,261 @@ export function commentFingerprint(body: string): string {
   return createHash("sha256").update(body).digest("hex");
 }
 
+async function execGit(dir: string, ...args: string[]): Promise<string> {
+  const { stdout } = await exec("git", ["-C", dir, ...args], {
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return stdout;
+}
+
+/** Run git in its own process group so an abort signal stops git and its helpers before returning. */
+async function runGit(dir: string, args: string[], signal?: AbortSignal): Promise<string> {
+  if (!signal) {
+    return execGit(dir, ...args);
+  }
+  signal.throwIfAborted();
+  const child = spawnGroup("git", ["-C", dir, ...args], { cwd: dir });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (data) => (stdout += data));
+  child.stderr.setEncoding("utf8").on("data", (data) => (stderr = (stderr + data).slice(-4000)));
+  const stop = () => stopGroup(child);
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    signal.throwIfAborted();
+    if (code !== 0) {
+      throw new Error(`git ${args[0]} failed: ${stderr.trim()}`);
+    }
+    return stdout;
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+async function hasCommit(dir: string, commit: string, signal?: AbortSignal): Promise<boolean> {
+  if (commit.startsWith("-")) {
+    return false;
+  }
+  try {
+    await runGit(dir, ["cat-file", "-e", `${commit}^{commit}`], signal);
+    return true;
+  } catch (error) {
+    if (signal?.aborted) {
+      throw error;
+    }
+    return false;
+  }
+}
+
+async function pushFrom(dir: string, branch: string, commit: string): Promise<boolean> {
+  try {
+    await execGit(dir, "push", "--quiet", "origin", `${commit}:refs/heads/${branch}`);
+    return true;
+  } catch (error) {
+    const message = String((error as { stderr?: string }).stderr ?? error);
+    if (/rejected|non-fast-forward|fetch first/.test(message)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Initialize `target` as a standalone checkout at `head`, fetching `head` and any present
+ * `extra` commits from `source` without sharing remotes, credentials, or a linked worktree.
+ */
+export async function seedCheckout(
+  source: Checkout,
+  target: Checkout,
+  {
+    head,
+    extra = [],
+    signal,
+  }: { head: string; extra?: (string | undefined)[]; signal?: AbortSignal },
+): Promise<void> {
+  signal?.throwIfAborted();
+  const sourceDir = resolve(source.dir);
+  await mkdir(target.dir);
+  await runGit(target.dir, ["init", "--quiet"], signal);
+  const commits = [head];
+  for (const sha of extra) {
+    signal?.throwIfAborted();
+    if (sha && !commits.includes(sha) && (await hasCommit(sourceDir, sha, signal))) {
+      commits.push(sha);
+    }
+  }
+  await runGit(
+    target.dir,
+    ["fetch", "--quiet", "--no-write-fetch-head", sourceDir, ...commits],
+    signal,
+  );
+  await runGit(target.dir, ["checkout", "--quiet", "--detach", head], signal);
+  for (const key of ["user.name", "user.email"]) {
+    const value = (
+      await runGit(sourceDir, ["config", "--default", "", "--get", key], signal)
+    ).trim();
+    if (value) {
+      await runGit(target.dir, ["config", key, value], signal);
+    }
+  }
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+export interface CheckoutOptions {
+  /** Injected for tests. */
+  seed?: typeof seedCheckout;
+}
+
+interface PendingIsolation {
+  root?: string;
+  stop: AbortController;
+  done: Promise<void>;
+}
+
 /** Git and shell commands in one checkout. */
 export class Checkout {
-  readonly dir: string;
+  readonly #sourceDir: string;
+  readonly #isolatedRoots = new Set<string>();
+  readonly #pendingIsolations = new Set<PendingIsolation>();
+  readonly #replacedDirs = new Set<string>();
+  readonly #seed: typeof seedCheckout;
+  #dir: string;
+  #epoch = 0;
+  #closing?: Promise<void>;
   readonly execution: Execution;
 
-  constructor(dir: string, execution: Execution = host) {
-    this.dir = dir;
+  constructor(
+    dir: string,
+    execution: Execution = new HostExecution(),
+    options: CheckoutOptions = {},
+  ) {
+    this.#sourceDir = dir;
+    this.#dir = dir;
     this.execution = execution;
+    this.#seed = options.seed ?? seedCheckout;
+  }
+
+  get dir(): string {
+    return this.#dir;
+  }
+
+  /** Whether `isolate()` has moved this checkout to a fresh standalone repository. */
+  get isolated(): boolean {
+    return this.#dir !== this.#sourceDir;
+  }
+
+  /**
+   * Environment for commands run in this checkout, rebasing `GITHUB_WORKSPACE` when it names a
+   * checkout replaced by `isolate()`.
+   */
+  env(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+    const workspace = base.GITHUB_WORKSPACE;
+    if (!workspace || this.#replacedDirs.size === 0) {
+      return base;
+    }
+    if (!this.#replacedDirs.has(canonicalPath(workspace))) {
+      return base;
+    }
+    return { ...base, GITHUB_WORKSPACE: this.#dir };
   }
 
   async git(...args: string[]): Promise<string> {
-    const { stdout } = await exec("git", ["-C", this.dir, ...args], {
-      maxBuffer: 64 * 1024 * 1024,
+    return execGit(this.#dir, ...args);
+  }
+
+  /**
+   * Move this checkout to a fresh standalone repository at `head` so any surviving host
+   * process that still references the previous directory cannot modify future commits.
+   */
+  async isolate(
+    head: string,
+    extra: (string | undefined)[] = [],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const epoch = this.#epoch;
+    const stop = new AbortController();
+    const signal = options.signal ? AbortSignal.any([stop.signal, options.signal]) : stop.signal;
+    const pending: PendingIsolation = { stop, done: Promise.resolve() };
+    const work = (async () => {
+      signal.throwIfAborted();
+      const root = await mkdtemp(join(tmpdir(), "autoreview-isolated-"));
+      pending.root = root;
+      const next = new Checkout(join(root, "repo"), this.execution);
+      try {
+        if (this.#epoch !== epoch || signal.aborted) {
+          throw signal.reason ?? new Error("checkout closed");
+        }
+        await this.#seed(this, next, { head, extra, signal });
+        if (this.#epoch !== epoch || signal.aborted) {
+          throw signal.reason ?? new Error("checkout closed");
+        }
+      } catch (error) {
+        await rm(root, { recursive: true, force: true });
+        throw error;
+      }
+      this.#replacedDirs.add(canonicalPath(this.#dir));
+      this.#isolatedRoots.add(root);
+      this.#dir = next.dir;
+    })();
+    pending.done = work.then(
+      () => {},
+      () => {},
+    );
+    this.#pendingIsolations.add(pending);
+    try {
+      await work;
+    } finally {
+      this.#pendingIsolations.delete(pending);
+    }
+  }
+
+  /** Remove any temporary checkouts created by `isolate()`, stopping any isolation in flight. */
+  async close(): Promise<void> {
+    if (this.#closing) {
+      await this.#closing;
+      if (this.#isolatedRoots.size === 0 && this.#pendingIsolations.size === 0) {
+        return;
+      }
+    }
+    const closing = this.#close().finally(() => {
+      if (this.#closing === closing) {
+        this.#closing = undefined;
+      }
     });
-    return stdout;
+    this.#closing = closing;
+    await closing;
+  }
+
+  async #close(): Promise<void> {
+    this.#epoch++;
+    this.#dir = this.#sourceDir;
+    this.#replacedDirs.clear();
+    const pending = [...this.#pendingIsolations];
+    for (const entry of pending) {
+      entry.stop.abort(new Error("checkout closed"));
+    }
+    await Promise.all(pending.map((entry) => entry.done));
+    const roots = new Set(this.#isolatedRoots);
+    for (const entry of pending) {
+      if (entry.root) {
+        roots.add(entry.root);
+      }
+    }
+    for (const root of roots) {
+      await rm(root, { recursive: true, force: true });
+      this.#isolatedRoots.delete(root);
+    }
   }
 
   async head(): Promise<string> {
@@ -90,15 +332,7 @@ export class Checkout {
 
   /** Whether a commit object is present in the local repository. */
   async hasCommit(commit: string): Promise<boolean> {
-    if (commit.startsWith("-")) {
-      return false;
-    }
-    try {
-      await this.git("cat-file", "-e", `${commit}^{commit}`);
-      return true;
-    } catch {
-      return false;
-    }
+    return hasCommit(this.#dir, commit);
   }
 
   /** Whether a commit is one of autoreview's own, by its trailer. */
@@ -110,16 +344,19 @@ export class Checkout {
 
   /** Push the checkout's head to a branch, never forcing. Returns false when the branch moved. */
   async push(branch: string, commit = "HEAD"): Promise<boolean> {
-    try {
-      await this.git("push", "--quiet", "origin", `${commit}:refs/heads/${branch}`);
-      return true;
-    } catch (error) {
-      const message = String((error as { stderr?: string }).stderr ?? error);
-      if (/rejected|non-fast-forward|fetch first/.test(message)) {
-        return false;
-      }
-      throw error;
+    if (this.#dir !== this.#sourceDir) {
+      const sha = commit === "HEAD" ? await this.head() : commit;
+      await execGit(
+        this.#sourceDir,
+        "fetch",
+        "--quiet",
+        "--no-write-fetch-head",
+        resolve(this.#dir),
+        sha,
+      );
+      return pushFrom(this.#sourceDir, branch, sha);
     }
+    return pushFrom(this.#dir, branch, commit);
   }
 
   /** The diff between two commits, optionally only in some paths. */
@@ -169,65 +406,40 @@ export class Checkout {
    * passed and the tail of its output. Aborting the signal stops the command and everything it
    * started, then throws once they've stopped.
    */
-  check(
+  async check(
     command: string,
     { cwd = ".", signal }: { cwd?: string; signal?: AbortSignal } = {},
   ): Promise<{ ok: boolean; output: string }> {
-    return new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(signal.reason);
-        return;
-      }
-      const child = this.execution.launch({
+    // Keep only what the tail could show, and a character more to tell it was cut
+    let stdout = "";
+    let stderr = "";
+    const outcome = await runCommand(this.execution, {
+      command: {
         kind: "check",
         bin: "sh",
         args: ["-c", command],
         cwd: join(this.dir, cwd),
-      });
-
-      // Keep only what the tail could show, and a character more to tell it was cut
-      let stdout = "";
-      let stderr = "";
-      child.stdout
-        .setEncoding("utf8")
-        .on("data", (chunk) => (stdout = (stdout + chunk).slice(-4001)));
-      child.stderr
-        .setEncoding("utf8")
-        .on("data", (chunk) => (stderr = (stderr + chunk).slice(-4001)));
-      const stop = () => stopGroup(child);
-      signal?.addEventListener("abort", stop, { once: true });
-      const settled = () => signal?.removeEventListener("abort", stop);
-
-      // Settle once the command and anything holding its output have stopped
-      child.on("error", (error) => {
-        settled();
-        if (this.execution.checkResult) {
-          reject(error);
-          return;
-        }
-        resolve({ ok: false, output: tail(error.message) });
-      });
-      child.on("close", (code) => {
-        settled();
-        if (signal?.aborted) {
-          reject(signal.reason);
-          return;
-        }
-        try {
-          if (this.execution.checkResult) {
-            ({ code, stderr } = this.execution.checkResult(code, stderr));
-          }
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        const output = tail(stdout + stderr);
-        resolve({
-          ok: code === 0,
-          output: code === 0 || output ? output : `Command failed: ${command}`,
-        });
-      });
+        env: this.env(),
+      },
+      signal,
+      onStdout: (chunk) => (stdout = (stdout + chunk).slice(-4001)),
+      onStderr: (chunk) => (stderr = (stderr + chunk).slice(-4001)),
     });
+    if (outcome.kind === "error") {
+      if (this.execution.checkResult) {
+        throw outcome.error;
+      }
+      return { ok: false, output: tail(outcome.error.message) };
+    }
+    let { code } = outcome;
+    if (this.execution.checkResult) {
+      ({ code, stderr } = this.execution.checkResult(code, stderr));
+    }
+    const output = tail(stdout + stderr);
+    return {
+      ok: code === 0,
+      output: code === 0 || output ? output : `Command failed: ${command}`,
+    };
   }
 }
 

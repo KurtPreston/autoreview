@@ -1,16 +1,30 @@
 /** Observe the bare origin and thread markers while a round is still in progress. */
 import "./scratch.ts";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { Checkout } from "../src/git.ts";
-import { status } from "../src/loop.ts";
+import { AgentTimeoutError } from "../src/agent.ts";
+import { copilotAgents } from "../src/agents.ts";
+import { DEFAULTS } from "../src/config.ts";
+import { Checkout, seedCheckout } from "../src/git.ts";
+import { deliberate, status } from "../src/loop.ts";
 import { readMarker } from "../src/markers.ts";
 import { MemoryForge } from "../src/memory.ts";
+import { HostExecution, listProcesses } from "../src/processes.ts";
 import { Progress } from "../src/progress.ts";
 import { ownPush } from "../src/trigger.ts";
-import { finding, fix, git, key, reply, seedFinding, setup, verdict } from "./harness.ts";
+import { finding, fix, git, key, reply, running, seedFinding, setup, verdict } from "./harness.ts";
+
+const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
 
 const review = {
   summary: "Two problems.",
@@ -186,6 +200,686 @@ test("replies, deferrals and empty fixes are immediate and need no pushes", asyn
   assert.equal(outcome.deferred, 1);
   assert.deepEqual(outcome.commits, []);
   assert.equal(pushes.mock.callCount(), 0);
+});
+
+test("a timeout defers only that thread and keeps partial edits out of the next push", async () => {
+  const { store, origin, run } = setup({
+    review: [{ ...review, findings: [...review.findings, { ...finding, line: 3 }] }],
+    fix: [
+      guard,
+      (dir) => {
+        writeFileSync(join(dir, "a.ts"), "partial");
+        writeFileSync(join(dir, "unfinished"), "partial");
+        throw new AgentTimeoutError("fixer: timed out after 1800s");
+      },
+      (dir) => {
+        assert.equal(status(store.threads[1]), "deferred");
+        assert.equal(git(dir, "status", "--porcelain"), "");
+        assert.match(git(dir, "show", "HEAD:a.ts"), /Math\.min/);
+        writeFileSync(join(dir, "README.md"), "Updated.\n");
+        return { action: "fix", body: "Updated.", commit: "Update docs" };
+      },
+    ],
+    verify: [
+      (keys) => {
+        assert.deepEqual(keys, [key, "a.ts:+3"]);
+        return verdict("resolved")(keys);
+      },
+    ],
+  });
+  const outcome = await run();
+  assert.match(store.threads[1].comments[1].body, /timed out after 30 minutes/);
+  assert.equal(outcome.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.deepEqual(outcome.commits, [
+    git(origin, "rev-parse", "ferns^"),
+    git(origin, "rev-parse", "ferns"),
+  ]);
+});
+
+test("a timeout that advances HEAD stops recovery before any later push", async (t) => {
+  const pushes = t.mock.method(Checkout.prototype, "push");
+
+  // Against the original PR head (no prior fix commits)
+  const firstRun = setup({
+    review: [review],
+    fix: [
+      (dir) => {
+        writeFileSync(join(dir, "bump.txt"), "1.0.1\n");
+        git(dir, "add", "bump.txt");
+        git(dir, "commit", "--quiet", "-m", "Implicit version bump");
+        throw new AgentTimeoutError("fixer: timed out after 1800s");
+      },
+      (dir) => {
+        writeFileSync(join(dir, "README.md"), "Updated.\n");
+        return { action: "fix", body: "Updated.", commit: "Update docs" };
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+  await assert.rejects(firstRun.run(), /checkout HEAD moved after thread 1 of 2 timed out/);
+  assert.equal(firstRun.calls.fix, 1);
+  assert.equal(firstRun.calls.verify, 0);
+  assert.equal(pushes.mock.callCount(), 0);
+  assert.equal(git(firstRun.origin, "rev-parse", "ferns"), firstRun.store.pr.headSha);
+  assert.deepEqual(firstRun.store.threads.map(status), ["fix", "fix"]);
+
+  // Against the last accepted commit after an earlier fix pushed
+  const secondRun = setup({
+    review: [{ ...review, findings: [...review.findings, { ...finding, line: 3 }] }],
+    fix: [
+      guard,
+      (dir) => {
+        writeFileSync(join(dir, "bump.txt"), "1.0.1\n");
+        git(dir, "add", "bump.txt");
+        git(dir, "commit", "--quiet", "-m", "Implicit version bump");
+        throw new AgentTimeoutError("fixer: timed out after 1800s");
+      },
+      (dir) => {
+        writeFileSync(join(dir, "README.md"), "Updated.\n");
+        return { action: "fix", body: "Updated.", commit: "Update docs" };
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+  await assert.rejects(secondRun.run(), /checkout HEAD moved after thread 2 of 3 timed out/);
+  assert.equal(secondRun.calls.fix, 2);
+  assert.equal(secondRun.calls.verify, 0);
+  assert.equal(pushes.mock.callCount(), 1);
+  const published = git(secondRun.origin, "rev-parse", "ferns");
+  assert.notEqual(published, secondRun.store.pr.headSha);
+  assert.equal(git(secondRun.origin, "show", "--name-only", "--format=", "ferns"), "a.ts");
+  assert.equal(secondRun.store.statuses?.[published].state, "error");
+  assert.deepEqual(secondRun.store.threads.map(status), ["verify", "fix", "fix"]);
+});
+
+test("a timeout retrying failed checks discards the original fix too", async () => {
+  const { store, run, work } = setup(
+    {
+      review: [review],
+      fix: [
+        guard,
+        (_, task) => {
+          assert.match(task, /Your fix failed the checks/);
+          throw new AgentTimeoutError("fixer: timed out after 60s");
+        },
+        reply,
+      ],
+      verify: [verdict("resolved")],
+    },
+    { config: { checks: ["false"], agentTimeoutMinutes: 1 } },
+  );
+  const outcome = await run();
+  assert.deepEqual(outcome.commits, []);
+  assert.deepEqual(store.threads.map(status), ["deferred", "resolved"]);
+  assert.match(store.threads[0].comments[1].body, /timed out after 1 minute\./);
+  assert.equal(git(work, "status", "--porcelain"), "");
+});
+
+test("host timeout recovery stops a detached child before the next thread commits", async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), "autoreview-detached-"));
+  const script = join(scratch, "steps.json");
+  const pidFile = join(scratch, "detached.pid");
+  const previousBin = process.env.AUTOREVIEW_COPILOT;
+  const previousScript = process.env.FAKE_COPILOT;
+  process.env.AUTOREVIEW_COPILOT = FAKE;
+  process.env.FAKE_COPILOT = script;
+  t.after(() => {
+    if (previousBin === undefined) {
+      delete process.env.AUTOREVIEW_COPILOT;
+    } else {
+      process.env.AUTOREVIEW_COPILOT = previousBin;
+    }
+    if (previousScript === undefined) {
+      delete process.env.FAKE_COPILOT;
+    } else {
+      process.env.FAKE_COPILOT = previousScript;
+    }
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already stopped by host recovery
+        }
+      }
+    }
+  });
+
+  writeFileSync(
+    script,
+    JSON.stringify([
+      { stdout: JSON.stringify(review) },
+      {
+        sleepMs: 60_000,
+        write: { partial: "unfinished" },
+        detachedWrite: {
+          delayMs: 1300,
+          files: { "leaked.txt": "written after timeout\n" },
+          pidFile,
+          doubleFork: true,
+          clearEnv: true,
+          inheritStdio: true,
+        },
+      },
+      {
+        sleepMs: 600,
+        write: { "README.md": "Growth is capped at 100.\n" },
+        stdout: JSON.stringify({
+          action: "fix",
+          body: "Documented it.",
+          commit: "Document the limit",
+        }),
+      },
+      { stdout: JSON.stringify(verdict("resolved")(["a.ts:+1"])) },
+    ]),
+  );
+
+  const { store, origin, work } = setup({});
+  const execution = new HostExecution();
+  const checkout = new Checkout(work, execution);
+  t.after(() => checkout.close());
+  const config = { ...DEFAULTS, checks: ["true"], agentTimeoutMinutes: 1 / 60 };
+  const usage = {};
+  const outcome = await deliberate({
+    number: 7,
+    config,
+    checkout,
+    reviewer: new MemoryForge(store, "reviewer-bot"),
+    fixer: new MemoryForge(store, "fixer-bot"),
+    agents: copilotAgents({ config, checkout, usage }),
+    usage,
+    push: true,
+    heavy: false,
+    force: false,
+    log: () => {},
+  });
+
+  assert.equal(existsSync(pidFile), true, "detached child never started");
+  const detachedPid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(Number.isInteger(detachedPid) && detachedPid > 0);
+  if (execution.contained) {
+    assert.equal(running(detachedPid), false);
+    assert.equal(checkout.dir, work);
+    assert.equal(existsSync(join(work, "leaked.txt")), false);
+  } else {
+    assert.notEqual(checkout.dir, work);
+  }
+  assert.equal(outcome.deferred, 1);
+  assert.equal(outcome.resolved, 1);
+  assert.deepEqual(store.threads.map(status), ["deferred", "resolved"]);
+  assert.equal(existsSync(join(checkout.dir, "partial")), false);
+  assert.equal(existsSync(join(checkout.dir, "leaked.txt")), false);
+  assert.equal(git(checkout.dir, "status", "--porcelain"), "");
+  assert.equal(git(origin, "show", "--name-only", "--format=", "ferns"), "README.md");
+});
+
+test("without OS containment, timeout recovery isolates the checkout so an escaped worker cannot pollute the next fix", async (t) => {
+  const previousBin = process.env.AUTOREVIEW_COPILOT;
+  const previousScript = process.env.FAKE_COPILOT;
+  const previousWorkspace = process.env.GITHUB_WORKSPACE;
+  const fakeDir = mkdtempSync(join(tmpdir(), "autoreview-isolated-timeout-"));
+  const script = join(fakeDir, "steps.json");
+  const pidFile = join(fakeDir, "detached.pid");
+  process.env.AUTOREVIEW_COPILOT = FAKE;
+  process.env.FAKE_COPILOT = script;
+  t.after(() => {
+    if (previousBin === undefined) {
+      delete process.env.AUTOREVIEW_COPILOT;
+    } else {
+      process.env.AUTOREVIEW_COPILOT = previousBin;
+    }
+    if (previousScript === undefined) {
+      delete process.env.FAKE_COPILOT;
+    } else {
+      process.env.FAKE_COPILOT = previousScript;
+    }
+    if (previousWorkspace === undefined) {
+      delete process.env.GITHUB_WORKSPACE;
+    } else {
+      process.env.GITHUB_WORKSPACE = previousWorkspace;
+    }
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited
+        }
+      }
+    }
+  });
+
+  writeFileSync(
+    script,
+    JSON.stringify([
+      { stdout: JSON.stringify(review) },
+      {
+        sleepMs: 60_000,
+        write: { partial: "unfinished" },
+        detachedWrite: {
+          delayMs: 1200,
+          files: { "leaked.txt": "written after timeout\n" },
+          pidFile,
+          doubleFork: true,
+          clearEnv: true,
+        },
+      },
+      {
+        sleepMs: 800,
+        write: { "README.md": "Growth is capped at 100.\n" },
+        stdout: JSON.stringify({
+          action: "fix",
+          body: "Documented it.",
+          commit: "Document the limit",
+        }),
+      },
+      { stdout: JSON.stringify(verdict("resolved")(["a.ts:+1"])) },
+    ]),
+  );
+
+  const { store, origin, work } = setup({});
+  process.env.GITHUB_WORKSPACE = work;
+  const checkout = new Checkout(work, new HostExecution({ containment: "none" }));
+  t.after(() => checkout.close());
+  const config = {
+    ...DEFAULTS,
+    checks: ['cd "$GITHUB_WORKSPACE" && grep -q "capped at 100" README.md && test ! -e leaked.txt'],
+    agentTimeoutMinutes: 1 / 60,
+  };
+  const usage = {};
+  const outcome = await deliberate({
+    number: 7,
+    config,
+    checkout,
+    reviewer: new MemoryForge(store, "reviewer-bot"),
+    fixer: new MemoryForge(store, "fixer-bot"),
+    agents: copilotAgents({ config, checkout, usage }),
+    usage,
+    push: true,
+    heavy: false,
+    force: false,
+    log: () => {},
+  });
+
+  const isolatedDir = checkout.dir;
+  assert.notEqual(isolatedDir, work);
+  const calls = readFileSync(`${script}.log`, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { cwd: string; workspace?: string; task: string });
+  assert.deepEqual(
+    calls.map((entry) => entry.workspace),
+    [work, work, isolatedDir, isolatedDir],
+  );
+  assert.doesNotMatch(calls[1].task, /fresh standalone checkout/);
+  assert.match(calls[2].task, /fresh standalone checkout without gitignored workflow setup/);
+  // The escaped double-forked, env-cleared worker wrote to the abandoned checkout only.
+  assert.equal(existsSync(join(work, "leaked.txt")), true);
+  assert.equal(existsSync(join(isolatedDir, "leaked.txt")), false);
+  assert.equal(outcome.deferred, 1);
+  assert.equal(outcome.resolved, 1);
+  assert.deepEqual(store.threads.map(status), ["deferred", "resolved"]);
+  assert.equal(git(isolatedDir, "status", "--porcelain"), "");
+  assert.equal(git(origin, "show", "--name-only", "--format=", "ferns"), "README.md");
+
+  await checkout.close();
+  assert.equal(checkout.dir, work);
+  assert.equal(existsSync(isolatedDir), false);
+});
+
+test("after uncontained checkout isolation, subsequent fixers are told about the reset so checks depending on workflow setup can pass", async (t) => {
+  const { store, origin, work } = setup({});
+  // Commit a .gitignore for workflow-installed tools and install one in the starting checkout.
+  writeFileSync(join(work, ".gitignore"), "node_modules/\n");
+  git(work, "add", ".gitignore");
+  git(work, "commit", "--quiet", "-m", "Ignore dependencies");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  const head = git(work, "rev-parse", "HEAD");
+  store.pr.headSha = head;
+  store.diff = git(work, "diff", "main..ferns");
+  store.failedChecks = {
+    [head]: [
+      {
+        name: "Checks / lint",
+        summary: "1 lint error",
+        output: "unused import",
+        url: "https://ci.example/runs/1",
+      },
+    ],
+  };
+
+  const installTool = (dir: string) => {
+    const binDir = join(dir, "node_modules", ".bin");
+    mkdirSync(binDir, { recursive: true });
+    const tool = join(binDir, "check-tool");
+    writeFileSync(tool, '#!/bin/sh\ngrep -q "capped at 100" README.md\n');
+    chmodSync(tool, 0o755);
+  };
+  installTool(work);
+
+  const execution = new HostExecution({ containment: "none" });
+  execution.recoverAfterTimeout = async () => false;
+  const checkout = new Checkout(work, execution);
+  t.after(() => checkout.close());
+
+  let fixCalls = 0;
+  const config = { ...DEFAULTS, checks: ["./node_modules/.bin/check-tool"] };
+  const outcome = await deliberate({
+    number: 7,
+    config,
+    checkout,
+    reviewer: new MemoryForge(store, "reviewer-bot"),
+    fixer: new MemoryForge(store, "fixer-bot"),
+    agents: {
+      review: async () => review,
+      fix: async (task) => {
+        fixCalls++;
+        if (fixCalls === 1) {
+          assert.doesNotMatch(task, /fresh standalone checkout/);
+          throw new AgentTimeoutError("fixer: timed out after 1800s");
+        }
+        if (fixCalls === 2) {
+          assert.match(task, /fresh standalone checkout without gitignored workflow setup/);
+          // Isolation dropped the gitignored tool from the new checkout without touching `work`.
+          assert.equal(existsSync(join(checkout.dir, "node_modules", ".bin", "check-tool")), false);
+          assert.equal(existsSync(join(work, "node_modules", ".bin", "check-tool")), true);
+          // Seeing the reset notice, the fixer restores prerequisites in the isolated checkout.
+          installTool(checkout.dir);
+          writeFileSync(join(checkout.dir, "README.md"), "Growth is capped at 100.\n");
+          return { action: "fix", body: "Documented it.", commit: "Document the limit" };
+        }
+        // Later CI fix calls in the same isolated run also receive the reset notice.
+        assert.match(task, /fresh standalone checkout without gitignored workflow setup/);
+        return { action: "reply", body: "Already covered by the pushed fix." };
+      },
+      verify: async (_task, keys) => verdict("resolved")(keys),
+    },
+    usage: {},
+    push: true,
+    heavy: false,
+    force: false,
+    log: () => {},
+  });
+
+  assert.equal(fixCalls, 3);
+  assert.equal(checkout.isolated, true);
+  assert.equal(outcome.deferred, 1);
+  assert.equal(outcome.resolved, 1);
+  assert.equal(git(origin, "show", "--name-only", "--format=", "ferns"), "README.md");
+  assert.equal(git(checkout.dir, "status", "--porcelain"), "");
+});
+
+test("cancellation during in-flight checkout isolation cleans up the temporary root and never switches dir after close", async (t) => {
+  const { store, work } = setup({});
+  let isolatedRoot = "";
+  let seedSignal: AbortSignal | undefined;
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let releaseSeed!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseSeed = resolve;
+  });
+
+  const execution = new HostExecution({ containment: "none" });
+  execution.recoverAfterTimeout = async () => false;
+  const checkout = new Checkout(work, execution, {
+    seed: async (source, target, options) => {
+      await seedCheckout(source, target, { head: options.head, extra: options.extra });
+      isolatedRoot = dirname(target.dir);
+      seedSignal = options.signal;
+      markStarted();
+      // Hold seeding open across deliberate()'s stop grace period and close().
+      await gate;
+    },
+  });
+  t.after(() => {
+    releaseSeed();
+    return checkout.close();
+  });
+
+  const stop = new AbortController();
+  const runPromise = deliberate({
+    number: 7,
+    config: DEFAULTS,
+    checkout,
+    reviewer: new MemoryForge(store, "reviewer-bot"),
+    fixer: new MemoryForge(store, "fixer-bot"),
+    agents: {
+      review: async () => review,
+      fix: async () => {
+        throw new AgentTimeoutError("fixer: timed out after 1800s");
+      },
+      verify: async (_task, keys) => verdict("resolved")(keys),
+    },
+    usage: {},
+    push: true,
+    heavy: false,
+    force: false,
+    signal: stop.signal,
+    stopGraceMs: 20,
+    log: () => {},
+  });
+
+  await started;
+  assert.equal(existsSync(join(isolatedRoot, "repo", ".git")), true);
+  stop.abort(new Error("cancelled by SIGTERM"));
+
+  // deliberate() exhausts stopGraceMs while seeding is still open.
+  await assert.rejects(runPromise, /cancelled by SIGTERM/);
+  assert.equal(seedSignal?.aborted, true);
+
+  // close() coordinates with the still-running isolation, deletes the root, and prevents dir switch.
+  let closed = false;
+  const closing = checkout.close().then(() => {
+    closed = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(closed, false);
+  releaseSeed();
+  await closing;
+
+  assert.equal(existsSync(isolatedRoot), false);
+  assert.equal(checkout.dir, work);
+  assert.equal(checkout.isolated, false);
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: work }).GITHUB_WORKSPACE, work);
+});
+
+test("a descendant snapshot failure during timeout recovery stops the run without deferring or continuing", async (t) => {
+  const previousBin = process.env.AUTOREVIEW_COPILOT;
+  const previousScript = process.env.FAKE_COPILOT;
+  const fakeDir = mkdtempSync(join(tmpdir(), "autoreview-capture-failure-"));
+  const script = join(fakeDir, "steps.json");
+  const pidFile = join(fakeDir, "detached.pid");
+  process.env.AUTOREVIEW_COPILOT = FAKE;
+  process.env.FAKE_COPILOT = script;
+  t.after(() => {
+    if (previousBin === undefined) {
+      delete process.env.AUTOREVIEW_COPILOT;
+    } else {
+      process.env.AUTOREVIEW_COPILOT = previousBin;
+    }
+    if (previousScript === undefined) {
+      delete process.env.FAKE_COPILOT;
+    } else {
+      process.env.FAKE_COPILOT = previousScript;
+    }
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited
+        }
+      }
+    }
+  });
+
+  writeFileSync(
+    script,
+    JSON.stringify([
+      { stdout: JSON.stringify(review) },
+      {
+        sleepMs: 60_000,
+        write: { partial: "unfinished" },
+        detachedWrite: {
+          delayMs: 10_000,
+          files: { "leaked.txt": "written after timeout\n" },
+          pidFile,
+          clearEnv: true,
+        },
+      },
+      {
+        write: { "README.md": "Growth is capped at 100.\n" },
+        stdout: JSON.stringify({
+          action: "fix",
+          body: "Documented it.",
+          commit: "Document the limit",
+        }),
+      },
+    ]),
+  );
+
+  let scans = 0;
+  const { store, origin, work } = setup({});
+  const checkout = new Checkout(
+    work,
+    new HostExecution({
+      containment: "none",
+      listProcesses: async (envKey) => {
+        if (++scans === 1) {
+          throw new Error("transient process scan failure");
+        }
+        return listProcesses(envKey);
+      },
+    }),
+  );
+  t.after(() => checkout.close());
+  const config = { ...DEFAULTS, checks: ["true"], agentTimeoutMinutes: 1 / 60 };
+  const usage = {};
+  await assert.rejects(
+    deliberate({
+      number: 7,
+      config,
+      checkout,
+      reviewer: new MemoryForge(store, "reviewer-bot"),
+      fixer: new MemoryForge(store, "fixer-bot"),
+      agents: copilotAgents({ config, checkout, usage }),
+      usage,
+      push: true,
+      heavy: false,
+      force: false,
+      log: () => {},
+    }),
+    /transient process scan failure/,
+  );
+
+  assert.deepEqual(store.threads.map(status), ["fix", "fix"]);
+  assert.equal(store.threads[0].comments.length, 1);
+  assert.equal(store.threads[1].comments.length, 1);
+  assert.equal(git(origin, "rev-parse", "ferns"), store.pr.headSha);
+});
+
+test("when a detached child holds stdio open and stop recovery fails, deliberate rejects without hanging or deferring", async (t) => {
+  const previousBin = process.env.AUTOREVIEW_COPILOT;
+  const previousScript = process.env.FAKE_COPILOT;
+  const fakeDir = mkdtempSync(join(tmpdir(), "autoreview-stop-deadline-"));
+  const script = join(fakeDir, "steps.json");
+  const pidFile = join(fakeDir, "detached.pid");
+  process.env.AUTOREVIEW_COPILOT = FAKE;
+  process.env.FAKE_COPILOT = script;
+  t.after(() => {
+    if (previousBin === undefined) {
+      delete process.env.AUTOREVIEW_COPILOT;
+    } else {
+      process.env.AUTOREVIEW_COPILOT = previousBin;
+    }
+    if (previousScript === undefined) {
+      delete process.env.FAKE_COPILOT;
+    } else {
+      process.env.FAKE_COPILOT = previousScript;
+    }
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited
+        }
+      }
+    }
+  });
+
+  writeFileSync(
+    script,
+    JSON.stringify([
+      { stdout: JSON.stringify(review) },
+      {
+        sleepMs: 60_000,
+        write: { partial: "unfinished" },
+        detachedWrite: {
+          delayMs: 60_000,
+          files: { "leaked.txt": "written after timeout\n" },
+          pidFile,
+          inheritStdio: true,
+        },
+      },
+      {
+        write: { "README.md": "Growth is capped at 100.\n" },
+        stdout: JSON.stringify({
+          action: "fix",
+          body: "Documented it.",
+          commit: "Document the limit",
+        }),
+      },
+    ]),
+  );
+
+  const { store, origin, work } = setup({});
+  const checkout = new Checkout(
+    work,
+    new HostExecution({
+      containment: "none",
+      recoverTimeoutMs: 200,
+      listProcesses: async () => [
+        { pid: 99_999_999, ppid: 1, pgid: 99_999_999, start: "1", zombie: false, tagged: true },
+      ],
+    }),
+  );
+  t.after(() => checkout.close());
+  const config = { ...DEFAULTS, checks: ["true"], agentTimeoutMinutes: 1 / 60 };
+  const usage = {};
+  const started = Date.now();
+  await assert.rejects(
+    deliberate({
+      number: 7,
+      config,
+      checkout,
+      reviewer: new MemoryForge(store, "reviewer-bot"),
+      fixer: new MemoryForge(store, "fixer-bot"),
+      agents: copilotAgents({ config, checkout, usage }),
+      usage,
+      push: true,
+      heavy: false,
+      force: false,
+      log: () => {},
+    }),
+    /timed-out host processes did not stop: 99999999/,
+  );
+
+  assert.ok(Date.now() - started < 5000, "deliberate hung waiting for inherited pipes to close");
+  assert.equal(existsSync(pidFile), true, "detached child never started");
+  assert.equal(running(Number(readFileSync(pidFile, "utf8").trim())), true);
+  assert.deepEqual(store.threads.map(status), ["fix", "fix"]);
+  assert.equal(store.threads[0].comments.length, 1);
+  assert.equal(store.threads[1].comments.length, 1);
+  assert.equal(git(origin, "rev-parse", "ferns"), store.pr.headSha);
 });
 
 test("a later fixer failure leaves the first fix published and ready for verification on rerun", async () => {
