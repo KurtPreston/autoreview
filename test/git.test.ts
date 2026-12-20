@@ -1,11 +1,11 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { changedFiles, Checkout, commentFingerprint, diffLines } from "../src/git.ts";
+import { changedFiles, Checkout, commentFingerprint, diffLines, seedCheckout } from "../src/git.ts";
 import { compose, plainText, readMarker } from "../src/markers.ts";
 import { ownPush } from "../src/trigger.ts";
 
@@ -229,6 +229,75 @@ test("isolating a checkout rebases GITHUB_WORKSPACE only when it names a replace
   assert.equal(checkout.env({ GITHUB_WORKSPACE: first }).GITHUB_WORKSPACE, second);
 
   await checkout.close();
+  assert.equal(checkout.isolated, false);
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, dir);
+});
+
+test("closing a checkout during in-flight isolation aborts seeding, removes its root, and keeps dir unchanged", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "autoreview-git-"));
+  execFileSync("git", ["init", "--quiet", dir]);
+  writeFileSync(join(dir, "a.txt"), "one\n");
+  execFileSync("git", ["-C", dir, "add", "-A"]);
+  execFileSync("git", [
+    "-C",
+    dir,
+    "-c",
+    "user.name=T",
+    "-c",
+    "user.email=t@e",
+    "commit",
+    "-qm",
+    "init",
+  ]);
+
+  let isolatedRoot = "";
+  let seedSignal: AbortSignal | undefined;
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let releaseSeed!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseSeed = resolve;
+  });
+
+  const checkout = new Checkout(dir, undefined, {
+    seed: async (source, target, options) => {
+      await seedCheckout(source, target, { head: options.head, extra: options.extra });
+      isolatedRoot = dirname(target.dir);
+      seedSignal = options.signal;
+      markStarted();
+      // Hold seeding open and resolve cleanly once released, simulating an abandoned seed
+      // finishing after close() was called.
+      await gate;
+    },
+  });
+  t.after(() => {
+    releaseSeed();
+    return checkout.close();
+  });
+  const head = await checkout.head();
+
+  const isolating = checkout.isolate(head);
+  await started;
+  assert.equal(existsSync(isolatedRoot), true);
+  assert.equal(seedSignal?.aborted, false);
+  assert.equal(checkout.dir, dir);
+  assert.equal(checkout.isolated, false);
+
+  let closed = false;
+  const closing = checkout.close().then(() => {
+    closed = true;
+  });
+  assert.equal(seedSignal?.aborted, true);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(closed, false);
+  releaseSeed();
+
+  await assert.rejects(isolating, /checkout closed/);
+  await closing;
+  assert.equal(existsSync(isolatedRoot), false);
+  assert.equal(checkout.dir, dir);
   assert.equal(checkout.isolated, false);
   assert.equal(checkout.env({ GITHUB_WORKSPACE: dir }).GITHUB_WORKSPACE, dir);
 });

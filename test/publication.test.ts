@@ -10,12 +10,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
 import { copilotAgents } from "../src/agents.ts";
 import { DEFAULTS } from "../src/config.ts";
-import { Checkout } from "../src/git.ts";
+import { Checkout, seedCheckout } from "../src/git.ts";
 import { deliberate, status } from "../src/loop.ts";
 import { readMarker } from "../src/markers.ts";
 import { MemoryForge } from "../src/memory.ts";
@@ -610,6 +610,83 @@ test("after uncontained checkout isolation, subsequent fixers are told about the
   assert.equal(outcome.resolved, 1);
   assert.equal(git(origin, "show", "--name-only", "--format=", "ferns"), "README.md");
   assert.equal(git(checkout.dir, "status", "--porcelain"), "");
+});
+
+test("cancellation during in-flight checkout isolation cleans up the temporary root and never switches dir after close", async (t) => {
+  const { store, work } = setup({});
+  let isolatedRoot = "";
+  let seedSignal: AbortSignal | undefined;
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let releaseSeed!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseSeed = resolve;
+  });
+
+  const execution = new HostExecution({ containment: "none" });
+  execution.recoverAfterTimeout = async () => false;
+  const checkout = new Checkout(work, execution, {
+    seed: async (source, target, options) => {
+      await seedCheckout(source, target, { head: options.head, extra: options.extra });
+      isolatedRoot = dirname(target.dir);
+      seedSignal = options.signal;
+      markStarted();
+      // Hold seeding open across deliberate()'s stop grace period and close().
+      await gate;
+    },
+  });
+  t.after(() => {
+    releaseSeed();
+    return checkout.close();
+  });
+
+  const stop = new AbortController();
+  const runPromise = deliberate({
+    number: 7,
+    config: DEFAULTS,
+    checkout,
+    reviewer: new MemoryForge(store, "reviewer-bot"),
+    fixer: new MemoryForge(store, "fixer-bot"),
+    agents: {
+      review: async () => review,
+      fix: async () => {
+        throw new AgentTimeoutError("fixer: timed out after 1800s");
+      },
+      verify: async (_task, keys) => verdict("resolved")(keys),
+    },
+    usage: {},
+    push: true,
+    heavy: false,
+    force: false,
+    signal: stop.signal,
+    stopGraceMs: 20,
+    log: () => {},
+  });
+
+  await started;
+  assert.equal(existsSync(join(isolatedRoot, "repo", ".git")), true);
+  stop.abort(new Error("cancelled by SIGTERM"));
+
+  // deliberate() exhausts stopGraceMs while seeding is still open.
+  await assert.rejects(runPromise, /cancelled by SIGTERM/);
+  assert.equal(seedSignal?.aborted, true);
+
+  // close() coordinates with the still-running isolation, deletes the root, and prevents dir switch.
+  let closed = false;
+  const closing = checkout.close().then(() => {
+    closed = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(closed, false);
+  releaseSeed();
+  await closing;
+
+  assert.equal(existsSync(isolatedRoot), false);
+  assert.equal(checkout.dir, work);
+  assert.equal(checkout.isolated, false);
+  assert.equal(checkout.env({ GITHUB_WORKSPACE: work }).GITHUB_WORKSPACE, work);
 });
 
 test("a descendant snapshot failure during timeout recovery stops the run without deferring or continuing", async (t) => {

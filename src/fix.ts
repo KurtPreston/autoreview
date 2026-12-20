@@ -78,7 +78,9 @@ export async function fixRound(
       }
       if (!contained) {
         run.log(`${position}: host containment unavailable; isolating checkout before continuing`);
-        await run.checkout.isolate(expectedHead, [pr.headSha, pr.baseSha, run.configSha]);
+        await run.checkout.isolate(expectedHead, [pr.headSha, pr.baseSha, run.configSha], {
+          signal: run.signal,
+        });
       }
       if (await run.checkout.dirty()) {
         throw new Error(`checkout still dirty after ${position} timed out`, { cause: error });
