@@ -4,7 +4,7 @@ name: Autoreview
 
 on:
   pull_request:
-    types: [opened, labeled, synchronize, reopened, ready_for_review]
+    types: [opened, labeled, synchronize, reopened, ready_for_review, edited]
   # A CI workflow failed; wake up so autofix can repair failing checks (Gitea 1.25+)
   workflow_run:
     types: [completed]

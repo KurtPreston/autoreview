@@ -137,17 +137,61 @@ test("autoreview's commits carry its trailer, and only its pushes skip a run", a
     "--trailer",
     "Autoreview-Comment: 42",
   );
-  assert.equal(await checkout.fixedComment(await checkout.head()), undefined);
+  const legacy = await checkout.head();
+  assert.equal(await checkout.fixedComment(legacy), undefined);
 
   // Only a push of autoreview's own commit is skipped, judged by the triggering commit when known
   assert.equal(await ownPush(checkout, own, { event: "synchronize" }), true);
   assert.equal(await ownPush(checkout, own, { event: "synchronize", sha: own }), true);
+  assert.equal(
+    await ownPush(checkout, own, { event: "synchronize", sha: own, before: person }),
+    true,
+  );
+  assert.equal(
+    await ownPush(checkout, own, { event: "synchronize", sha: own, before: legacy }),
+    false,
+  );
+  assert.equal(
+    await ownPush(checkout, legacy, { event: "synchronize", sha: legacy, before: person }),
+    false,
+  );
   assert.equal(await ownPush(checkout, own, { event: "synchronize", sha: person }), false);
   assert.equal(await ownPush(checkout, person, { event: "synchronize", sha: own }), true);
   assert.equal(await ownPush(checkout, own, { event: "synchronize", sha: "0".repeat(40) }), false);
   assert.equal(await ownPush(checkout, own, { event: "labeled", sha: own }), false);
   assert.equal(await ownPush(checkout, own, {}), false);
   assert.equal(await ownPush(checkout, person, { event: "synchronize" }), false);
+
+  // A merge commit carrying the trailer does not count as a single-commit fixer push
+  const tree = (await checkout.git("rev-parse", `${own}^{tree}`)).trim();
+  const merge = (
+    await checkout.git(
+      "commit-tree",
+      tree,
+      "-p",
+      person,
+      "-p",
+      legacy,
+      "-m",
+      "Merge\n\nAutoreview: fixer",
+    )
+  ).trim();
+  assert.equal(
+    await ownPush(checkout, merge, { event: "synchronize", sha: merge, before: person }),
+    false,
+  );
+
+  // Shallow clones still expose the raw parent header
+  const shallowDir = mkdtempSync(join(tmpdir(), "autoreview-shallow-"));
+  execFileSync("git", ["clone", "--quiet", "--depth", "1", `file://${dir}`, shallowDir]);
+  assert.equal(
+    await ownPush(new Checkout(shallowDir), legacy, {
+      event: "synchronize",
+      sha: legacy,
+      before: own,
+    }),
+    true,
+  );
 });
 
 test("uncommitted changes list every path, both sides of a rename, and checks run in a folder", async () => {

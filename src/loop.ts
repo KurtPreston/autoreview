@@ -143,6 +143,12 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
         "the project environment can't be prepared: the head isn't a branch of this repository",
     };
   }
+  if (config.waitForStack) {
+    const parent = await input.reviewer.stackParent(pr);
+    if (parent !== undefined) {
+      return { ...outcome, skipped: `waiting for #${parent} to merge` };
+    }
+  }
   if (input.notice) {
     await postNotice(input.reviewer, number, input.notice);
   }
@@ -263,8 +269,8 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
 
   // Recheck what the author's new commits settle, and review them
   const changes = roles.review ? await newChanges(run, pr) : undefined;
-  if (changes?.last) {
-    await recheck(run, pr, { last: changes.last, diff: changes.diff });
+  if (changes?.recheck) {
+    await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff });
   }
   const reviewed = changes ? await reviewNew(run, pr, changes) : false;
 

@@ -40,6 +40,27 @@ function stub(routes: Routes): { forge: Gitea; calls: Call[] } {
 
 const user = (login: string) => ({ login });
 
+test("only an open same-repository head matching the base blocks a stack", async () => {
+  const parent = { state: "open", head: { ref: "release", repo_id: 1 }, base: { repo_id: 1 } };
+  const { forge } = stub({
+    "GET /repos/o/r/pulls/7": {
+      ...parent,
+      number: 7,
+      title: "Child",
+      user: user("kurt"),
+      head: { ref: "child", repo_id: 1 },
+      base: { ref: "release", repo_id: 1 },
+    },
+    "GET /repos/o/r/pulls": [
+      { ...parent, number: 1, state: "closed" },
+      { ...parent, number: 2, head: { ref: "release", repo_id: 2 } },
+      { ...parent, number: 3, head: { ref: "other", repo_id: 1 } },
+      { ...parent, number: 4 },
+    ],
+  });
+  assert.equal(await forge.stackParent(await forge.pullRequest(7)), 4);
+});
+
 test("a pull request is read, with WIP titles counted as drafts", async () => {
   const { forge } = stub({
     "GET /repos/o/r/pulls/7": {

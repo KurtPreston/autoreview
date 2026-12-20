@@ -13,6 +13,7 @@ import type { Checkout } from "./git.ts";
 /** A pull request's state, held in memory. */
 export interface Store {
   pr: PullRequest;
+  stackParent?: Forge["stackParent"];
   diff: string;
   /** Overrides `diff`, such as to follow a dry run's local commits. */
   liveDiff?: () => Promise<string>;
@@ -40,6 +41,7 @@ export async function snapshot(forge: Forge, number: number): Promise<Store> {
   }
   return {
     pr,
+    stackParent: (pull) => forge.stackParent(pull),
     diff: await forge.diff(number),
     threads: await forge.threads(number),
     comments: await forge.comments(number),
@@ -85,6 +87,10 @@ export class MemoryForge implements Forge {
 
   async pullRequest(): Promise<PullRequest> {
     return structuredClone(this.store.pr);
+  }
+
+  async stackParent(pr: PullRequest): Promise<number | undefined> {
+    return this.store.stackParent?.(pr);
   }
 
   async diff(): Promise<string> {

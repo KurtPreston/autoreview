@@ -31,6 +31,8 @@ export interface Config {
   visual: boolean;
   /** Whether the fixer also notices and repairs failing CI checks on the pull request. */
   fixChecks: boolean;
+  /** Wait while the base branch has its own open pull request. */
+  waitForStack: boolean;
   /** Whether judgement calls are decided and flagged, or deferred to the author. */
   defer: DeferMode;
   /** Fix-and-verify rounds after the first review. */
@@ -65,6 +67,7 @@ export const DEFAULTS: Config = {
   heavyChecks: [],
   visual: false,
   fixChecks: true,
+  waitForStack: true,
   defer: "best-effort",
   maxRounds: 3,
   maxExchanges: 2,
@@ -146,6 +149,7 @@ export function parseConfig(raw: unknown): Config {
     heavyChecks: strings(raw.heavyChecks, DEFAULTS.heavyChecks, "heavyChecks"),
     visual: boolean(raw.visual, DEFAULTS.visual, "visual"),
     fixChecks: boolean(raw.fixChecks, DEFAULTS.fixChecks, "fixChecks"),
+    waitForStack: boolean(raw.waitForStack, DEFAULTS.waitForStack, "waitForStack"),
     defer: oneOf(raw.defer, DEFAULTS.defer, { key: "defer", options: DEFER_MODES }),
     maxRounds: count(raw.maxRounds, DEFAULTS.maxRounds, "maxRounds"),
     maxExchanges: count(raw.maxExchanges, DEFAULTS.maxExchanges, "maxExchanges"),
