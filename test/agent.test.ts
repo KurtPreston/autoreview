@@ -454,6 +454,26 @@ test("stop failures reject promptly without waiting for inherited stdio pipes to
   }
 });
 
+test("host execution preserves shell-local variables and literal dollar signs in check and agent args", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-args-"));
+  const execution = new HostExecution();
+  const checkout = new Checkout(dir, execution);
+  const checkCommand =
+    'value=ok; test "${value}" = ok && printf "%s|%s|%s" "${value}" \'$HOME\' \'${value}\'';
+  const result = await checkout.check(checkCommand);
+  assert.equal(result.ok, true, result.output);
+  assert.equal(result.output, "ok|$HOME|${value}");
+
+  const denied = 'value=ok; test "${value}" = ok && echo $HOME ${HOME} $$';
+  const { log } = await fake([{ stdout: JSON.stringify(answer) }]);
+  assert.deepEqual(
+    await runAgent(call({ cwd: dir, execution, permissions: fixerPermissions([denied]) }), {}),
+    answer,
+  );
+  const [{ args }] = await log();
+  assert.ok(args.includes(`shell(${denied})`), `agent args were expanded: ${JSON.stringify(args)}`);
+});
+
 test("process parsers handle unusual names, zombies, and macOS ps environment markers", () => {
   const fields = Array.from({ length: 19 }, (_, index) => String(index + 10));
   fields[0] = "1"; // ppid

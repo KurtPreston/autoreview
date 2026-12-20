@@ -41,6 +41,7 @@ export const KILL_AFTER_MS = 2000;
 const RECOVER_TIMEOUT_MS = 10_000;
 const RECOVER_POLL_MS = 25;
 const PROC_BATCH_SIZE = 32;
+const SYSTEMD_SCOPE_ARGS = ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no"];
 
 export interface ProcessInfo {
   pid: number;
@@ -111,7 +112,7 @@ export class HostExecution implements Execution {
       this.#units.add(unit);
       child = spawnGroup(
         "systemd-run",
-        ["--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, "--", bin, ...args],
+        [...SYSTEMD_SCOPE_ARGS, `--unit=${unit}`, "--", bin, ...args],
         { cwd, env: env ?? process.env },
       );
       this.#childUnits.set(child, unit);
@@ -340,7 +341,7 @@ function probeSystemd(): boolean {
     return false;
   }
   try {
-    execFileSync("systemd-run", ["--user", "--scope", "--quiet", "--collect", "--", "true"], {
+    execFileSync("systemd-run", [...SYSTEMD_SCOPE_ARGS, "--", "true"], {
       stdio: "ignore",
       timeout: 2000,
     });
