@@ -17,7 +17,7 @@ import {
 import { copilotAgents } from "../src/agents.ts";
 import { DEFAULTS } from "../src/config.ts";
 import { Checkout } from "../src/git.ts";
-import { HostExecution, parseProcStat, parsePsOutput } from "../src/processes.ts";
+import { HostExecution, listProcesses, parseProcStat, parsePsOutput } from "../src/processes.ts";
 import { validateAnswer, type Answer } from "../src/schemas.ts";
 
 const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
@@ -304,6 +304,65 @@ test("uncontained host recovery reports false and still cleans up best-effort wi
       assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
     }
   }
+});
+
+test("a transient failure snapshotting descendants still stops the CLI and fails recovery", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "autoreview-host-capture-fail-"));
+  const pidFile = join(dir, "clear-env.pid");
+  t.after(async () => {
+    if (!existsSync(pidFile)) {
+      return;
+    }
+    const pid = Number((await readFile(pidFile, "utf8")).trim());
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already stopped
+      }
+    }
+  });
+
+  await fake([
+    {
+      sleepMs: 60_000,
+      detachedWrite: {
+        delayMs: 10_000,
+        files: { [join(dir, "leaked.txt")]: "leaked\n" },
+        pidFile,
+        clearEnv: true,
+      },
+    },
+  ]);
+
+  const failure = new Error("transient process scan failure");
+  let scans = 0;
+  const execution = new HostExecution({
+    containment: "none",
+    listProcesses: async (envKey) => {
+      if (++scans === 1) {
+        throw failure;
+      }
+      return listProcesses(envKey);
+    },
+  });
+  const checkout = new Checkout(dir, execution);
+  const agents = copilotAgents({
+    config: { ...DEFAULTS, agentTimeoutMinutes: 1 / 60 },
+    checkout,
+    usage: {},
+  });
+
+  const started = Date.now();
+  await assert.rejects(agents.fix("slow clear-env"), AgentTimeoutError);
+  assert.ok(Date.now() - started < 5000, "the CLI was not stopped after snapshot failure");
+  await assert.rejects(execution.recoverAfterTimeout(), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /transient process scan failure/);
+    assert.equal(error.cause, failure);
+    return true;
+  });
+  assert.ok(scans >= 2, "subsequent recovery scan should still run");
 });
 
 test("process parsers handle unusual names, zombies, and macOS ps environment markers", () => {

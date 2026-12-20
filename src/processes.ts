@@ -54,6 +54,8 @@ export interface ProcessInfo {
 export interface HostExecutionOptions {
   /** `"auto"` uses OS cgroup containment when available; `"none"` disables it (mainly for tests). */
   containment?: "auto" | "none";
+  /** Injected for tests. */
+  listProcesses?: (envKey: string) => Promise<ProcessInfo[]>;
 }
 
 /**
@@ -65,6 +67,7 @@ export interface HostExecutionOptions {
 export class HostExecution implements Execution {
   readonly #envKey = `AUTOREVIEW_EXECUTION_${randomBytes(16).toString("hex")}`;
   readonly #containment: "auto" | "none";
+  readonly #listProcesses: (envKey: string) => Promise<ProcessInfo[]>;
   #systemd?: boolean;
   #units = new Set<string>();
   #childUnits = new WeakMap<ChildProcess, string>();
@@ -75,10 +78,12 @@ export class HostExecution implements Execution {
   #closed = new WeakSet<ChildProcess>();
   #stopped = new WeakSet<ChildProcess>();
   #capturing = new Set<Promise<void>>();
+  #captureError?: unknown;
   #recovering?: Promise<boolean>;
 
   constructor(options: HostExecutionOptions = {}) {
     this.#containment = options.containment ?? "auto";
+    this.#listProcesses = options.listProcesses ?? listProcesses;
   }
 
   /** Whether this host can contain launched commands in a cgroup scope. */
@@ -133,7 +138,7 @@ export class HostExecution implements Execution {
   }
 
   async recoverAfterTimeout(): Promise<boolean> {
-    if (this.#units.size === 0 && !this.#launchedUncontained) {
+    if (this.#units.size === 0 && !this.#launchedUncontained && this.#captureError === undefined) {
       return true;
     }
     await Promise.all(this.#capturing);
@@ -172,7 +177,9 @@ export class HostExecution implements Execution {
     // Record descendants before signaling so even env-clearing detached children stay tracked.
     const capture =
       child.pid !== undefined && child.exitCode === null && child.signalCode === null
-        ? this.#rememberDescendants(child.pid).catch(() => {})
+        ? this.#rememberDescendants(child.pid).catch((error: unknown) => {
+            this.#captureError ??= error;
+          })
         : Promise.resolve();
     this.#capturing.add(capture);
     try {
@@ -193,7 +200,7 @@ export class HostExecution implements Execution {
   }
 
   async #rememberDescendants(rootPid: number): Promise<void> {
-    const processes = await listProcesses(this.#envKey);
+    const processes = await this.#listProcesses(this.#envKey);
     const byPid = new Map(processes.map((info) => [info.pid, info]));
     const ancestors = ancestorsOf(byPid, process.pid);
     const children = childrenByParent(processes);
@@ -220,6 +227,15 @@ export class HostExecution implements Execution {
     if (this.#launchedUncontained) {
       await this.#recoverProcesses();
     }
+    if (this.#captureError !== undefined) {
+      const cause = this.#captureError;
+      this.#captureError = undefined;
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      throw new Error(
+        `failed to snapshot host descendants before stopping timed-out command: ${detail}`,
+        { cause },
+      );
+    }
     const contained = !this.#uncontained;
     this.#uncontained = false;
     return contained;
@@ -228,7 +244,7 @@ export class HostExecution implements Execution {
   async #recoverProcesses(): Promise<void> {
     const deadline = Date.now() + RECOVER_TIMEOUT_MS;
     for (;;) {
-      const processes = await listProcesses(this.#envKey);
+      const processes = await this.#listProcesses(this.#envKey);
       const { targets, protectedPgids, canSignalGroup } = findTargets(processes, this.#tracked);
       if (targets.length === 0) {
         this.#tracked.clear();
@@ -464,7 +480,7 @@ function findTargets(
   return { targets, protectedPgids, canSignalGroup };
 }
 
-async function listProcesses(envKey: string): Promise<ProcessInfo[]> {
+export async function listProcesses(envKey: string): Promise<ProcessInfo[]> {
   const marker = `${envKey}=1`;
   if (process.platform === "linux") {
     return listLinuxProcesses(marker);
