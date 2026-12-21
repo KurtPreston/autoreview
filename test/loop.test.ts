@@ -164,9 +164,20 @@ test("in blocking mode, findings for the author, or outside the diff, never reac
 });
 
 test("a rerun resumes: it verifies an answered thread and reviews nothing old", async () => {
+  let starts = 0;
   const { store, calls, run } = setup(
-    { verify: [verdict("resolved")] },
     {
+      verify: [
+        (keys) => {
+          assert.equal(starts, 1);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    {
+      prepareEnvironment: async () => {
+        starts++;
+      },
       seed: (store) => {
         // A previous run reviewed the head, and the fixer answered before it stopped
         const reviewed = {
@@ -207,6 +218,7 @@ test("a rerun resumes: it verifies an answered thread and reviews nothing old", 
     },
   );
   const outcome = await run();
+  assert.equal(starts, 1);
   assert.equal(calls.review, 0);
   assert.equal(calls.verify, 1);
   assert.equal(outcome.resolved, 1);
