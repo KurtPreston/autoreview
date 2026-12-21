@@ -8,7 +8,55 @@ import { copilotToken } from "../src/container-copilot.ts";
 import { Checkout } from "../src/git.ts";
 import { followCheckout, MemoryForge } from "../src/memory.ts";
 import { projectWorkspace } from "../src/workspace.ts";
-import { git, repository, setup } from "./harness.ts";
+import { git, reply, repository, seedFinding, setup, verdict } from "./harness.ts";
+
+test("an idle rerun skips setup, but a new thread on the same head still gets a container", async () => {
+  let starts = 0;
+  const { store, run, calls } = setup(
+    {
+      review: [{ summary: "Looks fine.", findings: [] }],
+      fix: [
+        () => {
+          assert.equal(starts, 2);
+          return reply();
+        },
+      ],
+      verify: [verdict("resolved")],
+    },
+    {
+      prepareEnvironment: async () => {
+        starts++;
+      },
+    },
+  );
+  await run();
+  assert.equal(starts, 1);
+  assert.match((await run()).skipped ?? "", /nothing new/);
+  assert.equal(starts, 1);
+
+  seedFinding(store);
+  assert.equal((await run()).resolved, 1);
+  assert.equal(starts, 2);
+  assert.deepEqual(calls, { review: 1, fix: 1, verify: 1 });
+});
+
+test("a CI-only repair starts the environment, but a repeat of the handled failure does not", async () => {
+  let starts = 0;
+  const { store, run } = setup(
+    { fix: [reply] },
+    {
+      prepareEnvironment: async () => {
+        starts++;
+      },
+    },
+  );
+  store.pr.labels = ["autofix"];
+  store.failedChecks = { [store.pr.headSha]: [{ name: "Tests" }] };
+  await run();
+  assert.equal(starts, 1);
+  assert.match((await run()).skipped ?? "", /nothing new/);
+  assert.equal(starts, 1);
+});
 
 test("container authentication rejects implicit, shared and locally resolved forge tokens", () => {
   const usesToken = (value: string) => value === "local-forge";

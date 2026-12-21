@@ -40,7 +40,7 @@ export interface Deliberation {
   reviewer: Forge;
   fixer: Forge;
   agents: Agents;
-  /** Prepare the project environment only after the pull request passes the skip checks. */
+  /** Prepare the project environment once, just before the first agent call. */
   prepareEnvironment?: () => Promise<void>;
   /** Agent calls per model, for the summary. */
   usage: Usage;
@@ -169,7 +169,7 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     reviewer: until(input.reviewer, signal),
     fixer: until(input.fixer, signal),
     checkout: until(input.checkout, signal),
-    agents: until(input.agents, signal),
+    agents: until(onDemandAgents(input), signal),
     roles,
     progress,
   };
@@ -203,10 +203,6 @@ async function deliberateFrom(
   if ((await checkout.head()) !== pr.headSha || (await checkout.dirty())) {
     throw new Error(`the checkout must be clean at the pull request's head ${pr.headSha}`);
   }
-  if (setUp.prepareEnvironment) {
-    await progress.working("Preparing project environment");
-    await setUp.prepareEnvironment();
-  }
 
   // Add convention files found in, or listed by, the folders the pull request changes, and the
   // instruction files whose patterns match its files
@@ -220,6 +216,27 @@ async function deliberateFrom(
   );
   const instructions = await instructionsFor({ dir: checkout.dir, changed });
   return deliberateRounds({ ...setUp, conventions, instructions, folders }, pr, outcome);
+}
+
+/** A previously reviewed head may still need a thread answer, verification or CI repair. */
+function onDemandAgents({ agents, prepareEnvironment, signal }: Deliberation): Agents {
+  if (!prepareEnvironment) {
+    return agents;
+  }
+
+  // Checks follow a fixer call, so no other path needs to start the container.
+  let ready: Promise<void> | undefined;
+  const afterSetup = async <T>(call: () => Promise<T>) => {
+    ready ??= prepareEnvironment();
+    await ready;
+    signal?.throwIfAborted();
+    return call();
+  };
+  return {
+    review: (task) => afterSetup(() => agents.review(task)),
+    fix: (task, deny) => afterSetup(() => agents.fix(task, deny)),
+    verify: (task, keys) => afterSetup(() => agents.verify(task, keys)),
+  };
 }
 
 /** Rejects with the signal's reason once it's aborted; never settles without a signal. */
