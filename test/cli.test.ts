@@ -214,6 +214,27 @@ test("two incremental pushes dispatch configured CI just once, after the final h
   assert.ok(finalStatus && writes.indexOf(finalStatus) < writes.indexOf(dispatches[0]), run.log());
 });
 
+/** Advance the pull request's branch in `origin` with a new author commit. */
+function advanceBranch(origin: string): { previous: string; next: string } {
+  const previous = branch(origin);
+  const tree = git(origin, "rev-parse", "ferns^{tree}");
+  const next = git(
+    origin,
+    "-c",
+    "user.name=Author",
+    "-c",
+    "user.email=author@example.com",
+    "commit-tree",
+    tree,
+    "-p",
+    previous,
+    "-m",
+    "Author commit",
+  );
+  git(origin, "update-ref", "refs/heads/ferns", next);
+  return { previous, next };
+}
+
 test("dispatch is skipped when the branch advances after the last fix without another push", async () => {
   let pushed = "";
   let theirs = "";
@@ -224,22 +245,7 @@ test("dispatch is skipped when the branch advances after the last fix without an
       lines: [2, 1],
       onWrite: (write, repo) => {
         if (!theirs && write.path === "/repos/o/r/pulls/7/comments/10/replies") {
-          pushed = branch(repo);
-          const tree = git(repo, "rev-parse", "ferns^{tree}");
-          theirs = git(
-            repo,
-            "-c",
-            "user.name=Author",
-            "-c",
-            "user.email=author@example.com",
-            "commit-tree",
-            tree,
-            "-p",
-            pushed,
-            "-m",
-            "Author commit",
-          );
-          git(repo, "update-ref", "refs/heads/ferns", theirs);
+          ({ previous: pushed, next: theirs } = advanceBranch(repo));
         }
       },
     },
@@ -256,6 +262,33 @@ test("dispatch is skipped when the branch advances after the last fix without an
     run.log(),
     new RegExp(`skipped dispatch: ferns moved from ${pushed.slice(0, 7)} to ${theirs.slice(0, 7)}`),
   );
+});
+
+test("a CLI run exits nonzero without dispatching when the branch moves between fixes", async () => {
+  let pushed = "";
+  let theirs = "";
+  const { url, origin, work, writes } = await pullRequest(
+    { dispatch: ["checks.yml"], maxRounds: 1 },
+    {},
+    {
+      lines: [2, 1],
+      onWrite: (write, repo) => {
+        if (!theirs && write.path === "/repos/o/r/pulls/7/comments/10/replies") {
+          ({ previous: pushed, next: theirs } = advanceBranch(repo));
+        }
+      },
+    },
+  );
+  const run = start(url, work, {
+    steps: [fixed, { ...fixed, write: { "README.md": "Growth is capped at 100.\n" } }],
+  });
+  assert.equal(await within(run.exited, 20_000, "the run"), 1, run.log());
+  assert.ok(pushed && theirs && pushed !== theirs, run.log());
+  assert.equal(branch(origin), theirs);
+  assert.match(run.log(), /"stopped":"ferns moved during the run; review the new head"/);
+  assert.ok(!writes.some((write) => write.path.endsWith("/dispatches")), run.log());
+  const statuses = writes.filter((write) => write.path === `/repos/o/r/statuses/${pushed}`);
+  assert.equal(statuses.at(-1)?.body?.state, "error", run.log());
 });
 
 test("a CLI run cancelled during a slow push marks the pushed commit stopped before exiting", async () => {
