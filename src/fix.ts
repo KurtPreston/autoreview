@@ -98,6 +98,9 @@ export async function fixRound(
     const result = await publishFix(run, pr, { answer, outcome, latest });
     if ("stopped" in result) {
       return result.stopped;
+    } else if ("rejected" in result) {
+      await notice(run, thread, result.rejected);
+      continue;
     } else if (run.push && result.commit) {
       await run.progress.round(round, `pushed fix for ${position}`, result.commit);
     }
@@ -111,7 +114,7 @@ export async function publishFix(
   run: Run,
   pr: PullRequest,
   { answer, outcome, latest }: { answer: Answer; outcome: Outcome; latest?: Comment },
-): Promise<{ answer: Answer; commit?: string } | { stopped: string }> {
+): Promise<{ answer: Answer; commit?: string } | { rejected: string } | { stopped: string }> {
   if (answer.action !== "fix") {
     return { answer };
   }
@@ -137,9 +140,7 @@ export async function publishFix(
         throw new Error("Could not restore the checkout after a rejected push.");
       }
       run.log(error.message);
-      return {
-        answer: { action: "defer", body: `${error.message} I discarded the unpublished fix.` },
-      };
+      return { rejected: `${error.message} I discarded the unpublished fix.` };
     }
   }
   outcome.commits.push(commit);

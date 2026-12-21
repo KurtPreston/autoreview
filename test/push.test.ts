@@ -8,7 +8,7 @@ import { AgentTimeoutError } from "../src/agent.ts";
 import { status } from "../src/loop.ts";
 import { readMarker } from "../src/markers.ts";
 import { HostExecution } from "../src/processes.ts";
-import { finding, fix, git, setup, verdict } from "./harness.ts";
+import { finding, fix, git, key, setup, verdict } from "./harness.ts";
 
 function rejectPushes(origin: string): string {
   const hook = join(origin, "hooks", "pre-receive");
@@ -114,6 +114,39 @@ test("a rejected middle fix cleans up files left untracked when .gitignore is re
   assert.equal(git(origin, "ls-tree", "ferns", ".gitignore", "build"), "");
   assert.deepEqual(store.threads.map(status), ["resolved", "deferred", "resolved"]);
   assert.match(store.threads[1].comments[1].body, /server rejected/);
+});
+
+test("a rejected fix on an outside reviewer's thread defers to the author via notice", async () => {
+  const { origin, store, run } = setup(
+    { fix: [fix("n * 3")] },
+    {
+      seed: (store) => {
+        store.pr.labels = ["autofix"];
+        store.threads.push({
+          id: "9",
+          key,
+          path: "a.ts",
+          line: 2,
+          side: "new",
+          resolved: false,
+          comments: [{ id: 90, author: "sam", body: "Should this clamp?", createdAt: "" }],
+        });
+      },
+    },
+  );
+  rejectPushes(origin);
+
+  const outcome = await run();
+  assert.deepEqual(outcome.commits, []);
+  assert.equal(outcome.deferred, 1);
+  assert.equal(status(store.threads[0]), "deferred");
+  const reply = store.threads[0].comments[1].body;
+  assert.match(reply, /\*\*Autoreview\*\* · for the author\b/);
+  assert.match(reply, /server rejected/);
+  assert.doesNotMatch(reply, /@sam/);
+  assert.equal(readMarker(reply)?.kind, "verdict");
+  assert.equal(readMarker(reply)?.deferred, true);
+  assert.ok(store.pr.labels.includes("needs-author"));
 });
 
 test("a rejected CI fix leaves the summary and author deferral on the published head", async () => {

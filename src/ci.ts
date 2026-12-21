@@ -92,6 +92,11 @@ export async function fixCi(run: Run, pr: PullRequest, outcome: Outcome): Promis
   const result = await publishFix(run, pr, { answer, outcome });
   if ("stopped" in result) {
     return { acted: true, stopped: result.stopped };
+  } else if ("rejected" in result) {
+    await postCiComment(run, pr.headSha, {
+      answer: { action: "defer", body: result.rejected },
+    });
+    return { acted: true };
   } else if (run.push && result.commit) {
     await run.progress.working("Pushed CI fix", result.commit);
   }
