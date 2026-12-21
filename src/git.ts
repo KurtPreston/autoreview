@@ -74,16 +74,41 @@ async function hasCommit(dir: string, commit: string, signal?: AbortSignal): Pro
   }
 }
 
+/** The server refused the fix without advancing the branch. */
+export class PushRejected extends Error {}
+
 async function pushFrom(dir: string, branch: string, commit: string): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
   try {
-    await execGit(dir, "push", "--quiet", "origin", `${commit}:refs/heads/${branch}`);
+    await exec("git", ["-C", dir, "push", "--porcelain", "origin", `${commit}:${ref}`], {
+      env: { ...process.env, LC_ALL: "C" },
+    });
     return true;
   } catch (error) {
-    const message = String((error as { stderr?: string }).stderr ?? error);
-    if (/rejected|non-fast-forward|fetch first/.test(message)) {
-      return false;
+    // Only trust per-ref reports. Raw diagnostics can contain the authenticated origin URL.
+    const report = error instanceof Error && "stdout" in error ? String(error.stdout) : "";
+    const rejection = /^!\t[^\t\n]+\t\[(remote rejected|rejected)\]/m.exec(report);
+    if (!rejection) {
+      throw new Error(
+        "Git push failed without a rejection report. Check connectivity and push access.",
+      );
     }
-    throw error;
+
+    // A server-side hook can refuse a fast-forward, or lose a race with another writer.
+    const parent = (await execGit(dir, "rev-parse", `${commit}^`)).trim();
+    const remote = await execGit(dir, "ls-remote", "--exit-code", "--refs", "origin", ref).catch(
+      () => {
+        throw new Error("Could not verify the remote branch after a rejected push.");
+      },
+    );
+    if (remote.trim() !== `${parent}\t${ref}`) {
+      return false;
+    } else if (rejection[1] === "remote rejected") {
+      throw new PushRejected(
+        "The server rejected this fix without moving the branch. Check repository rules and push permissions.",
+      );
+    }
+    throw new Error("Git rejected the push but the remote branch has not moved.");
   }
 }
 

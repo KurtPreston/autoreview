@@ -3,8 +3,8 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { AgentTimeoutError } from "./agent.ts";
 import { CONFIG_FILE, type FolderConfig } from "./config.ts";
-import type { PullRequest, Thread } from "./forge.ts";
-import { commentFingerprint, type FixedComment } from "./git.ts";
+import type { Comment, PullRequest, Thread } from "./forge.ts";
+import { commentFingerprint, type FixedComment, PushRejected } from "./git.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, type Marker } from "./markers.ts";
 import { common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
@@ -95,27 +95,54 @@ export async function fixRound(
     }
 
     // Only cite a commit after its push succeeds. Dry runs keep both sides local.
-    const commit =
-      answer.action === "fix"
-        ? await run.checkout.commitAll(
-            `${pr.headRef}: ${answer.commit}`,
-            latest ? { id: latest.id, body: latest.body } : undefined,
-          )
-        : undefined;
-    if (commit) {
-      if (run.push) {
-        if (!(await run.checkout.push(pr.headBranch ?? pr.headRef))) {
-          return `${pr.headRef} moved during the run; a newer run will continue`;
-        }
-        await run.progress.round(round, `pushed fix for ${position}`, commit);
-      }
-      outcome.commits.push(commit);
-    } else if (answer.action === "fix") {
-      answer = { action: "reply", body: answer.body, decision: answer.decision };
+    const result = await publishFix(run, pr, { answer, outcome, latest });
+    if ("stopped" in result) {
+      return result.stopped;
+    } else if (run.push && result.commit) {
+      await run.progress.round(round, `pushed fix for ${position}`, result.commit);
     }
-    await answerThread(run, { thread, answer, commit });
+    await answerThread(run, { thread, ...result });
   }
   return undefined;
+}
+
+/** Publish a checked thread or CI fix, leaving only accepted changes for the next fix. */
+export async function publishFix(
+  run: Run,
+  pr: PullRequest,
+  { answer, outcome, latest }: { answer: Answer; outcome: Outcome; latest?: Comment },
+): Promise<{ answer: Answer; commit?: string } | { stopped: string }> {
+  if (answer.action !== "fix") {
+    return { answer };
+  }
+  const commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, latest);
+  if (!commit) {
+    return { answer: { action: "reply", body: answer.body, decision: answer.decision } };
+  }
+
+  if (run.push) {
+    try {
+      if (!(await run.checkout.push(pr.headBranch ?? pr.headRef))) {
+        return { stopped: `${pr.headRef} moved during the run; review the new head` };
+      }
+    } catch (error) {
+      if (!(error instanceof PushRejected)) {
+        throw error;
+      }
+      // Restore the last published tree in the fixer's checkout, not the host's push workspace.
+      const published = outcome.commits.at(-1) ?? pr.headSha;
+      await run.checkout.git("checkout", "--quiet", "--detach", published);
+      if ((await run.checkout.head()) !== published || (await run.checkout.dirty())) {
+        throw new Error("Could not restore the checkout after a rejected push.");
+      }
+      run.log(error.message);
+      return {
+        answer: { action: "defer", body: `${error.message} I discarded the unpublished fix.` },
+      };
+    }
+  }
+  outcome.commits.push(commit);
+  return { answer, commit };
 }
 
 /**
@@ -143,7 +170,7 @@ async function recoverMissingReply(
   if (checkoutHead !== pr.headSha || currentHead !== pr.headSha) {
     return {
       threads: [],
-      stopped: `${pr.headRef} moved during the run; a newer run will continue`,
+      stopped: `${pr.headRef} moved during the run; review the new head`,
     };
   }
   const fresh = await run.reviewer.threads(run.number);

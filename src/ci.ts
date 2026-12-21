@@ -1,7 +1,7 @@
 /** Fixing failing CI checks on the pull request's head commit. */
 import type { FailedCheck, PullRequest } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
-import { checked, checkSets, checksList, heavyDeny, runnable } from "./fix.ts";
+import { checked, checkSets, checksList, heavyDeny, publishFix, runnable } from "./fix.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
@@ -88,29 +88,14 @@ export async function fixCi(run: Run, pr: PullRequest, outcome: Outcome): Promis
     await run.checkout.discard();
   }
 
-  // Commit a fix; one that changed nothing becomes a reply
-  let commit: string | undefined;
-  if (answer.action === "fix") {
-    commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`);
-    if (commit) {
-      outcome.commits.push(commit);
-    } else {
-      answer = { action: "reply", body: answer.body };
-    }
-  }
-
   // Push before commenting, so the commit the comment cites exists
-  if (run.push && commit) {
-    const head = await run.checkout.head();
-    if (!(await run.checkout.push(pr.headBranch ?? pr.headRef))) {
-      return {
-        acted: true,
-        stopped: `${pr.headRef} moved during the run; a newer run will continue`,
-      };
-    }
-    await run.progress.working("Pushed CI fix", head);
+  const result = await publishFix(run, pr, { answer, outcome });
+  if ("stopped" in result) {
+    return { acted: true, stopped: result.stopped };
+  } else if (run.push && result.commit) {
+    await run.progress.working("Pushed CI fix", result.commit);
   }
-  await postCiComment(run, pr.headSha, { answer, commit });
+  await postCiComment(run, pr.headSha, result);
   return { acted: true };
 }
 

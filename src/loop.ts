@@ -176,7 +176,11 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
   const work = deliberateFrom(run, pr, outcome);
   try {
     const result = await Promise.race([work, aborted(signal)]);
-    await progress.done(describeOutcome(result));
+    if (result.stopped) {
+      await progress.failed(`Stopped: ${result.stopped}`);
+    } else {
+      await progress.done(describeOutcome(result));
+    }
     return result;
   } catch (error) {
     const ending = signal?.aborted ? "Stopped" : "Failed";
@@ -326,9 +330,6 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
 
 /** One line on how a run ended, for its commit status. */
 function describeOutcome(outcome: Outcome): string {
-  if (outcome.stopped) {
-    return `Stopped: ${outcome.stopped}`;
-  }
   if (outcome.skipped) {
     return "Nothing new to review, and no open threads";
   }

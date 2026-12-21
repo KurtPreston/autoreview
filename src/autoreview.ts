@@ -175,7 +175,9 @@ async function main(): Promise<void> {
 
     // Dispatch once for the final head, never for a branch that moved under us.
     const pushed = outcome.commits.at(-1);
-    if (!dryRun && !outcome.stopped && pushed) {
+    if (outcome.stopped) {
+      process.exitCode = 1;
+    } else if (!dryRun && pushed) {
       await dispatchAfterPush({
         forge: roles.fixer,
         pr,

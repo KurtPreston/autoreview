@@ -132,11 +132,9 @@ export function setup(
     nextId: 1,
   };
   options.seed?.(store);
-  if (options.dryRun) {
-    followCheckout(store, new Checkout(work));
-  }
 
-  // Agents play back the script, counting calls
+  // Scripted fixers must follow the active checkout if timeout recovery replaces it.
+  let checkout: Checkout;
   const calls = { review: 0, fix: 0, verify: 0 };
   const reviews: string[] = [];
   const denied: string[][] = [];
@@ -149,7 +147,7 @@ export function setup(
       denied.push(deny);
       const step = script.fix?.[calls.fix++];
       assert.ok(step, "unexpected fixer call");
-      return step(work, task);
+      return step(checkout.dir, task);
     },
     verify: async (task, keys) => {
       const step = script.verify?.[calls.verify++];
@@ -159,11 +157,15 @@ export function setup(
   };
 
   const config: Config = parseConfig({ checks: ["true"], ...options.config });
-  const run = () =>
-    deliberate({
+  const run = () => {
+    checkout = new Checkout(work);
+    if (options.dryRun) {
+      followCheckout(store, checkout);
+    }
+    return deliberate({
       number: 7,
       config,
-      checkout: new Checkout(work),
+      checkout,
       reviewer: new MemoryForge(store, "reviewer-bot"),
       fixer: new MemoryForge(store, "fixer-bot"),
       agents,
@@ -175,7 +177,8 @@ export function setup(
       configSha: options.trustBase ? store.pr.baseSha : undefined,
       signal: options.signal,
       log: () => {},
-    });
+    }).finally(() => checkout.close());
+  };
   return { store, work, origin, calls, reviews, denied, agents, run };
 }
 
