@@ -140,6 +140,8 @@ On Gitea, runs start on pull request events and on failed CI workflows (`workflo
 
 Use a dev container when the agents and checks need the same tools developers use. The project defines the environment; the person running autoreview chooses whether to use it.
 
+Autoreview starts the container just before the first agent call. A repeat run on an already reviewed commit with an unchanged target branch skips startup unless a thread or failing CI check still needs an agent.
+
 | How you run it                               | What happens                                                                  |
 | -------------------------------------------- | ----------------------------------------------------------------------------- |
 | Default                                      | Run on the host, even if the project has a dev container. No Docker required. |
