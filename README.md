@@ -47,7 +47,8 @@ Rules that keep a deliberation from running away:
 - A run with nothing new to review and no open threads posts nothing.
 - A run started by a push of autoreview's own commit does nothing. Fix commits carry an
   `Autoreview: fixer` trailer, so this works even when one identity does everything.
-- If someone else advances the branch, the next conflicting push is rejected. The run stops without posting a reply for that fix. Earlier pushes and replies stand.
+- If the server rejects a fix and the branch hasn't moved, autoreview discards that fix, defers it to the author and continues. Check repository rules and push permissions, especially for workflow files.
+- If someone else advances the branch, the next conflicting push stops the run without posting a reply for that fix. Earlier pushes and replies stand. The run exits unsuccessfully and marks the last head it worked on as an error.
 
 All state lives in the pull request. Each comment ends with a hidden marker (`<!-- autoreview {…} -->`), so a later run can verify posted answers without asking the fixer to repeat them.
 
