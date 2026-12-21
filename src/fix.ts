@@ -132,6 +132,7 @@ export async function publishFix(
       // Restore the last published tree in the fixer's checkout, not the host's push workspace.
       const published = outcome.commits.at(-1) ?? pr.headSha;
       await run.checkout.git("checkout", "--quiet", "--detach", published);
+      await run.checkout.discard();
       if ((await run.checkout.head()) !== published || (await run.checkout.dirty())) {
         throw new Error("Could not restore the checkout after a rejected push.");
       }

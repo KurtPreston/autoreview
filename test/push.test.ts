@@ -1,7 +1,7 @@
 /** Exercise push failures against a bare origin, including a server-side policy rejection. */
 import "./scratch.ts";
 import assert from "node:assert/strict";
-import { unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
@@ -72,6 +72,49 @@ for (const isolated of [false, true]) {
     assert.ok(store.pr.labels.includes("needs-author"));
   });
 }
+
+test("a rejected middle fix cleans up files left untracked when .gitignore is restored", async () => {
+  let hook = "";
+  const { origin, store, run } = setup(
+    {
+      review: [
+        {
+          summary: "Three problems.",
+          findings: [finding, { ...finding, line: 1 }, { ...finding, line: 3 }],
+        },
+      ],
+      fix: [
+        fix("n * 3"),
+        (dir) => {
+          hook = rejectPushes(origin);
+          writeFileSync(join(dir, ".gitignore"), "build/\n");
+          return { action: "fix", body: "Not published.", commit: "Ignore build output" };
+        },
+        (dir) => {
+          unlinkSync(hook);
+          assert.equal(existsSync(join(dir, "build")), false);
+          assert.equal(git(dir, "rev-parse", "HEAD"), git(origin, "rev-parse", "ferns"));
+          assert.equal(git(dir, "status", "--porcelain"), "");
+          return fix("n * 4")(dir);
+        },
+      ],
+      verify: [verdict("resolved")],
+    },
+    {
+      config: {
+        checks: ["if [ -f .gitignore ]; then mkdir -p build && printf artifact > build/out; fi"],
+      },
+    },
+  );
+
+  const outcome = await run();
+  const head = git(origin, "rev-parse", "ferns");
+  const parent = git(origin, "rev-parse", "ferns^");
+  assert.deepEqual(outcome.commits, [parent, head]);
+  assert.equal(git(origin, "ls-tree", "ferns", ".gitignore", "build"), "");
+  assert.deepEqual(store.threads.map(status), ["resolved", "deferred", "resolved"]);
+  assert.match(store.threads[1].comments[1].body, /server rejected/);
+});
 
 test("a rejected CI fix leaves the summary and author deferral on the published head", async () => {
   const { origin, store, work, run } = setup({ fix: [fix("n * 4")] });
