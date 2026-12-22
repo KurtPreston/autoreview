@@ -37,7 +37,7 @@ export async function reviewHistory(
   const round = last.round;
   if (
     (round !== undefined &&
-      (!Number.isSafeInteger(round) || round < 1 || round > run.config.maxRounds + 1)) ||
+      (!Number.isSafeInteger(round) || round < 1 || round > run.config.maxRounds)) ||
     (last.nextRound !== undefined &&
       (!Array.isArray(last.nextRound) ||
         !last.nextRound.every((id) => typeof id === "number" && Number.isSafeInteger(id))))

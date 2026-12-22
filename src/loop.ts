@@ -413,6 +413,22 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     run.nextRound = undefined;
   }
 
+  // Threads still open at the round cap go to the author before CI repair, so pausing at CI
+  // doesn't carry a capped round over to new outside reviews.
+  if ((run.round ?? 1) > config.maxRounds) {
+    for (const thread of await run.reviewer.threads(number)) {
+      if (hasMove(run, status(thread))) {
+        await notice(
+          run,
+          thread,
+          `Still unsettled after ${config.maxRounds} rounds, so this is yours to decide.`,
+        );
+      }
+    }
+  }
+  run.round = undefined;
+  run.nextRound = undefined;
+
   // Notice and repair failing CI checks on the pull request's head
   const ci = await fixCi(run, pr, outcome);
   if (ci.stopped) {
@@ -426,16 +442,6 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     return { ...outcome, skipped: "nothing new to review, and no open threads" };
   }
 
-  // Threads still open at the round cap go to the author
-  for (const thread of await run.reviewer.threads(number)) {
-    if (hasMove(run, status(thread))) {
-      await notice(
-        run,
-        thread,
-        `Still unsettled after ${config.maxRounds} rounds, so this is yours to decide.`,
-      );
-    }
-  }
   await summarise(run, pr, outcome);
   return outcome;
 }

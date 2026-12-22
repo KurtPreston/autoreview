@@ -398,23 +398,87 @@ test("consecutive CI pauses at the round cap preserve the cap and defer unsettle
     options,
   );
 
-  // Run 1 finishes the last round with an unsettled follow-up and pauses at CI.
+  // Run 1 finishes the last round with an unsettled follow-up, defers it at the cap, and pauses at CI.
   const first = await env.run();
   assert.match(first.paused ?? "", /failing CI/);
-  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.round, 2);
+  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.round, undefined);
+  assert.match(env.store.threads[0].comments.at(-1)?.body ?? "", /Still unsettled after 1 rounds/);
 
-  // Run 2 skips the round loop and pauses at CI again without dropping the saved round.
+  // Run 2 skips the round loop and pauses at CI again without reopening the deferred thread.
   const second = await env.run();
   assert.match(second.paused ?? "", /failing CI/);
-  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.round, 2);
+  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.round, undefined);
 
-  // Run 3 finishes at the cap instead of granting the follow-up another round.
+  // Run 3 finishes and summarizes instead of granting the follow-up another round.
   env.store.failedChecks = {};
   options.fixCutoff = new AbortController().signal;
   const done = await env.run();
   assert.equal(done.resolved, 0);
   assert.equal(done.deferred, 1);
   assert.deepEqual(env.calls, { review: 1, fix: 1, verify: 1 });
+  assert.match(env.store.threads[0].comments.at(-1)?.body ?? "", /Still unsettled after 1 rounds/);
+  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.kind, "summary");
+});
+
+test("a new outside thread submitted between consecutive CI pauses at the round cap gets answered", async () => {
+  let cutoff = new AbortController();
+  const options = {
+    fixCutoff: cutoff.signal,
+    config: { maxRounds: 1 },
+    seed(store: Store) {
+      store.failedChecks = { [store.pr.headSha]: [{ name: "Checks" }] };
+    },
+  };
+  const env = setup(
+    {
+      review: [{ summary: "One problem.", findings: [finding] }],
+      fix: [reply, reply],
+      verify: [
+        (keys) => {
+          cutoff.abort();
+          return verdict("follow-up")(keys);
+        },
+        (keys) => {
+          assert.deepEqual(keys, ["README.md:+1"]);
+          cutoff.abort();
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    options,
+  );
+
+  // Run 1 finishes the final round with an unsettled follow-up and pauses at CI.
+  const first = await env.run();
+  assert.match(first.paused ?? "", /failing CI/);
+
+  // Before Run 2, another bot submits a new thread on the same head.
+  env.store.threads.push({
+    id: "90",
+    key: "README.md:+1",
+    path: "README.md",
+    line: 1,
+    side: "new",
+    resolved: false,
+    comments: [
+      { id: 90, author: "lint-bot[bot]", bot: true, body: "Trailing space.", createdAt: "" },
+    ],
+  });
+
+  // Run 2 answers and resolves only the new thread, then pauses at CI again.
+  cutoff = new AbortController();
+  options.fixCutoff = cutoff.signal;
+  const second = await env.run();
+  assert.match(second.paused ?? "", /failing CI/);
+  assert.equal(env.store.threads[1].resolved, true);
+
+  // Run 3 summarizes: the new thread resolved while the capped follow-up stayed deferred.
+  env.store.failedChecks = {};
+  options.fixCutoff = new AbortController().signal;
+  const done = await env.run();
+  assert.equal(done.resolved, 1);
+  assert.equal(done.deferred, 1);
+  assert.deepEqual(env.calls, { review: 1, fix: 2, verify: 2 });
   assert.match(env.store.threads[0].comments.at(-1)?.body ?? "", /Still unsettled after 1 rounds/);
   assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.kind, "summary");
 });
