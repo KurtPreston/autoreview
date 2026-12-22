@@ -8,8 +8,9 @@ explicit checkpoint instead of losing the last turn to the runner's timeout.
 ## Scope
 
 Targeted checks for both thread and CI fixes, a configurable action and CLI
-budget, and resumption from PR state. No automatic job chaining, workflow
-permission changes, severity filters, model changes or new round limits.
+budget, resumption from PR state, and progressive severity filters for new
+findings. No automatic job chaining, workflow permission changes, model
+changes or new round limits.
 
 ## Execution rules
 
@@ -58,6 +59,15 @@ templates. Validate configurable limits; local CLI runs default to unlimited.
 Stop in-flight agents and checks at the work deadline, clean up unpublished
 edits and checkpoint. Preserve ordinary call timeouts, cancellation and real
 failures. Test deadline handling, retries, input wiring and cleanup.
+
+### Phase 4: Raise the bar for new findings in later rounds
+
+Round 1 accepts all severities. New findings entering round 2 must be at least
+minor. From round 3 on, only major and blocker findings open new threads.
+Keep lower-severity findings as nonblocking notes, not fixer work or author
+deferrals. Apply this when verifying the preceding round, including across a
+budget pause. Preserve existing threads, follow-ups and outside comments.
+Test the boundaries, the round cap and checkpoint resumption.
 
 ## Obstacles
 
