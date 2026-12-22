@@ -157,6 +157,7 @@ export class DevContainer implements Execution {
       await this.close().catch((cleanupError) =>
         options.log(`dev container cleanup failed: ${(cleanupError as Error).message}`),
       );
+      options.signal?.throwIfAborted();
       const reason = timeout.aborted ? "timed out after 15 minutes" : (error as Error).message;
       throw new Error(`dev container setup failed: ${reason}`, { cause: error });
     } finally {

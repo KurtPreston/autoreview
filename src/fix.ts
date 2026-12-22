@@ -26,6 +26,14 @@ export async function fixRound(
     }
     threads = recovery.threads;
   }
+  // A partial verification may have posted findings or follow-ups for the next round.
+  if (run.nextRound?.length) {
+    const nextRound = new Set(run.nextRound);
+    threads = threads.filter((thread) => {
+      const latest = thread.comments.at(-1);
+      return latest === undefined || !nextRound.has(latest.id);
+    });
+  }
   let deny: string[] | undefined;
   for (const [index, thread] of threads.entries()) {
     const latest = thread.comments.at(-1);
@@ -55,6 +63,10 @@ export async function fixRound(
       thread: describe(thread),
       excerpt: await run.checkout.excerpt(thread.path, thread.line),
     });
+    if (!(await admitFix(run))) {
+      outcome.paused = `Round ${round}: ${position} still needs an answer.`;
+      break;
+    }
     let answer: Answer;
     try {
       answer = await run.agents.fix(task, deny);
@@ -202,6 +214,15 @@ function matchesFixed(thread: Thread, fixed: FixedComment): boolean {
   );
 }
 
+/** Ensure the environment is ready without starting setup or a fix after the admission cutoff. */
+export async function admitFix(run: Run): Promise<boolean> {
+  if (run.fixCutoff?.aborted) {
+    return false;
+  }
+  await run.prepareEnvironment?.();
+  return !run.fixCutoff?.aborted;
+}
+
 /**
  * Run the checks on a fix; a failing fix gets one more try in the same session, then is
  * dropped and deferred. The retry may not run the `deny` commands either.
@@ -220,7 +241,7 @@ export async function checked(
   const retry = await run.agents.fix(
     [
       "## Your fix failed the checks",
-      "Your changes are still in place. Fix what the checks report, or answer `defer`. Answer with only the JSON object.",
+      "Your changes are still in place. Fix what the checks report, or answer `defer`. Run only the smallest relevant test or reproduction; Autoreview will rerun the checks. Answer with only the JSON object.",
       "```",
       failure,
       "```",
@@ -321,7 +342,10 @@ export async function failingCheck(run: Run): Promise<string | undefined> {
       return `${folder} is gone, and no folder took its ${CONFIG_FILE} unchanged, so its checks (${commands}) couldn't run. Keep the folder, or move it whole with its ${CONFIG_FILE} unchanged.`;
     }
     for (const { command } of checks) {
-      const result = await run.checkout.check(command, { cwd: folder, signal: run.signal });
+      const result = await run.checkout.check(command, {
+        cwd: folder,
+        signal: run.workSignal ?? run.signal,
+      });
       if (!result.ok) {
         const where = folder === "." ? "" : `(in ${folder}) `;
         return `$ ${where}${command}\n${result.output}`;

@@ -39,6 +39,8 @@ test("autofix notices failing CI checks, commits and pushes a fix, and posts a c
   assert.equal(env.calls.fix, 1);
   assert.match(tasks[0], /Checks \/ test/);
   assert.match(tasks[0], /AssertionError: expected 4, got 2/);
+  assert.match(tasks[0], /Run only the smallest relevant test or reproduction/);
+  assert.match(tasks[0], /Configured checks for the pull request: `true`/);
 
   // The fix commit was pushed to origin and recorded with a ci-fix marker
   assert.equal(git(env.origin, "rev-parse", "ferns"), outcome.commits[0]);

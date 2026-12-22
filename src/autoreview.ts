@@ -6,6 +6,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { timeBudget } from "./budget.ts";
 import { loadConfig, loadConfigAt, loadConfigFile } from "./config.ts";
 import { Checkout } from "./git.ts";
 import { forgeKind, forges } from "./forges.ts";
@@ -19,6 +20,7 @@ import type { DevContainer } from "./devcontainer.ts";
 const USAGE = `usage:
   autoreview run --pr <n> [--repo <dir>] [--checkout <dir>] [--dry-run] [--heavy] [--force]
                  [--trusted-config | --devcontainer] [--config <file>] [--notice <text>]
+                 [--fix-minutes <n> --work-minutes <n>]
   autoreview threads --pr <n> [--repo <dir>]
 
   --repo      a clone of the repository (default: .), whose origin names the server
@@ -33,6 +35,8 @@ const USAGE = `usage:
               the pull request can't change the commands run on its behalf
   --config    use this file as the root config, instead of the repository's
   --notice    post this text once on the pull request, such as who runs autoreview and why
+  --fix-minutes, --work-minutes
+              stop starting fixes, then stop agent calls and checks (set both; default unlimited)
 
 Tokens: AUTOREVIEW_REVIEWER_TOKEN and AUTOREVIEW_FIXER_TOKEN post as two
 identities. Otherwise one identity posts as both: on GitHub, GITHUB_TOKEN, GH_TOKEN
@@ -53,6 +57,8 @@ async function main(): Promise<void> {
       "trusted-config": { type: "boolean", default: false },
       config: { type: "string" },
       notice: { type: "string" },
+      "fix-minutes": { type: "string" },
+      "work-minutes": { type: "string" },
     },
   });
 
@@ -66,6 +72,11 @@ async function main(): Promise<void> {
   if (values.devcontainer && values["trusted-config"]) {
     throw new Error("--devcontainer runs PR setup and cannot be used with --trusted-config");
   }
+  const { fixCutoff, workCutoff } = timeBudget({
+    fixMinutes: values["fix-minutes"],
+    workMinutes: values["work-minutes"],
+    startedAt: process.env.AUTOREVIEW_STARTED_AT,
+  });
   const remote = findRemote(values.repo);
   const { reviewer, fixer, usesToken } = await forges(remote);
 
@@ -140,15 +151,16 @@ async function main(): Promise<void> {
 
     const usage = {};
     const outcome = await untilStopped(async (signal) => {
+      const workSignal = workCutoff ? AbortSignal.any([signal, workCutoff]) : signal;
       try {
         return await deliberate({
           number: pr,
           config,
           checkout,
           ...roles,
-          agents: copilotAgents({ config, checkout, usage, log, signal }),
+          agents: copilotAgents({ config, checkout, usage, log, signal: workSignal }),
           prepareEnvironment: container
-            ? () => container.start(checkout, { signal, log, usesToken })
+            ? () => container.start(checkout, { signal: workSignal, log, usesToken })
             : undefined,
           usage,
           push: !dryRun,
@@ -158,6 +170,8 @@ async function main(): Promise<void> {
           link: runLink(remote),
           notice: values.notice,
           signal,
+          fixCutoff,
+          workSignal,
           stopGraceMs: STOP_GRACE_MS - 1000,
           log,
         });

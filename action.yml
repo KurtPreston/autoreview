@@ -33,6 +33,12 @@ inputs:
   heavy:
     description: Also run the config's heavyChecks, on a runner that can afford them.
     default: "false"
+  fix-minutes:
+    description: Stop starting new fixes this many minutes after action startup.
+    default: "100"
+  work-minutes:
+    description: Stop agents and checks after this many minutes, reserving time for cleanup.
+    default: "110"
   copilot-version:
     description: The @github/copilot npm package version to install.
     default: latest
@@ -45,6 +51,11 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Start the review clock
+      id: clock
+      shell: bash
+      run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+
     # Node runs the tool (with type stripping) and the Copilot CLI
     - uses: actions/setup-node@v4
       with:
@@ -114,6 +125,9 @@ runs:
         AUTOREVIEW_EVENT_BEFORE: ${{ github.event.before }}
         PR: ${{ steps.find.outputs.pr }}
         HEAVY: ${{ inputs.heavy }}
+        FIX_MINUTES: ${{ inputs.fix-minutes }}
+        WORK_MINUTES: ${{ inputs.work-minutes }}
+        AUTOREVIEW_STARTED_AT: ${{ steps.clock.outputs.started }}
       run: |
         # Run a copy, since a vendored action lives in the checkout the run moves to the head
         tool="$RUNNER_TEMP/autoreview-tool"
@@ -121,6 +135,7 @@ runs:
         cp -R "$GITHUB_ACTION_PATH/src" "$GITHUB_ACTION_PATH/prompts" "$GITHUB_ACTION_PATH/package.json" "$tool/"
 
         args=(run --pr "$PR" --checkout "$GITHUB_WORKSPACE")
+        args+=(--fix-minutes "$FIX_MINUTES" --work-minutes "$WORK_MINUTES")
         if [[ "$DEVCONTAINER" == "true" ]]; then args+=(--devcontainer); fi
         if [[ "$HEAVY" == "true" ]]; then args+=(--heavy); fi
         # exec, so the runner's cancellation signals reach node rather than stopping only bash

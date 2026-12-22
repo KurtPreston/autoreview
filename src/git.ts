@@ -163,6 +163,8 @@ function canonicalPath(path: string): string {
 export interface CheckoutOptions {
   /** Injected for tests. */
   seed?: typeof seedCheckout;
+  /** Remove a disposable checkout instead of resetting it in place when a run stops early. */
+  dispose?: () => Promise<void>;
 }
 
 interface PendingIsolation {
@@ -182,6 +184,8 @@ export class Checkout {
   #epoch = 0;
   #closing?: Promise<void>;
   readonly execution: Execution;
+  /** Remove a disposable checkout instead of resetting it in place when a run stops early. */
+  readonly dispose?: () => Promise<void>;
 
   constructor(
     dir: string,
@@ -192,6 +196,7 @@ export class Checkout {
     this.#dir = dir;
     this.execution = execution;
     this.#seed = options.seed ?? seedCheckout;
+    this.dispose = options.dispose;
   }
 
   get dir(): string {

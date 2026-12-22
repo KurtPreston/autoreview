@@ -5,22 +5,68 @@ import type { Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
 import type { Finding } from "./schemas.ts";
-import { opener } from "./status.ts";
+import { opener, status } from "./status.ts";
 import { closedEarly, describe, DIFF_LIMIT, forAuthor, tidy } from "./threads.ts";
 
 const MAX_FINDINGS = 10;
+
+/** Resume the same round only on the exact branch and head we paused on. */
+export async function reviewHistory(
+  run: Run,
+  pr: PullRequest,
+): Promise<{ previous?: Marker; resume?: Marker; reviewUnverified?: boolean }> {
+  const markers = (await run.reviewer.comments(run.number)).map((c) => readMarker(c.body));
+  const previous = markers.findLast(
+    (m) =>
+      m?.role === "reviewer" &&
+      (m.kind === "review" || m.kind === "summary" || (m.kind === "checkpoint" && m.reviewedHead)),
+  );
+  const last = markers.findLast(
+    (m) => m?.kind === "checkpoint" || m?.kind === "summary" || m?.kind === "review",
+  );
+  if (last?.kind !== "checkpoint" || last.head !== pr.headSha || last.baseRef !== pr.baseRef) {
+    return { previous };
+  }
+  if (last.role !== "reviewer" || !run.roles.review) {
+    return {
+      previous,
+      resume: { ...last, reviewedHead: undefined, round: undefined, nextRound: undefined },
+    };
+  }
+
+  const round = last.round;
+  if (
+    (round !== undefined &&
+      (!Number.isSafeInteger(round) || round < 1 || round > run.config.maxRounds)) ||
+    (last.nextRound !== undefined &&
+      (!Array.isArray(last.nextRound) ||
+        !last.nextRound.every((id) => typeof id === "number" && Number.isSafeInteger(id))))
+  ) {
+    return { previous };
+  }
+
+  // An interrupted verification must see the original fix diff. If those answers are
+  // no longer awaiting a verdict, review the unverified commits while keeping the round.
+  const start = last.reviewedHead;
+  if (start && start !== pr.headSha) {
+    if (!/^[0-9a-f]{40,64}$/.test(start) || !(await run.checkout.hasCommit(start))) {
+      return { previous };
+    }
+    const threads = await run.reviewer.threads(run.number);
+    if (!threads.some((thread) => status(thread) === "verify")) {
+      return { previous, resume: last, reviewUnverified: true };
+    }
+  }
+  return { previous, resume: last };
+}
 
 /** Changes since the last run, or the whole pull request on the first; undefined when none. */
 export async function newChanges(
   run: Run,
   pr: PullRequest,
+  previous?: Marker,
 ): Promise<{ last?: string; diff: string; recheck: boolean } | undefined> {
-  // Only the reviewer's reviews and summaries count: a fixer-only run reviewed nothing
-  const markers = (await run.reviewer.comments(run.number)).map((c) => readMarker(c.body));
-  const previous = markers
-    .filter((m) => m?.role === "reviewer" && (m.kind === "review" || m.kind === "summary"))
-    .at(-1);
-  const last = previous?.head;
+  const last = previous?.kind === "checkpoint" ? previous.reviewedHead : previous?.head;
   const sameBase = previous?.baseRef === pr.baseRef;
   if (sameBase && last === pr.headSha) {
     run.log("no new commits to review");
@@ -153,7 +199,12 @@ function reopening(thread: Thread, head: string): boolean {
 export async function reviewNew(
   run: Run,
   pr: PullRequest,
-  { last, diff }: { last?: string; diff: string },
+  {
+    last,
+    diff,
+    round = 1,
+    roundChanges = false,
+  }: { last?: string; diff: string; round?: number; roundChanges?: boolean },
 ): Promise<boolean> {
   run.log(last ? `reviewing commits since ${last.slice(0, 7)}` : "reviewing the pull request");
 
@@ -163,19 +214,29 @@ export async function reviewNew(
     common: common(pr, run.config, guidanceFor(run, "reviewer")),
     baseSha: last ?? pr.baseSha,
     maxFindings: MAX_FINDINGS,
-    diff: clip(diff, DIFF_LIMIT, `run git diff ${last ?? pr.baseSha}...HEAD for the rest`),
+    diff: clip(
+      diff,
+      DIFF_LIMIT,
+      `run git diff ${last ?? pr.baseSha}${roundChanges ? ".." : "..."}HEAD for the rest`,
+    ),
   });
   const review = await run.agents.review(task);
   await tidy(run);
 
   // Post findings as threads, then the summary that records what was reviewed
-  const { notes } = await postFindings(run, pr.headSha, {
+  const { notes, unshown } = await postFindings(run, pr.headSha, {
     findings: review.findings.slice(0, MAX_FINDINGS),
-    anchors: diffLines(diff),
+    anchors: diffLines(diff, !roundChanges),
+    round,
+    holdForNextRound: roundChanges,
   });
+  const reported = roundChanges ? unshown : notes;
+  if (roundChanges && notes.length > unshown.length) {
+    run.log(`dropped ${notes.length - unshown.length} findings outside this round's changes`);
+  }
   const text = [
     review.summary,
-    ...(notes.length ? ["Outside the diff, for the author:", ...notes] : []),
+    ...(reported.length ? ["Outside the diff, for the author:", ...reported] : []),
   ].join("\n\n");
   await run.reviewer.comment(
     run.number,
@@ -197,10 +258,21 @@ export async function reviewNew(
 export async function postFindings(
   run: Run,
   commit: string,
-  { findings, anchors }: { findings: Finding[]; anchors: Map<string, Set<number>> },
-): Promise<{ notes: string[]; unshown: string[] }> {
+  {
+    findings,
+    anchors,
+    round = 1,
+    holdForNextRound = false,
+  }: {
+    findings: Finding[];
+    anchors: Map<string, Set<number>>;
+    round?: number;
+    holdForNextRound?: boolean;
+  },
+): Promise<{ notes: string[]; unshown: string[]; posted: number }> {
   // Lines our findings already sit on; GitHub numbers further threads on a line `#2`, and so on
-  const ours = (await run.reviewer.threads(run.number)).filter((t) => opener(t) === "ours");
+  const existing = await run.reviewer.threads(run.number);
+  const ours = existing.filter((t) => opener(t) === "ours");
   const taken = new Set(ours.map((t) => t.key.replace(/#\d+$/, "")));
 
   // A review comment can only sit on a line the pull request's own diff shows, which lines
@@ -209,15 +281,28 @@ export async function postFindings(
   const comments: NewComment[] = [];
   const notes: string[] = [];
   const unshown: string[] = [];
+  let posted = 0;
   for (const finding of findings) {
     // Anchor on a line both diffs show that we haven't raised anything on yet
     const key = `${finding.path}:+${finding.line}`;
     const inDiff = anchors.get(finding.path)?.has(finding.line) ?? false;
-    const inPr = shown.get(finding.path)?.has(finding.line) ?? false;
-    if (!inDiff || !inPr || taken.has(key)) {
-      const note = `- \`${finding.path}:${finding.line}\` (${finding.severity}): ${finding.body}`;
+    const note = `- \`${finding.path}:${finding.line}\` (${finding.severity}): ${finding.body}`;
+    if (!inDiff) {
       notes.push(note);
-      if (inDiff && !inPr && !taken.has(key)) {
+      continue;
+    }
+    // Only new findings are filtered. Existing answers and follow-ups always get verdicts.
+    if (
+      (round >= 2 && finding.severity === "nit") ||
+      (round >= 3 && finding.severity === "minor")
+    ) {
+      run.advisories.push(note);
+      continue;
+    }
+    const inPr = shown.get(finding.path)?.has(finding.line) ?? false;
+    if (!inPr || taken.has(key)) {
+      notes.push(note);
+      if (!inPr && !taken.has(key)) {
         unshown.push(note);
       }
       continue;
@@ -229,6 +314,8 @@ export async function postFindings(
     const marker: Marker = { role: "reviewer", kind: "finding", value: finding.severity };
     if (forAuthor) {
       marker.deferred = true;
+    } else {
+      posted++;
     }
     const label = forAuthor ? `${finding.severity} · for the author` : finding.severity;
     const header = `**Autoreview reviewer** · ${run.config.reviewer.model} · ${label}`;
@@ -245,5 +332,35 @@ export async function postFindings(
       comments,
     });
   }
-  return { notes, unshown };
+  if (holdForNextRound && posted > 0) {
+    await holdNextRound(
+      run,
+      new Set(existing.flatMap((thread) => thread.comments.map((comment) => comment.id))),
+    );
+  }
+  return { notes, unshown, posted };
+}
+
+/** Record newly posted reviewer comments that belong to the next round. */
+export async function holdNextRound(run: Run, before: ReadonlySet<number>): Promise<void> {
+  const after = await run.reviewer.threads(run.number);
+  const added = after.flatMap((thread) =>
+    thread.comments
+      .filter((comment) => !before.has(comment.id) && nextRoundComment(comment.body))
+      .map((comment) => comment.id),
+  );
+  if (added.length > 0) {
+    run.nextRound = [...new Set([...(run.nextRound ?? []), ...added])];
+  }
+}
+
+/** Whether a reviewer comment opens or reopens work for the next round. */
+function nextRoundComment(body: string): boolean {
+  const marker = readMarker(body);
+  return (
+    marker?.role === "reviewer" &&
+    !marker.deferred &&
+    (marker.kind === "finding" ||
+      (marker.kind === "verdict" && (marker.value === "follow-up" || marker.value === "ruling")))
+  );
 }

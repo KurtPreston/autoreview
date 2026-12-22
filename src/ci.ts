@@ -1,7 +1,15 @@
 /** Fixing failing CI checks on the pull request's head commit. */
 import type { FailedCheck, PullRequest } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
-import { checked, checkSets, checksList, heavyDeny, publishFix, runnable } from "./fix.ts";
+import {
+  admitFix,
+  checked,
+  checkSets,
+  checksList,
+  heavyDeny,
+  publishFix,
+  runnable,
+} from "./fix.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
@@ -81,6 +89,10 @@ export async function fixCi(run: Run, pr: PullRequest, outcome: Outcome): Promis
     checks: checksList(runnable(run, sets)),
     failures: formatFailures(failed),
   });
+  if (!(await admitFix(run))) {
+    outcome.paused = `${count} still to investigate.`;
+    return { acted: false };
+  }
   let answer = await run.agents.fix(task, deny);
   if (answer.action === "fix") {
     answer = await checked(run, { answer, deny });

@@ -10,10 +10,10 @@ import { fixRound } from "./fix.ts";
 import { folderContext, FolderConfigs } from "./folders.ts";
 import { postNotice } from "./notice.ts";
 import { Progress } from "./progress.ts";
-import { newChanges, recheck, reviewNew } from "./review.ts";
+import { newChanges, recheck, reviewHistory, reviewNew } from "./review.ts";
 import type { Answer, Review, Verification } from "./schemas.ts";
 import { status, type Status } from "./status.ts";
-import { summarise } from "./summary.ts";
+import { checkpoint, summarise } from "./summary.ts";
 import { notice } from "./threads.ts";
 import { verifyRound } from "./verify.ts";
 
@@ -61,6 +61,10 @@ export interface Deliberation {
   notice?: string;
   /** Stops the run when aborted, as when the job is cancelled or times out. */
   signal?: AbortSignal;
+  /** Stop admitting new fixes, but finish the current one and verify published answers. */
+  fixCutoff?: AbortSignal;
+  /** Job cancellation plus the work deadline, for agents, setup and project checks only. */
+  workSignal?: AbortSignal;
   /**
    * Once cancelled, how long to wait for the work under way to stop before rejecting, so a push
    * that lands meanwhile still gets the run's ending. No wait by default.
@@ -78,6 +82,13 @@ export interface Roles {
 /** A deliberation under way, with the roles its labels ask for. */
 export interface Run extends Deliberation {
   roles: Roles;
+  /** Last head covered by review or a completed verification, for a checkpoint. */
+  reviewedHead?: string;
+  round?: number;
+  /** Reviewer comment IDs from a partial verification that wait for the next round. */
+  nextRound?: number[];
+  /** Findings below the next round's threshold, retained for the summary or checkpoint. */
+  advisories: string[];
   /**
    * Convention files in the folders the pull request changes, beyond the configured context:
    * found by name, or listed in a folder's config, each with the folder whose code it's for.
@@ -95,6 +106,8 @@ export interface Outcome {
   /** Why the run did nothing, or stopped early. */
   skipped?: string;
   stopped?: string;
+  /** Time ran out with work remaining. Unlike a stopped run, earlier pushes still dispatch. */
+  paused?: string;
   resolved: number;
   /** Resolved threads settled by a judgement call the author hasn't looked at yet. */
   decided: number;
@@ -164,12 +177,14 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
   // Cancellation can come at any point, so race it against setup as well as the rounds,
   // and stop the abandoned rounds at their next call to the forge, checkout or agents
   const { signal } = input;
+  const prepareEnvironment = memoizedSetup(input);
   const run = {
     ...input,
+    prepareEnvironment,
     reviewer: until(input.reviewer, signal),
     fixer: until(input.fixer, signal),
     checkout: until(input.checkout, signal),
-    agents: until(onDemandAgents(input), signal),
+    agents: until(onDemandAgents(input.agents, prepareEnvironment), input.workSignal ?? signal),
     roles,
     progress,
   };
@@ -178,6 +193,8 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     const result = await Promise.race([work, aborted(signal)]);
     if (result.stopped) {
       await progress.failed(`Stopped: ${result.stopped}`);
+    } else if (result.paused) {
+      await progress.working("Paused: time budget reached; rerun to resume");
     } else {
       await progress.done(describeOutcome(result));
     }
@@ -194,7 +211,7 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
 
 /** Check the checkout and gather conventions, then deliberate in rounds. */
 async function deliberateFrom(
-  setUp: Omit<Run, "conventions" | "instructions" | "folders">,
+  setUp: Omit<Run, "conventions" | "instructions" | "folders" | "advisories">,
   pr: PullRequest,
   outcome: Outcome,
 ): Promise<Outcome> {
@@ -215,21 +232,67 @@ async function deliberateFrom(
     found.map((path) => ({ path, folder: posix.dirname(path) })),
   );
   const instructions = await instructionsFor({ dir: checkout.dir, changed });
-  return deliberateRounds({ ...setUp, conventions, instructions, folders }, pr, outcome);
+  const run: Run = { ...setUp, conventions, instructions, folders, advisories: [] };
+  try {
+    return await deliberateRounds(run, pr, outcome);
+  } catch (error) {
+    run.signal?.throwIfAborted();
+    if (!run.workSignal?.aborted || error !== run.workSignal.reason) {
+      throw error;
+    }
+    // Don't race guest processes or detached host work while discarding unpublished edits.
+    if (checkout.dispose) {
+      await checkout.dispose();
+    } else {
+      if (checkout.execution.close) {
+        await checkout.execution.close();
+      } else {
+        await checkout.execution.recoverAfterTimeout?.();
+      }
+      await checkout.discard();
+      if (
+        (await checkout.head()) !== (outcome.commits.at(-1) ?? pr.headSha) ||
+        (await checkout.dirty())
+      ) {
+        throw new Error("Could not restore the checkout after the work deadline.", {
+          cause: error,
+        });
+      }
+    }
+    outcome.paused = "The unfinished turn was discarded. Earlier pushes stand.";
+    return checkpoint(run, pr, outcome);
+  }
+}
+
+/** Run environment setup at most once, enforcing stop and work deadlines around it. */
+function memoizedSetup({
+  prepareEnvironment,
+  signal,
+  workSignal,
+}: Deliberation): (() => Promise<void>) | undefined {
+  if (!prepareEnvironment) {
+    return undefined;
+  }
+  let ready: Promise<void> | undefined;
+  return async () => {
+    signal?.throwIfAborted();
+    workSignal?.throwIfAborted();
+    ready ??= prepareEnvironment();
+    await ready;
+    signal?.throwIfAborted();
+    workSignal?.throwIfAborted();
+  };
 }
 
 /** A previously reviewed head may still need a thread answer, verification or CI repair. */
-function onDemandAgents({ agents, prepareEnvironment, signal }: Deliberation): Agents {
-  if (!prepareEnvironment) {
+function onDemandAgents(agents: Agents, prepare?: () => Promise<void>): Agents {
+  if (!prepare) {
     return agents;
   }
 
   // Checks follow a fixer call, so no other path needs to start the container.
-  let ready: Promise<void> | undefined;
   const afterSetup = async <T>(call: () => Promise<T>) => {
-    ready ??= prepareEnvironment();
-    await ready;
-    signal?.throwIfAborted();
+    await prepare();
     return call();
   };
   return {
@@ -289,15 +352,45 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   const { number, config, checkout, roles } = run;
 
   // Recheck what the author's new commits settle, and review them
-  const changes = roles.review ? await newChanges(run, pr) : undefined;
+  const { previous, resume, reviewUnverified } = await reviewHistory(run, pr);
+  if (roles.review && resume) {
+    run.reviewedHead = resume.reviewedHead;
+    run.round = resume.round;
+    run.nextRound = resume.nextRound;
+  }
+  let changes: { last?: string; diff: string; recheck: boolean } | undefined;
+  if (roles.review) {
+    if (reviewUnverified && resume?.reviewedHead) {
+      const diff = await checkout.diff(resume.reviewedHead, pr.headSha);
+      if (diff.trim() !== "") {
+        changes = { last: resume.reviewedHead, diff, recheck: false };
+      }
+    } else if (!resume?.reviewedHead) {
+      changes = await newChanges(run, pr, previous);
+    }
+  }
   if (changes?.recheck) {
     await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff });
   }
-  const reviewed = changes ? await reviewNew(run, pr, changes) : false;
+  const unverifiedRound = reviewUnverified ? (resume?.round ?? 1) : undefined;
+  const reviewed = changes
+    ? await reviewNew(run, pr, {
+        ...changes,
+        round: unverifiedRound !== undefined ? unverifiedRound + 1 : 1,
+        roundChanges: unverifiedRound !== undefined,
+      })
+    : false;
+  if (roles.review) {
+    run.reviewedHead = reviewUnverified ? pr.headSha : (resume?.reviewedHead ?? pr.headSha);
+    if (unverifiedRound !== undefined && !(await hasRoundWork(run))) {
+      run.round = unverifiedRound + 1;
+      run.nextRound = undefined;
+    }
+  }
 
   // Deliberate in rounds while a role has a move to make
   let rounds = 0;
-  for (let round = 1; round <= config.maxRounds; round++) {
+  for (let round = run.round ?? 1; round <= config.maxRounds; round++) {
     const threads = await run.reviewer.threads(number);
     const waiting = threads.filter((t) => hasMove(run, status(t)));
     if (waiting.length === 0) {
@@ -305,10 +398,11 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
     const open = `${waiting.length} open thread${waiting.length === 1 ? "" : "s"}`;
     await run.progress.round(round, open);
+    run.round = round;
     rounds++;
 
     // The fixer answers, then the reviewer judges the answers
-    const start = await checkout.head();
+    const start = run.reviewedHead ?? (await checkout.head());
     if (roles.fix) {
       const stopped = await fixRound(run, pr, { round, outcome });
       if (stopped) {
@@ -316,31 +410,45 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
       }
     }
     if (roles.review) {
-      await verifyRound(run, pr, { round, start });
+      await verifyRound(run, pr, { round, start, partial: Boolean(outcome.paused) });
+      run.reviewedHead = await checkout.head();
+    }
+    if (outcome.paused) {
+      return checkpoint(run, pr, outcome);
+    }
+    run.round = round + 1;
+    run.nextRound = undefined;
+  }
+
+  // Threads still open at the round cap go to the author before CI repair, so pausing at CI
+  // doesn't carry a capped round over to new outside reviews.
+  if ((run.round ?? 1) > config.maxRounds) {
+    for (const thread of await run.reviewer.threads(number)) {
+      if (hasMove(run, status(thread))) {
+        await notice(
+          run,
+          thread,
+          `Still unsettled after ${config.maxRounds} rounds, so this is yours to decide.`,
+        );
+      }
     }
   }
+  run.round = undefined;
+  run.nextRound = undefined;
 
   // Notice and repair failing CI checks on the pull request's head
   const ci = await fixCi(run, pr, outcome);
   if (ci.stopped) {
     return { ...outcome, stopped: ci.stopped };
+  } else if (outcome.paused) {
+    return checkpoint(run, pr, outcome);
   }
 
   // A run with nothing to do posts nothing, so unrelated events stay quiet
-  if (!reviewed && rounds === 0 && !ci.acted) {
+  if (!reviewed && rounds === 0 && !ci.acted && !resume) {
     return { ...outcome, skipped: "nothing new to review, and no open threads" };
   }
 
-  // Threads still open at the round cap go to the author
-  for (const thread of await run.reviewer.threads(number)) {
-    if (hasMove(run, status(thread))) {
-      await notice(
-        run,
-        thread,
-        `Still unsettled after ${config.maxRounds} rounds, so this is yours to decide.`,
-      );
-    }
-  }
   await summarise(run, pr, outcome);
   return outcome;
 }
@@ -369,4 +477,21 @@ function rolesFor(pr: PullRequest, { config, force }: Deliberation): Roles {
 /** Whether a role this run plays has a move to make in a thread. */
 function hasMove(run: Run, state: Status): boolean {
   return (run.roles.fix && state === "fix") || (run.roles.review && state === "verify");
+}
+
+/** Whether the current round still has open threads outside `run.nextRound`. */
+async function hasRoundWork(run: Run): Promise<boolean> {
+  const next = new Set(run.nextRound);
+  const threads = await run.reviewer.threads(run.number);
+  return threads.some((thread) => {
+    const state = status(thread);
+    if (!hasMove(run, state)) {
+      return false;
+    }
+    if (state !== "fix") {
+      return true;
+    }
+    const latest = thread.comments.at(-1);
+    return latest === undefined || !next.has(latest.id);
+  });
 }

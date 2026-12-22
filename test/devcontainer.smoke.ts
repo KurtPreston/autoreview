@@ -488,3 +488,69 @@ test("cancelling a check and removing its environment leaves a concurrent run in
   await first.container.close();
   assert.deepEqual(await second.checkout.check("test ! -e started"), { ok: true, output: "" });
 });
+
+test("a work deadline cleans up a nested root-owned directory and checkpoints earlier pushes", async (t) => {
+  const { checkout, container, origin, store } = await fixture(t, { image });
+  const deadline = new AbortController();
+  const config = parseConfig({ checks: ["test -f a.ts"] });
+  const usage = {};
+  const review = {
+    summary: "Two problems.",
+    findings: [finding, { ...finding, line: 1, body: "Check the signature." }],
+  };
+  const firstFix = { action: "fix", body: "Guarded.", commit: "Guard" };
+  const script = join(container.tasks.host, "steps.json");
+  const steps = [
+    { stdout: JSON.stringify(review) },
+    {
+      write: { "a.ts": "export function grow(n) {\n  return n * 3;\n}\n" },
+      stdout: JSON.stringify(firstFix),
+    },
+    {
+      write: { "untracked/nested/file": "partial\n", "untracked/nested/probe": "root\n" },
+      sleepMs: 60_000,
+    },
+  ];
+  const nested = join(checkout.dir, "untracked/nested");
+  const timer = setInterval(() => {
+    if (!existsSync(join(nested, "probe"))) {
+      return;
+    }
+    clearInterval(timer);
+    if (process.getuid && process.getuid() !== 0) {
+      assert.throws(() => unlinkSync(join(nested, "probe")), { code: /^(EACCES|EPERM)$/ });
+      assert.notEqual(statSync(nested).uid, process.getuid());
+    }
+    deadline.abort(new Error("work deadline reached"));
+  }, 100);
+  t.after(() => clearInterval(timer));
+
+  const result = await deliberate({
+    number: 7,
+    checkout,
+    usage,
+    config,
+    push: true,
+    heavy: false,
+    force: false,
+    reviewer: new MemoryForge(store, "reviewer"),
+    fixer: new MemoryForge(store, "fixer"),
+    agents: copilotAgents({ checkout, usage, config, signal: deadline.signal }),
+    prepareEnvironment: async () => {
+      await container.start(checkout, { ...options, signal: deadline.signal });
+      writeFileSync(script, JSON.stringify(steps));
+    },
+    workSignal: deadline.signal,
+    log: console.log,
+  });
+
+  const pushed = git(origin, "rev-parse", "ferns");
+  assert.ok(result.paused);
+  assert.deepEqual(result.commits, [pushed]);
+  assert.notEqual(pushed, store.pr.headSha);
+  assert.equal(readMarker(store.comments.at(-1)?.body ?? "")?.kind, "checkpoint");
+  assert.equal(store.statuses?.[pushed].state, "pending");
+  assert.ok(!existsSync(dirname(checkout.dir)));
+  const ids = execFileSync("docker", ["ps", "-aq", "--filter", `label=${container.label}`]);
+  assert.equal(ids.length, 0);
+});

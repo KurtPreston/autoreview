@@ -4,7 +4,8 @@
 // state file beside it), writing any files a step lists first, and appends each call's
 // arguments and cwd to $FAKE_COPILOT.log.
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import assert from "node:assert/strict";
 
 if (process.argv[2] === "--version") {
@@ -70,6 +71,7 @@ function taskText(): string {
 // Edit files, optionally spawn a detached child, then answer after an optional pause
 const step = steps[Math.min(index, steps.length - 1)];
 for (const [path, text] of Object.entries(step.write ?? {})) {
+  mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text);
 }
 if (step.detachedWrite) {

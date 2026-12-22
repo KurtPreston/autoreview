@@ -202,9 +202,10 @@ test("a fix answers to the checks of its folders and those above, each run in it
   // The agents read the folder's context for its folder's code, and the fixer sees its checks
   // with their folders
   assert.match(nested.reviews[0], /`pkg\/docs\/style\.md` for `pkg\/`/);
+  assert.match(tasks[0], /Run only the smallest relevant test or reproduction/);
   assert.match(
     tasks[0],
-    /fix what they report: `true`, `test -f marker` \(in `pkg`\), `test -f ok\.txt` \(in `pkg\/foo`\)\./,
+    /Configured checks for this path: `true`, `test -f marker` \(in `pkg`\), `test -f ok\.txt` \(in `pkg\/foo`\)\./,
   );
   assert.deepEqual(nested.denied, [
     ["make e2e", "npm test"],
@@ -222,7 +223,7 @@ test("a fix to a root file may not run any folder's heavy checks, nor may its re
   const tasks: string[] = [];
   const nested = monorepo([fixB(tasks), fixB(tasks, { "pkg/foo/ok.txt": "" })], seedRoot);
   const outcome = await nested.run();
-  assert.match(tasks[0], /fix what they report: `true`\./);
+  assert.match(tasks[0], /Configured checks for this path: `true`\./);
   assert.match(tasks[1], /\$ \(in pkg\/foo\) test -f ok\.txt/);
   assert.deepEqual(nested.denied, [
     ["make e2e", "npm test"],

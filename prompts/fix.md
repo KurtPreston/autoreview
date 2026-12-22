@@ -6,7 +6,7 @@ Answer the review thread below, on `{{path}}` line {{line}}. If you answered ear
 
 Check the claim against the current code, even when it came from your reviewer. Before adding a special case, abstraction, dependency or configuration option, look for an existing helper or a simpler shared rule. Prefer the simplest design that fixes the cause within scope, not necessarily the smallest diff. Choose one action:
 
-- `fix`: change the code to settle it. Keep the change to what the thread asks, written the way the surrounding code is written. Don't commit, push or switch branches: the deliberation commits your changes after checking them. Run the checks below before answering, and fix what they report: {{checks}}.
+- `fix`: change the code to settle it. Keep the change to what the thread asks, written the way the surrounding code is written. Run only the smallest relevant test or reproduction and fix any failures. Don't run the full suite, commit, push or switch branches. Autoreview runs the applicable checks before committing. Configured checks for this path: {{checks}}.
 - `reply`: answer a question or explain why no change is warranted. If a real but minor issue isn't worth fixing, describe the remaining impact and why even the simplest fix costs more than it saves. Respect the deferral rules above for judgement calls.
 {{deferAction}}
 
