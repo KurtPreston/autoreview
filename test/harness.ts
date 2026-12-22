@@ -103,6 +103,7 @@ export function setup(
     seed?: (store: Store) => void;
     signal?: AbortSignal;
     fixCutoff?: AbortSignal;
+    workSignal?: AbortSignal;
     /** Push nothing, with the diff following the checkout, as `--dry-run` does. */
     dryRun?: boolean;
     /** Read folder configs from the pull request's base, as `--trusted-config` does. */
@@ -178,6 +179,7 @@ export function setup(
       configSha: options.trustBase ? store.pr.baseSha : undefined,
       signal: options.signal,
       fixCutoff: options.fixCutoff,
+      workSignal: options.workSignal,
       log: () => {},
     }).finally(() => checkout.close());
   };

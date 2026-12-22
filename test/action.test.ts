@@ -153,6 +153,7 @@ test("cancelling the Deliberate step signals the tool, not only its shell", asyn
     join(bin, "node"),
     [
       "#!/usr/bin/env bash",
+      `printf '%s\\n' "$@" > "${mark}.args"`,
       `trap 'echo stopped > "${mark}"; exit 143' TERM`,
       `echo ready > "${mark}.ready"`,
       "for _ in $(seq 200); do sleep 0.05; done",
@@ -169,6 +170,8 @@ test("cancelling the Deliberate step signals the tool, not only its shell", asyn
       RUNNER_TEMP: dir,
       PR: "7",
       HEAVY: "false",
+      FIX_MINUTES: "35",
+      WORK_MINUTES: "45",
     },
     stdio: "ignore",
   });
@@ -179,6 +182,7 @@ test("cancelling the Deliberate step signals the tool, not only its shell", asyn
   shell.kill("SIGTERM");
   await exited;
   assert.ok(existsSync(mark), "node didn't receive the signal");
+  assert.match(readFileSync(`${mark}.args`, "utf8"), /--fix-minutes\n35\n--work-minutes\n45\n/);
 });
 
 /** Run workflowrun.ts on a Gitea 1.25 workflow_run event, against stub open pull requests. */

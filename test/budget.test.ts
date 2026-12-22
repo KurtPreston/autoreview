@@ -1,8 +1,103 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { timeBudget } from "../src/budget.ts";
 import { readMarker } from "../src/markers.ts";
+import { HostExecution, type ExecutionCommand } from "../src/processes.ts";
 import { authorCommits, finding, fix, git, reply, setup, verdict } from "./harness.ts";
+
+test("both limits count from action entry; local runs default to unlimited", (t) => {
+  assert.deepEqual(timeBudget({}), {});
+  const inputs = { fixMinutes: "100", workMinutes: "110", startedAt: "1000" };
+  t.mock.method(Date, "now", () => 1_000_000 + 100 * 60_000);
+  const budget = timeBudget(inputs);
+  assert.equal(budget.fixCutoff?.aborted, true);
+  assert.equal(budget.workCutoff?.aborted, false);
+  assert.ok(timeBudget({ ...inputs, startedAt: "400" }).workCutoff?.aborted);
+  assert.throws(() => timeBudget({ fixMinutes: "10" }), /work-minutes/);
+  for (const fixMinutes of ["0", "-1", "1.5", "110", "120", "bad"]) {
+    assert.throws(() => timeBudget({ ...inputs, fixMinutes }), /fix-minutes/);
+  }
+});
+
+test("a deadline during a check stops the command and discards only unpublished work", async (t) => {
+  const deadline = new AbortController();
+  const launch = HostExecution.prototype.launch;
+  t.mock.method(
+    HostExecution.prototype,
+    "launch",
+    function (this: HostExecution, command: ExecutionCommand) {
+      const child = launch.call(this, command);
+      child.once("spawn", () => deadline.abort());
+      return child;
+    },
+  );
+  const env = setup(
+    {
+      review: [{ summary: "Fix it.", findings: [finding] }],
+      fix: [fix("n * 3")],
+    },
+    { config: { checks: ["sleep 20"] }, workSignal: deadline.signal },
+  );
+  const result = await env.run();
+  assert.ok(result.paused);
+  assert.deepEqual(result.commits, []);
+  assert.equal(git(env.work, "status", "--porcelain"), "");
+  assert.equal(env.store.threads[0].comments.length, 1);
+  assert.equal(env.store.statuses?.[env.store.pr.headSha].state, "pending");
+});
+
+test("a verification deadline preserves the pushed fix but not a false review boundary", async () => {
+  const deadline = new AbortController();
+  const options = { workSignal: deadline.signal };
+  const env = setup(
+    {
+      review: [{ summary: "Fix it.", findings: [finding] }],
+      fix: [fix("n * 3")],
+      verify: [
+        () => {
+          deadline.abort();
+          throw deadline.signal.reason;
+        },
+        verdict("resolved"),
+      ],
+    },
+    options,
+  );
+  const paused = await env.run();
+  assert.ok(paused.paused);
+  const marker = readMarker(env.store.comments.at(-1)?.body ?? "");
+  assert.equal(marker?.reviewedHead, env.store.pr.headSha);
+  assert.equal(marker?.head, git(env.origin, "rev-parse", "ferns"));
+  assert.notEqual(marker.head, marker.reviewedHead);
+
+  env.store.pr.headSha = paused.commits[0];
+  options.workSignal = new AbortController().signal;
+  assert.equal((await env.run()).resolved, 1);
+  assert.equal(env.calls.fix, 1);
+  assert.match(env.reviews[1], /\+  return n \* 3/);
+});
+
+test("expiry during a failed-check retry leaves the original thread open", async () => {
+  const deadline = new AbortController();
+  const env = setup(
+    {
+      review: [{ summary: "Fix it.", findings: [finding] }],
+      fix: [
+        fix("n * 3"),
+        () => {
+          deadline.abort();
+          throw deadline.signal.reason;
+        },
+      ],
+    },
+    { config: { checks: ["false"] }, workSignal: deadline.signal },
+  );
+  assert.ok((await env.run()).paused);
+  assert.equal(env.calls.fix, 2);
+  assert.equal(env.store.threads[0].comments.length, 1);
+  assert.equal(git(env.work, "status", "--porcelain"), "");
+});
 
 test("the cutoff verifies the current fix and checkpoints the rest even in the last round", async () => {
   const cutoff = new AbortController();

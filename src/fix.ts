@@ -325,7 +325,10 @@ export async function failingCheck(run: Run): Promise<string | undefined> {
       return `${folder} is gone, and no folder took its ${CONFIG_FILE} unchanged, so its checks (${commands}) couldn't run. Keep the folder, or move it whole with its ${CONFIG_FILE} unchanged.`;
     }
     for (const { command } of checks) {
-      const result = await run.checkout.check(command, { cwd: folder, signal: run.signal });
+      const result = await run.checkout.check(command, {
+        cwd: folder,
+        signal: run.workSignal ?? run.signal,
+      });
       if (!result.ok) {
         const where = folder === "." ? "" : `(in ${folder}) `;
         return `$ ${where}${command}\n${result.output}`;

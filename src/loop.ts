@@ -63,6 +63,8 @@ export interface Deliberation {
   signal?: AbortSignal;
   /** Stop admitting new fixes, but finish the current one and verify published answers. */
   fixCutoff?: AbortSignal;
+  /** Job cancellation plus the work deadline, for agents, setup and project checks only. */
+  workSignal?: AbortSignal;
   /**
    * Once cancelled, how long to wait for the work under way to stop before rejecting, so a push
    * that lands meanwhile still gets the run's ending. No wait by default.
@@ -175,7 +177,7 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     reviewer: until(input.reviewer, signal),
     fixer: until(input.fixer, signal),
     checkout: until(input.checkout, signal),
-    agents: until(onDemandAgents(input), signal),
+    agents: until(onDemandAgents(input), input.workSignal ?? signal),
     roles,
     progress,
   };
@@ -223,26 +225,64 @@ async function deliberateFrom(
     found.map((path) => ({ path, folder: posix.dirname(path) })),
   );
   const instructions = await instructionsFor({ dir: checkout.dir, changed });
-  return deliberateRounds({ ...setUp, conventions, instructions, folders }, pr, outcome);
+  const run: Run = { ...setUp, conventions, instructions, folders };
+  try {
+    return await deliberateRounds(run, pr, outcome);
+  } catch (error) {
+    // Setup can cross the admission cutoff before the very first fixer call.
+    run.signal?.throwIfAborted();
+    if (run.fixCutoff?.aborted && error === run.fixCutoff.reason) {
+      outcome.paused = "Setup finished too late to start a fix.";
+      return checkpoint(run, pr, outcome);
+    } else if (!run.workSignal?.aborted || error !== run.workSignal.reason) {
+      throw error;
+    }
+    // Don't race guest processes or detached host work while restoring unpublished edits.
+    if (checkout.execution.close) {
+      await checkout.execution.close();
+    } else {
+      await checkout.execution.recoverAfterTimeout?.();
+    }
+    await checkout.discard();
+    if (
+      (await checkout.head()) !== (outcome.commits.at(-1) ?? pr.headSha) ||
+      (await checkout.dirty())
+    ) {
+      throw new Error("Could not restore the checkout after the work deadline.", { cause: error });
+    }
+    outcome.paused = "The unfinished turn was discarded. Earlier pushes stand.";
+    return checkpoint(run, pr, outcome);
+  }
 }
 
 /** A previously reviewed head may still need a thread answer, verification or CI repair. */
-function onDemandAgents({ agents, prepareEnvironment, signal }: Deliberation): Agents {
+function onDemandAgents({
+  agents,
+  prepareEnvironment,
+  signal,
+  workSignal,
+  fixCutoff,
+}: Deliberation): Agents {
   if (!prepareEnvironment) {
     return agents;
   }
 
   // Checks follow a fixer call, so no other path needs to start the container.
   let ready: Promise<void> | undefined;
-  const afterSetup = async <T>(call: () => Promise<T>) => {
+  const afterSetup = async <T>(call: () => Promise<T>, fixing = false) => {
+    const starting = !ready;
     ready ??= prepareEnvironment();
     await ready;
     signal?.throwIfAborted();
+    workSignal?.throwIfAborted();
+    if (starting && fixing) {
+      fixCutoff?.throwIfAborted();
+    }
     return call();
   };
   return {
     review: (task) => afterSetup(() => agents.review(task)),
-    fix: (task, deny) => afterSetup(() => agents.fix(task, deny)),
+    fix: (task, deny) => afterSetup(() => agents.fix(task, deny), true),
     verify: (task, keys) => afterSetup(() => agents.verify(task, keys)),
   };
 }

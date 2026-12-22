@@ -46,6 +46,8 @@ export interface Execution {
    * be isolated before continuing.
    */
   recoverAfterTimeout?(): Promise<boolean | void>;
+  /** Finish removing a disposable environment before discarding interrupted edits. */
+  close?(): Promise<void>;
   /** Distinguish a failed project check from a failed execution transport. */
   checkResult?(code: number | null, stderr: string): { code: number; stderr: string };
   launch(command: ExecutionCommand): ReturnType<typeof spawnGroup>;
