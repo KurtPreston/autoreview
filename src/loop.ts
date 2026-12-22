@@ -358,19 +358,26 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     run.round = resume.round;
     run.nextRound = resume.nextRound;
   }
-  const changes =
-    roles.review && (!resume?.reviewedHead || reviewUnverified)
-      ? await newChanges(run, pr, previous)
-      : undefined;
+  let changes: { last?: string; diff: string; recheck: boolean } | undefined;
+  if (roles.review) {
+    if (reviewUnverified && resume?.reviewedHead) {
+      const diff = await checkout.diff(resume.reviewedHead, pr.headSha);
+      if (diff.trim() !== "") {
+        changes = { last: resume.reviewedHead, diff, recheck: false };
+      }
+    } else if (!resume?.reviewedHead) {
+      changes = await newChanges(run, pr, previous);
+    }
+  }
   if (changes?.recheck) {
     await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff });
   }
-  const unverifiedRound = reviewUnverified ? resume?.round : undefined;
+  const unverifiedRound = reviewUnverified ? (resume?.round ?? 1) : undefined;
   const reviewed = changes
     ? await reviewNew(run, pr, {
         ...changes,
         round: unverifiedRound !== undefined ? unverifiedRound + 1 : 1,
-        holdForNextRound: unverifiedRound !== undefined,
+        roundChanges: unverifiedRound !== undefined,
       })
     : false;
   if (roles.review) {

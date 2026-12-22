@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readMarker } from "../src/markers.ts";
+import { compose, readMarker } from "../src/markers.ts";
+import type { Store } from "../src/memory.ts";
 import { finding, fix, git, reply, setup, verdict } from "./harness.ts";
 
 test("new findings step up from nit to minor to major, even across a pause", async () => {
@@ -302,4 +303,127 @@ test("low-severity findings on changed lines stay nonblocking notes even when ta
     /Nonblocking review notes:[\s\S]*Duplicate-line nit[\s\S]*Restored-line nit/,
   );
   assert.doesNotMatch(summary, /Untouched-line nit/);
+});
+
+test("unverified round fallback uses the full round diff, skips recheck, and ignores context lines", async () => {
+  const stop = new AbortController();
+  const options = {
+    workSignal: stop.signal,
+    config: { maxRounds: 2 },
+    seed(store: Store) {
+      store.threads.push({
+        id: "90",
+        key: "README.md:+2",
+        path: "README.md",
+        line: 2,
+        side: "new",
+        resolved: false,
+        comments: [
+          {
+            id: 90,
+            author: "reviewer-bot",
+            body: compose("x", "Author call.", { role: "reviewer", kind: "finding" }),
+            createdAt: "",
+          },
+          {
+            id: 91,
+            author: "fixer-bot",
+            body: compose("x", "Deferred to author.", {
+              role: "fixer",
+              kind: "answer",
+              deferred: true,
+            }),
+            createdAt: "",
+          },
+        ],
+      });
+    },
+  };
+  const env = setup(
+    {
+      review: [
+        { summary: "Initial.", findings: [finding] },
+        {
+          summary: "Unverified fix.",
+          findings: [
+            { ...finding, line: 1, severity: "major", body: "Unchanged context line." },
+            {
+              path: "README.md",
+              line: 1,
+              severity: "major",
+              body: "Restored file concern.",
+              forAuthor: false,
+            },
+            { ...finding, line: 4, severity: "minor", body: "Late minor." },
+            { ...finding, line: 6, severity: "major", body: "Real bug." },
+          ],
+        },
+      ],
+      fix: [
+        fix("n\n    * 2\n    + 1"),
+        (dir) => {
+          writeFileSync(join(dir, "README.md"), "hi\n");
+          return fix("n\n    * 2\n    + 2\n    + 3\n    + 4")(dir);
+        },
+      ],
+      verify: [
+        (keys) => ({
+          ...verdict("resolved")(keys),
+          findings: [{ ...finding, line: 3, severity: "minor", body: "Round two fix." }],
+        }),
+        () => {
+          stop.abort(new Error("work deadline"));
+          throw stop.signal.reason;
+        },
+      ],
+    },
+    options,
+  );
+
+  // Modify README.md on ferns so the round-2 fix restores it to match main (absent from PR diff).
+  git(env.work, "checkout", "--quiet", "ferns");
+  writeFileSync(join(env.work, "README.md"), "hello\n");
+  git(env.work, "commit", "--quiet", "-am", "Change README");
+  git(env.work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(env.work, "checkout", "--quiet", "--detach");
+  env.store.pr.headSha = git(env.work, "rev-parse", "HEAD");
+  env.store.liveDiff = async () => git(env.origin, "diff", "main...ferns");
+
+  const paused = await env.run();
+  const head = paused.commits.at(-1)!;
+  assert.equal(env.calls.verify, 2);
+
+  // Externally resolve the last pending answer so resume falls back to reviewing the round diff.
+  const pending = env.store.threads.find((thread) => thread.key === "a.ts:+3");
+  assert.ok(pending);
+  pending.resolved = true;
+
+  env.store.pr.headSha = head;
+  options.workSignal = new AbortController().signal;
+  const done = await env.run();
+
+  // No recheck call ran for the author-deferred thread, and the full round diff included README.md.
+  assert.equal(env.calls.review, 2);
+  assert.equal(env.calls.verify, 2);
+  assert.match(env.reviews[1], /diff --git a\/README\.md b\/README\.md/);
+
+  // Only the changed-line major opened a thread; the context-line finding was dropped; the
+  // restored-file finding went to the review's outside-the-diff notes.
+  assert.equal(done.resolved, 2);
+  assert.equal(done.deferred, 2);
+  assert.deepEqual(
+    env.store.threads.map((thread) => thread.key),
+    ["README.md:+2", "a.ts:+2", "a.ts:+3", "a.ts:+6"],
+  );
+  assert.equal(env.store.threads[0].resolved, false);
+  const reviewComment = env.store.comments
+    .filter((comment) => readMarker(comment.body)?.kind === "review")
+    .at(-1)?.body;
+  assert.match(
+    reviewComment ?? "",
+    /Outside the diff, for the author:[\s\S]*Restored file concern/,
+  );
+  assert.doesNotMatch(reviewComment ?? "", /Unchanged context line/);
+  const summary = env.store.comments.at(-1)?.body ?? "";
+  assert.match(summary, /Nonblocking review notes:[\s\S]*Late minor/);
 });

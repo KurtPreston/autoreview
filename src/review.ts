@@ -203,8 +203,8 @@ export async function reviewNew(
     last,
     diff,
     round = 1,
-    holdForNextRound = false,
-  }: { last?: string; diff: string; round?: number; holdForNextRound?: boolean },
+    roundChanges = false,
+  }: { last?: string; diff: string; round?: number; roundChanges?: boolean },
 ): Promise<boolean> {
   run.log(last ? `reviewing commits since ${last.slice(0, 7)}` : "reviewing the pull request");
 
@@ -214,21 +214,29 @@ export async function reviewNew(
     common: common(pr, run.config, guidanceFor(run, "reviewer")),
     baseSha: last ?? pr.baseSha,
     maxFindings: MAX_FINDINGS,
-    diff: clip(diff, DIFF_LIMIT, `run git diff ${last ?? pr.baseSha}...HEAD for the rest`),
+    diff: clip(
+      diff,
+      DIFF_LIMIT,
+      `run git diff ${last ?? pr.baseSha}${roundChanges ? ".." : "..."}HEAD for the rest`,
+    ),
   });
   const review = await run.agents.review(task);
   await tidy(run);
 
   // Post findings as threads, then the summary that records what was reviewed
-  const { notes } = await postFindings(run, pr.headSha, {
+  const { notes, unshown } = await postFindings(run, pr.headSha, {
     findings: review.findings.slice(0, MAX_FINDINGS),
-    anchors: diffLines(diff),
+    anchors: diffLines(diff, !roundChanges),
     round,
-    holdForNextRound,
+    holdForNextRound: roundChanges,
   });
+  const reported = roundChanges ? unshown : notes;
+  if (roundChanges && notes.length > unshown.length) {
+    run.log(`dropped ${notes.length - unshown.length} findings outside this round's changes`);
+  }
   const text = [
     review.summary,
-    ...(notes.length ? ["Outside the diff, for the author:", ...notes] : []),
+    ...(reported.length ? ["Outside the diff, for the author:", ...reported] : []),
   ].join("\n\n");
   await run.reviewer.comment(
     run.number,
