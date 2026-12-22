@@ -374,3 +374,47 @@ test("a pending CI repair resumes even if CI passed while paused", async () => {
   assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.kind, "summary");
   assert.ok((await env.run()).skipped);
 });
+
+test("consecutive CI pauses at the round cap preserve the cap and defer unsettled threads", async () => {
+  const cutoff = new AbortController();
+  const options = {
+    fixCutoff: cutoff.signal,
+    config: { maxRounds: 1 },
+    seed(store: Store) {
+      store.failedChecks = { [store.pr.headSha]: [{ name: "Checks" }] };
+    },
+  };
+  const env = setup(
+    {
+      review: [{ summary: "One problem.", findings: [finding] }],
+      fix: [reply],
+      verify: [
+        (keys) => {
+          cutoff.abort();
+          return verdict("follow-up")(keys);
+        },
+      ],
+    },
+    options,
+  );
+
+  // Run 1 finishes the last round with an unsettled follow-up and pauses at CI.
+  const first = await env.run();
+  assert.match(first.paused ?? "", /failing CI/);
+  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.round, 2);
+
+  // Run 2 skips the round loop and pauses at CI again without dropping the saved round.
+  const second = await env.run();
+  assert.match(second.paused ?? "", /failing CI/);
+  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.round, 2);
+
+  // Run 3 finishes at the cap instead of granting the follow-up another round.
+  env.store.failedChecks = {};
+  options.fixCutoff = new AbortController().signal;
+  const done = await env.run();
+  assert.equal(done.resolved, 0);
+  assert.equal(done.deferred, 1);
+  assert.deepEqual(env.calls, { review: 1, fix: 1, verify: 1 });
+  assert.match(env.store.threads[0].comments.at(-1)?.body ?? "", /Still unsettled after 1 rounds/);
+  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.kind, "summary");
+});
