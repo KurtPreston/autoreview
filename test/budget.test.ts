@@ -59,7 +59,10 @@ test("a verification deadline preserves the pushed fix but not a false review bo
           deadline.abort();
           throw deadline.signal.reason;
         },
-        verdict("resolved"),
+        (keys, task) => {
+          assert.match(task, /\+  return n \* 3/);
+          return verdict("resolved")(keys);
+        },
       ],
     },
     options,
@@ -75,7 +78,7 @@ test("a verification deadline preserves the pushed fix but not a false review bo
   options.workSignal = new AbortController().signal;
   assert.equal((await env.run()).resolved, 1);
   assert.equal(env.calls.fix, 1);
-  assert.match(env.reviews[1], /\+  return n \* 3/);
+  assert.equal(env.calls.review, 1);
 });
 
 test("expiry during a failed-check retry leaves the original thread open", async () => {

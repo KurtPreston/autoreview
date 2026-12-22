@@ -30,6 +30,10 @@ export interface Marker {
   head?: string;
   /** A checkpoint's published head may include fixes not yet verified. */
   reviewedHead?: string;
+  /** Round still in progress at a checkpoint. */
+  round?: number;
+  /** Threads left in a partial round, before verification added work for the next one. */
+  remaining?: string[];
   /** The target branch covered by a review or summary. */
   baseRef?: string;
 }

@@ -26,6 +26,11 @@ export async function fixRound(
     }
     threads = recovery.threads;
   }
+  // A partial verification may have opened threads that belong to the next round.
+  if (run.remaining) {
+    const remaining = new Set(run.remaining);
+    threads = threads.filter((thread) => remaining.has(thread.id));
+  }
   let deny: string[] | undefined;
   for (const [index, thread] of threads.entries()) {
     const latest = thread.comments.at(-1);
@@ -56,6 +61,7 @@ export async function fixRound(
       excerpt: await run.checkout.excerpt(thread.path, thread.line),
     });
     if (run.fixCutoff?.aborted) {
+      run.remaining = threads.slice(index).map((pending) => pending.id);
       outcome.paused = `Round ${round}: ${position} still needs an answer.`;
       break;
     }

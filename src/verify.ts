@@ -68,6 +68,7 @@ export async function verifyRound(
   const { notes, unshown } = await postFindings(run, end, {
     findings: verification.findings,
     anchors: diffLines(changes, false),
+    round: round + 1,
   });
   if (unshown.length > 0) {
     await run.reviewer.comment(

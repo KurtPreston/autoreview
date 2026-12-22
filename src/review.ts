@@ -5,23 +5,64 @@ import type { Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
 import type { Finding } from "./schemas.ts";
-import { opener } from "./status.ts";
+import { opener, status } from "./status.ts";
 import { closedEarly, describe, DIFF_LIMIT, forAuthor, tidy } from "./threads.ts";
 
 const MAX_FINDINGS = 10;
 
-/** Changes since the last run, or the whole pull request on the first; undefined when none. */
-export async function newChanges(
+/** Resume the same round only on the exact branch and head we paused on. */
+export async function reviewHistory(
   run: Run,
   pr: PullRequest,
-): Promise<{ last?: string; diff: string; recheck: boolean } | undefined> {
-  // An interrupted round may have pushed beyond the last verified commit.
+): Promise<{ previous?: Marker; resume?: Marker }> {
   const markers = (await run.reviewer.comments(run.number)).map((c) => readMarker(c.body));
   const previous = markers.findLast(
     (m) =>
       m?.role === "reviewer" &&
       (m.kind === "review" || m.kind === "summary" || (m.kind === "checkpoint" && m.reviewedHead)),
   );
+  const last = markers.findLast(
+    (m) => m?.kind === "checkpoint" || m?.kind === "summary" || m?.kind === "review",
+  );
+  if (last?.kind !== "checkpoint" || last.head !== pr.headSha || last.baseRef !== pr.baseRef) {
+    return { previous };
+  }
+  if (last.role !== "reviewer" || !run.roles.review) {
+    return {
+      previous,
+      resume: { ...last, reviewedHead: undefined, round: undefined, remaining: undefined },
+    };
+  }
+
+  // An interrupted verification must see the original fix diff. If those answers are
+  // no longer awaiting a verdict, use the normal incremental review instead.
+  const start = last.reviewedHead;
+  if (start && start !== pr.headSha) {
+    if (!/^[0-9a-f]{40,64}$/.test(start) || !(await run.checkout.hasCommit(start))) {
+      return { previous };
+    }
+    const threads = await run.reviewer.threads(run.number);
+    if (!threads.some((thread) => status(thread) === "verify")) {
+      return { previous };
+    }
+  }
+  const round = last.round;
+  if (
+    (round !== undefined &&
+      (!Number.isSafeInteger(round) || round < 1 || round > run.config.maxRounds + 1)) ||
+    (last.remaining !== undefined && !Array.isArray(last.remaining))
+  ) {
+    return { previous };
+  }
+  return { previous, resume: last };
+}
+
+/** Changes since the last run, or the whole pull request on the first; undefined when none. */
+export async function newChanges(
+  run: Run,
+  pr: PullRequest,
+  previous?: Marker,
+): Promise<{ last?: string; diff: string; recheck: boolean } | undefined> {
   const last = previous?.kind === "checkpoint" ? previous.reviewedHead : previous?.head;
   const sameBase = previous?.baseRef === pr.baseRef;
   if (sameBase && last === pr.headSha) {
@@ -199,7 +240,11 @@ export async function reviewNew(
 export async function postFindings(
   run: Run,
   commit: string,
-  { findings, anchors }: { findings: Finding[]; anchors: Map<string, Set<number>> },
+  {
+    findings,
+    anchors,
+    round = 1,
+  }: { findings: Finding[]; anchors: Map<string, Set<number>>; round?: number },
 ): Promise<{ notes: string[]; unshown: string[] }> {
   // Lines our findings already sit on; GitHub numbers further threads on a line `#2`, and so on
   const ours = (await run.reviewer.threads(run.number)).filter((t) => opener(t) === "ours");
@@ -216,12 +261,20 @@ export async function postFindings(
     const key = `${finding.path}:+${finding.line}`;
     const inDiff = anchors.get(finding.path)?.has(finding.line) ?? false;
     const inPr = shown.get(finding.path)?.has(finding.line) ?? false;
+    const note = `- \`${finding.path}:${finding.line}\` (${finding.severity}): ${finding.body}`;
     if (!inDiff || !inPr || taken.has(key)) {
-      const note = `- \`${finding.path}:${finding.line}\` (${finding.severity}): ${finding.body}`;
       notes.push(note);
       if (inDiff && !inPr && !taken.has(key)) {
         unshown.push(note);
       }
+      continue;
+    }
+    // Only new findings are filtered. Existing answers and follow-ups always get verdicts.
+    if (
+      (round >= 2 && finding.severity === "nit") ||
+      (round >= 3 && finding.severity === "minor")
+    ) {
+      run.advisories.push(note);
       continue;
     }
     taken.add(key);

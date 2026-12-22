@@ -10,10 +10,10 @@ import { fixRound } from "./fix.ts";
 import { folderContext, FolderConfigs } from "./folders.ts";
 import { postNotice } from "./notice.ts";
 import { Progress } from "./progress.ts";
-import { newChanges, recheck, reviewNew } from "./review.ts";
+import { newChanges, recheck, reviewHistory, reviewNew } from "./review.ts";
 import type { Answer, Review, Verification } from "./schemas.ts";
 import { status, type Status } from "./status.ts";
-import { checkpoint, resuming, summarise } from "./summary.ts";
+import { checkpoint, summarise } from "./summary.ts";
 import { notice } from "./threads.ts";
 import { verifyRound } from "./verify.ts";
 
@@ -84,6 +84,10 @@ export interface Run extends Deliberation {
   roles: Roles;
   /** Last head covered by review or a completed verification, for a checkpoint. */
   reviewedHead?: string;
+  round?: number;
+  remaining?: string[];
+  /** Findings below the next round's threshold, retained for the summary or checkpoint. */
+  advisories: string[];
   /**
    * Convention files in the folders the pull request changes, beyond the configured context:
    * found by name, or listed in a folder's config, each with the folder whose code it's for.
@@ -204,7 +208,7 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
 
 /** Check the checkout and gather conventions, then deliberate in rounds. */
 async function deliberateFrom(
-  setUp: Omit<Run, "conventions" | "instructions" | "folders">,
+  setUp: Omit<Run, "conventions" | "instructions" | "folders" | "advisories">,
   pr: PullRequest,
   outcome: Outcome,
 ): Promise<Outcome> {
@@ -225,7 +229,7 @@ async function deliberateFrom(
     found.map((path) => ({ path, folder: posix.dirname(path) })),
   );
   const instructions = await instructionsFor({ dir: checkout.dir, changed });
-  const run: Run = { ...setUp, conventions, instructions, folders };
+  const run: Run = { ...setUp, conventions, instructions, folders, advisories: [] };
   try {
     return await deliberateRounds(run, pr, outcome);
   } catch (error) {
@@ -337,18 +341,21 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   const { number, config, checkout, roles } = run;
 
   // Recheck what the author's new commits settle, and review them
-  const changes = roles.review ? await newChanges(run, pr) : undefined;
+  const { previous, resume } = await reviewHistory(run, pr);
+  const changes =
+    roles.review && !resume?.reviewedHead ? await newChanges(run, pr, previous) : undefined;
   if (changes?.recheck) {
     await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff });
   }
   const reviewed = changes ? await reviewNew(run, pr, changes) : false;
   if (roles.review) {
-    run.reviewedHead = pr.headSha;
+    run.reviewedHead = resume?.reviewedHead ?? pr.headSha;
+    run.remaining = resume?.remaining;
   }
 
   // Deliberate in rounds while a role has a move to make
   let rounds = 0;
-  for (let round = 1; round <= config.maxRounds; round++) {
+  for (let round = resume?.round ?? 1; round <= config.maxRounds; round++) {
     const threads = await run.reviewer.threads(number);
     const waiting = threads.filter((t) => hasMove(run, status(t)));
     if (waiting.length === 0) {
@@ -356,10 +363,11 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
     const open = `${waiting.length} open thread${waiting.length === 1 ? "" : "s"}`;
     await run.progress.round(round, open);
+    run.round = round;
     rounds++;
 
     // The fixer answers, then the reviewer judges the answers
-    const start = await checkout.head();
+    const start = run.reviewedHead ?? (await checkout.head());
     if (roles.fix) {
       const stopped = await fixRound(run, pr, { round, outcome });
       if (stopped) {
@@ -373,6 +381,8 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     if (outcome.paused) {
       return checkpoint(run, pr, outcome);
     }
+    run.round = round + 1;
+    run.remaining = undefined;
   }
 
   // Notice and repair failing CI checks on the pull request's head
@@ -384,7 +394,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
 
   // A run with nothing to do posts nothing, so unrelated events stay quiet
-  if (!reviewed && rounds === 0 && !ci.acted && !(await resuming(run, pr))) {
+  if (!reviewed && rounds === 0 && !ci.acted && !resume) {
     return { ...outcome, skipped: "nothing new to review, and no open threads" };
   }
 
