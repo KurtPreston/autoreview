@@ -333,22 +333,29 @@ export async function postFindings(
     });
   }
   if (holdForNextRound && posted > 0) {
-    const before = new Set(existing.flatMap((thread) => thread.comments.map((c) => c.id)));
-    const after = await run.reviewer.threads(run.number);
-    const added = after.flatMap((thread) =>
-      thread.comments
-        .filter((comment) => !before.has(comment.id) && nextRoundComment(comment.body))
-        .map((comment) => comment.id),
+    await holdNextRound(
+      run,
+      new Set(existing.flatMap((thread) => thread.comments.map((comment) => comment.id))),
     );
-    if (added.length > 0) {
-      run.nextRound = [...new Set([...(run.nextRound ?? []), ...added])];
-    }
   }
   return { notes, unshown, posted };
 }
 
+/** Record newly posted reviewer comments that belong to the next round. */
+export async function holdNextRound(run: Run, before: ReadonlySet<number>): Promise<void> {
+  const after = await run.reviewer.threads(run.number);
+  const added = after.flatMap((thread) =>
+    thread.comments
+      .filter((comment) => !before.has(comment.id) && nextRoundComment(comment.body))
+      .map((comment) => comment.id),
+  );
+  if (added.length > 0) {
+    run.nextRound = [...new Set([...(run.nextRound ?? []), ...added])];
+  }
+}
+
 /** Whether a reviewer comment opens or reopens work for the next round. */
-export function nextRoundComment(body: string): boolean {
+function nextRoundComment(body: string): boolean {
   const marker = readMarker(body);
   return (
     marker?.role === "reviewer" &&

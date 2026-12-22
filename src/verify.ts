@@ -4,7 +4,7 @@ import { diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
 import { compose, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
-import { nextRoundComment, postFindings } from "./review.ts";
+import { holdNextRound, postFindings } from "./review.ts";
 import { opener, status } from "./status.ts";
 import { decisionText, describe, DIFF_LIMIT, finalNote, tidy } from "./threads.ts";
 
@@ -79,15 +79,7 @@ export async function verifyRound(
     round: round + 1,
   });
   if (before && (createdNextRound || posted > 0)) {
-    const after = await run.reviewer.threads(run.number);
-    const added = after.flatMap((thread) =>
-      thread.comments
-        .filter((comment) => !before.has(comment.id) && nextRoundComment(comment.body))
-        .map((comment) => comment.id),
-    );
-    if (added.length > 0) {
-      run.nextRound = [...new Set([...(run.nextRound ?? []), ...added])];
-    }
+    await holdNextRound(run, before);
   }
   if (unshown.length > 0) {
     await run.reviewer.comment(
