@@ -19,12 +19,17 @@ design rules when changing the code.
   interface (`src/forge.ts`). Host specifics stay in `src/github.ts`, `src/gitea.ts`,
   `src/forges.ts` (which picks one), `src/add/` and the templates.
 - **Agents answer, the loop acts.** An agent returns a JSON verdict checked against
-  `src/schemas.ts`. Only the loop posts, pushes or resolves. Keep the [review prompt](prompts/review.md)
+  `src/schemas.ts`. Only the loop posts, pushes or resolves. Ask fixers for targeted tests;
+  the loop runs the full applicable checks so each fix needn't run them twice. Apply the
+  [round thresholds](README.md#how-it-works) only to new findings so low-impact observations
+  don't prolong review or silently close existing discussions. Keep the [review prompt](prompts/review.md)
   focused on the goal as well as the diff so reviewers can challenge the approach. Look for
   existing helpers, simpler rules and alternative designs. Put trade-offs that don't warrant
   a fix in the summary, not a thread the fixer will act on.
-- **The pull request holds all state.** Markers in comments let a crashed run resume. Don't add
-  state stored anywhere else.
+- **The pull request holds all state.** Markers in comments let a crashed or
+  [paused run](README.md#resuming-a-paused-review) resume. A checkpoint isn't a summary:
+  running out of time doesn't settle a thread or hand it to the author. Don't add state
+  stored anywhere else.
 
 ## Validation
 

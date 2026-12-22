@@ -27,13 +27,18 @@ Each step runs only when its role's label is on.
 
 1. **Recheck.** On a later run with new commits, the reviewer first checks each thread deferred to the author against them. Threads the commits settle are resolved. The rest stay deferred, and nothing is posted in them.
 2. **Review.** The reviewer reads the diff (on later runs, only the commits since the last one) and reports up to 10 findings. Findings on lines the diff shows become inline threads. The rest go in the review summary, for the author. In blocking mode, the reviewer can also mark a finding `forAuthor`, which defers it from the start; in best-effort mode every inline finding goes to the fixer.
-3. **Fix.** For each open thread, whoever opened it, the fixer answers `fix`, `reply` or `defer`. When it agrees with another bot or person but the fix would materially change the pull request's structure or behaviour, it defers, and mentions the person who commented (never a bot). A fix or reply that rests on a judgement call carries a `decision`: what was chosen, and the main alternative. A fix must pass the root config's `checks`, and those of the [folder configs](#folder-configs) over the files it changes. It gets one retry with the failure in hand; if it still fails, it is dropped and the thread deferred, with the output.
+3. **Fix.** For each open thread, whoever opened it, the fixer answers `fix`, `reply` or `defer`. When it agrees with another bot or person but the fix would materially change the pull request's structure or behaviour, it defers, and mentions the person who commented (never a bot). A fix or reply that rests on a judgement call carries a `decision`: what was chosen, and the main alternative.
+
+   For both thread and CI fixes, the fixer is asked to run only the smallest relevant test or reproduction. The loop runs the root config's `checks` and those of the [folder configs](#folder-configs) over the files the fix changes. The fixer gets one retry with the failure in hand. If the checks still fail, autoreview drops the fix and defers the issue with the output.
 
    Before starting the next thread, autoreview commits each passing fix with the branch name as a prefix, pushes it without force, moves the pending status to it, then posts the reply citing that commit. Replies and deferrals that change no code go straight to the thread.
 
    Each call, including a retry, gets its own timer. If the fixer times out on a thread, autoreview stops its processes, discards the unfinished changes, defers that thread to you and continues in a fresh fixer session. Earlier pushes stand. Reply in the thread to ask the fixer to try again on the next run. On the host, autoreview contains commands in a Linux user `systemd` scope when available; where that isn't available, it moves the rest of the run to a fresh standalone checkout (rebasing `GITHUB_WORKSPACE` when it named the replaced checkout) so surviving processes can't pollute later commits, and tells subsequent fixers that gitignored workflow setup (such as installed dependencies) was reset so they can restore prerequisites before running checks.
 
 4. **Verify.** Once the fixer finishes the round, the reviewer sees all its changes together and gives every answered thread a verdict: `resolved` (the thread is resolved, unless a person opened it, who resolves it themselves), `follow-up` (back to the fixer) or `defer`. It may raise new findings, but only on lines that round changed.
+
+   Round 1 accepts all severities. For round 2, only new findings of `minor` or higher open threads. From round 3 on, only `major` and `blocker` do. Lesser findings appear as nonblocking notes in the summary or checkpoint. Existing threads, follow-ups and comments from others aren't filtered.
+
 5. Rounds repeat up to `maxRounds`. A thread whose agents still disagree after `maxExchanges` answers is deferred in blocking mode. In best-effort mode the reviewer decides it instead: it accepts the fixer's answer as a decision, or rules its own way, and the fixer carries out the ruling. A ruling that is still disputed is deferred, and so is anything open at the round cap, in either mode.
 6. **Failing CI checks.** When `autofix` and `fixChecks` are on, the fixer inspects any failed CI checks on the pull request's head (with Actions job logs where available), fixes the failure, checks and pushes the commit, and posts a top-level comment. After two consecutive autofix attempts that still fail CI, it defers to the author until a new commit lands.
 7. **Summary.** A comment lists what is left for you to decide, what was decided for you to review, what was answered and left open for the commenter, the commits, and the agent calls by model. It sets the labels to match: `needs-author` while any thread or CI failure is deferred, `author-review` while any decision is unreviewed.
@@ -77,9 +82,22 @@ For everything else, such as trade-offs, design choices within the pull request'
 
 **`blocking`** defers any judgement call: an unclear resolution, or one that would change the pull request's design, scope, a public interface, a format or visible behaviour.
 
+## Resuming a paused review
+
+If you see **Autoreview · paused**, rerun the workflow that posted the checkpoint or wait for the next eligible event, such as a new push or reapplying a role label. Autoreview doesn't schedule another job. The workflow can finish successfully while `autoreview/deliberation` stays **pending**. The checkpoint isn't a final summary and doesn't hand unfinished threads to you.
+
+The action uses two limits, measured from the start of the action, including tool installation:
+
+- `fix-minutes` (default `100`): stop starting new thread and CI fixes. Finish the current fix and verify answers while time remains.
+- `work-minutes` (default `110`): stop agent calls and checks. Discard unfinished edits, keep published fixes, and leave time for the checkpoint, cleanup and configured workflow dispatch.
+
+Set both to positive whole minutes, with `fix-minutes` smaller than `work-minutes`. Leave room in the job timeout (120 minutes in the templates) for steps before the action and for cleanup afterwards. For a 60-minute job, for example, set `fix-minutes: 40` and `work-minutes: 50` under `with:`. Local runs have no overall budget unless you pass both `--fix-minutes` and `--work-minutes`. The [per-call timeout](#configuration) still applies.
+
+On the same head and target branch, a new run resumes the round from the pull request, not the old CLI session. It verifies outstanding answers without repeating completed fixes. New author commits still get reviewed.
+
 ## Knowing when a run is done
 
-A run that deliberated ends with a summary comment whose hidden marker records the head and target it covered: `<!-- autoreview {"role":"reviewer","kind":"summary","head":"<sha>","baseRef":"main"} -->`. With only `autofix` on, the fixer posts it, with `"role":"fixer"`. Autoreview is done with the pull request when the newest summary's `head` and `baseRef` match the current head and target branch and no autoreview workflow run is queued or running. A run with nothing new to do posts nothing, so the earlier summary still stands. Then:
+A completed deliberation ends with a summary comment whose hidden marker records the head and target it covered: `<!-- autoreview {"role":"reviewer","kind":"summary","head":"<sha>","baseRef":"main"} -->`. With only `autofix` on, the fixer posts it, with `"role":"fixer"`. Look for a summary matching the current head and target branch, no later [checkpoint](#resuming-a-paused-review) (`"kind":"checkpoint"`), and no queued or running autoreview workflow. A run with nothing new to do posts nothing, so the earlier summary still stands. Then:
 
 - `needs-author` present: threads wait on the author ("For you to decide" in the summary).
 - `author-review` present: nothing blocks, but decisions are listed for review.
@@ -87,7 +105,7 @@ A run that deliberated ends with a summary comment whose hidden marker records t
 
 While a run works, the `autoreview/deliberation` status follows each push. The status and log show steps such as `Round 1: fixing thread 3 of 10`, `Round 1: pushed fix for thread 3 of 10` and `Round 1: verifying answers`. The numbers count threads that need answers, not commits. The log also notes when each agent call starts and ends, and every 30 seconds while one is still working.
 
-Only the current head stays pending. After each successful push, autoreview marks the previous head (including the original pull request head) as successful with `Superseded by abc1234`, naming the next commit. This means the run moved on, not that the review passed. The last commit gets the run's result: success with counts, or error if the run fails, is cancelled or times out.
+Only the current head stays pending. After each successful push, autoreview marks the previous head (including the original pull request head) as successful with `Superseded by abc1234`, naming the next commit. This means the run moved on, not that the review passed. The last commit gets the run's result: success with counts, pending if paused, or error if the run fails, is cancelled or hits the runner's timeout.
 
 On GitHub the status links to the run. Setting it needs the workflow's `statuses: write` permission; without that, the run logs a note and carries on. A branch rule can require the status, but only labelled pull requests get one. If a superseded commit becomes a branch head again, its success can satisfy that rule until a new run updates it.
 
@@ -234,7 +252,7 @@ In container mode, autoreview copies only `copilot-instructions.md` and `instruc
 
 ## The action
 
-`action.yml` is a composite action that uses only GitHub-owned actions. It sets up Node and the CLI, points the checkout's `origin` at the pushing token and names commits after its user (`setup-git.sh`), and runs the loop from a copy outside the checkout. Its inputs are `copilot-token` (default on the host: the workflow's token), `reviewer-token`, `fixer-token`, `token` (the fallback, default: the workflow's token), `pr`, `heavy`, `copilot-version` and [`devcontainer`](#optional-dev-containers) (default: `false`).
+`action.yml` is a composite action that uses only GitHub-owned actions. It sets up Node and the CLI, points the checkout's `origin` at the pushing token and names commits after its user (`setup-git.sh`), and runs the loop from a copy outside the checkout. Its inputs are `copilot-token` (default on the host: the workflow's token), `reviewer-token`, `fixer-token`, `token` (the fallback, default: the workflow's token), `pr`, `heavy`, `copilot-version`, [`fix-minutes` and `work-minutes`](#resuming-a-paused-review), and [`devcontainer`](#optional-dev-containers) (default: `false`).
 
 Agents run without the forge tokens in their environment, so the Copilot CLI uses `copilot-token` and only the loop can post or push.
 
