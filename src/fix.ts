@@ -26,10 +26,13 @@ export async function fixRound(
     }
     threads = recovery.threads;
   }
-  // A partial verification may have opened threads that belong to the next round.
-  if (run.remaining) {
-    const remaining = new Set(run.remaining);
-    threads = threads.filter((thread) => remaining.has(thread.id));
+  // A partial verification may have posted findings or follow-ups for the next round.
+  if (run.nextRound?.length) {
+    const nextRound = new Set(run.nextRound);
+    threads = threads.filter((thread) => {
+      const latest = thread.comments.at(-1);
+      return latest === undefined || !nextRound.has(latest.id);
+    });
   }
   let deny: string[] | undefined;
   for (const [index, thread] of threads.entries()) {
@@ -61,7 +64,6 @@ export async function fixRound(
       excerpt: await run.checkout.excerpt(thread.path, thread.line),
     });
     if (run.fixCutoff?.aborted) {
-      run.remaining = threads.slice(index).map((pending) => pending.id);
       outcome.paused = `Round ${round}: ${position} still needs an answer.`;
       break;
     }

@@ -2,7 +2,8 @@ import "./scratch.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { timeBudget } from "../src/budget.ts";
-import { readMarker } from "../src/markers.ts";
+import { compose, readMarker } from "../src/markers.ts";
+import type { Store } from "../src/memory.ts";
 import { HostExecution, type ExecutionCommand } from "../src/processes.ts";
 import { authorCommits, finding, fix, git, reply, setup, verdict } from "./harness.ts";
 
@@ -141,6 +142,142 @@ test("the cutoff verifies the current fix and checkpoints the rest even in the l
   assert.deepEqual(env.calls, { review: 1, fix: 2, verify: 2 });
   assert.equal(env.store.statuses?.[head].state, "success");
   assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.kind, "summary");
+});
+
+test("a last-round resume answers outside comments and holds partial verification", async () => {
+  const cutoff = new AbortController();
+  const options = {
+    fixCutoff: cutoff.signal,
+    config: { maxRounds: 1 },
+    seed(store: Store) {
+      store.threads.push({
+        id: "90",
+        key: "README.md:+1",
+        path: "README.md",
+        line: 1,
+        side: "new",
+        resolved: false,
+        comments: [
+          {
+            id: 90,
+            author: "reviewer-bot",
+            body: compose("x", "Clarify README.", { role: "reviewer", kind: "finding" }),
+            createdAt: "",
+          },
+          {
+            id: 91,
+            author: "fixer-bot",
+            body: compose("x", "Your call.", { role: "fixer", kind: "answer", deferred: true }),
+            createdAt: "",
+          },
+        ],
+      });
+    },
+  };
+  const env = setup(
+    {
+      review: [{ summary: "Two problems.", findings: [finding, { ...finding, line: 1 }] }],
+      fix: [
+        (dir) => {
+          cutoff.abort();
+          return fix("n\n    + 1")(dir);
+        },
+        reply,
+        reply,
+        reply,
+      ],
+      verify: [
+        (keys) => ({
+          ...verdict("follow-up")(keys),
+          findings: [{ ...finding, line: 3, severity: "minor", body: "Next-round finding." }],
+        }),
+        (keys) => {
+          assert.deepEqual(keys, ["README.md:+1", "a.ts:+1", "README.md:+2"]);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    options,
+  );
+  env.store.liveDiff = async () => git(env.origin, "diff", "main...ferns");
+
+  const paused = await env.run();
+  const marker = readMarker(env.store.comments.at(-1)?.body ?? "");
+  assert.equal(marker?.kind, "checkpoint");
+  assert.equal(marker.nextRound?.length, 2);
+
+  // While paused, a person replies to a deferred thread and another bot opens a new thread.
+  env.store.threads[0].comments.push({
+    id: 92,
+    author: "kurt",
+    body: "Please update it.",
+    createdAt: "",
+  });
+  env.store.threads.push({
+    id: "93",
+    key: "README.md:+2",
+    path: "README.md",
+    line: 2,
+    side: "new",
+    resolved: false,
+    comments: [
+      { id: 93, author: "lint-bot[bot]", bot: true, body: "Trailing space.", createdAt: "" },
+    ],
+  });
+
+  env.store.pr.headSha = paused.commits[0];
+  options.fixCutoff = new AbortController().signal;
+  const done = await env.run();
+  assert.equal(done.resolved, 3);
+  assert.equal(done.deferred, 2);
+  assert.deepEqual(env.calls, { review: 1, fix: 4, verify: 2 });
+});
+
+test("an outside reply on a partial-verification thread is answered on resume", async () => {
+  const cutoff = new AbortController();
+  const options = { fixCutoff: cutoff.signal, config: { maxRounds: 1 } };
+  const env = setup(
+    {
+      review: [{ summary: "Two problems.", findings: [finding, { ...finding, line: 1 }] }],
+      fix: [
+        (dir) => {
+          cutoff.abort();
+          return fix("n\n    + 1")(dir);
+        },
+        reply,
+        reply,
+      ],
+      verify: [
+        (keys) => ({
+          ...verdict("resolved")(keys),
+          findings: [{ ...finding, line: 3, severity: "minor", body: "Next-round finding." }],
+        }),
+        (keys) => {
+          assert.deepEqual(keys, ["a.ts:+1", "a.ts:+3"]);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    options,
+  );
+  env.store.liveDiff = async () => git(env.origin, "diff", "main...ferns");
+
+  const paused = await env.run();
+  const partialFinding = env.store.threads.find((thread) => thread.key === "a.ts:+3");
+  assert.ok(partialFinding);
+  partialFinding.comments.push({
+    id: 99,
+    author: "kurt",
+    body: "Please fix this too.",
+    createdAt: "",
+  });
+
+  env.store.pr.headSha = paused.commits[0];
+  options.fixCutoff = new AbortController().signal;
+  const done = await env.run();
+  assert.equal(done.resolved, 3);
+  assert.equal(done.deferred, 0);
+  assert.deepEqual(env.calls, { review: 1, fix: 3, verify: 2 });
 });
 
 test("a checkpoint does not hide later author changes or pause a finished review", async () => {

@@ -85,7 +85,8 @@ export interface Run extends Deliberation {
   /** Last head covered by review or a completed verification, for a checkpoint. */
   reviewedHead?: string;
   round?: number;
-  remaining?: string[];
+  /** Reviewer comment IDs from a partial verification that wait for the next round. */
+  nextRound?: number[];
   /** Findings below the next round's threshold, retained for the summary or checkpoint. */
   advisories: string[];
   /**
@@ -350,7 +351,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   const reviewed = changes ? await reviewNew(run, pr, changes) : false;
   if (roles.review) {
     run.reviewedHead = resume?.reviewedHead ?? pr.headSha;
-    run.remaining = resume?.remaining;
+    run.nextRound = resume?.nextRound;
   }
 
   // Deliberate in rounds while a role has a move to make
@@ -375,14 +376,14 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
       }
     }
     if (roles.review) {
-      await verifyRound(run, pr, { round, start });
+      await verifyRound(run, pr, { round, start, partial: Boolean(outcome.paused) });
       run.reviewedHead = await checkout.head();
     }
     if (outcome.paused) {
       return checkpoint(run, pr, outcome);
     }
     run.round = round + 1;
-    run.remaining = undefined;
+    run.nextRound = undefined;
   }
 
   // Notice and repair failing CI checks on the pull request's head

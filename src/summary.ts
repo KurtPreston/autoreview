@@ -18,7 +18,7 @@ export async function checkpoint(run: Run, pr: PullRequest, outcome: Outcome): P
     head,
     reviewedHead: run.reviewedHead,
     round: run.round,
-    remaining: run.remaining,
+    nextRound: run.nextRound?.length ? run.nextRound : undefined,
     baseRef: pr.baseRef,
   };
   const message = [

@@ -30,7 +30,7 @@ export async function reviewHistory(
   if (last.role !== "reviewer" || !run.roles.review) {
     return {
       previous,
-      resume: { ...last, reviewedHead: undefined, round: undefined, remaining: undefined },
+      resume: { ...last, reviewedHead: undefined, round: undefined, nextRound: undefined },
     };
   }
 
@@ -50,7 +50,9 @@ export async function reviewHistory(
   if (
     (round !== undefined &&
       (!Number.isSafeInteger(round) || round < 1 || round > run.config.maxRounds + 1)) ||
-    (last.remaining !== undefined && !Array.isArray(last.remaining))
+    (last.nextRound !== undefined &&
+      (!Array.isArray(last.nextRound) ||
+        !last.nextRound.every((id) => typeof id === "number" && Number.isSafeInteger(id))))
   ) {
     return { previous };
   }
@@ -245,7 +247,7 @@ export async function postFindings(
     anchors,
     round = 1,
   }: { findings: Finding[]; anchors: Map<string, Set<number>>; round?: number },
-): Promise<{ notes: string[]; unshown: string[] }> {
+): Promise<{ notes: string[]; unshown: string[]; posted: number }> {
   // Lines our findings already sit on; GitHub numbers further threads on a line `#2`, and so on
   const ours = (await run.reviewer.threads(run.number)).filter((t) => opener(t) === "ours");
   const taken = new Set(ours.map((t) => t.key.replace(/#\d+$/, "")));
@@ -256,6 +258,7 @@ export async function postFindings(
   const comments: NewComment[] = [];
   const notes: string[] = [];
   const unshown: string[] = [];
+  let posted = 0;
   for (const finding of findings) {
     // Anchor on a line both diffs show that we haven't raised anything on yet
     const key = `${finding.path}:+${finding.line}`;
@@ -284,6 +287,8 @@ export async function postFindings(
     const marker: Marker = { role: "reviewer", kind: "finding", value: finding.severity };
     if (forAuthor) {
       marker.deferred = true;
+    } else {
+      posted++;
     }
     const label = forAuthor ? `${finding.severity} · for the author` : finding.severity;
     const header = `**Autoreview reviewer** · ${run.config.reviewer.model} · ${label}`;
@@ -300,5 +305,5 @@ export async function postFindings(
       comments,
     });
   }
-  return { notes, unshown };
+  return { notes, unshown, posted };
 }

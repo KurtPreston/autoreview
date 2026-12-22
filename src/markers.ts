@@ -32,8 +32,8 @@ export interface Marker {
   reviewedHead?: string;
   /** Round still in progress at a checkpoint. */
   round?: number;
-  /** Threads left in a partial round, before verification added work for the next one. */
-  remaining?: string[];
+  /** Reviewer comment IDs from a partial verification that belong to the next round. */
+  nextRound?: number[];
   /** The target branch covered by a review or summary. */
   baseRef?: string;
 }
