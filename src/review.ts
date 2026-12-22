@@ -15,12 +15,14 @@ export async function newChanges(
   run: Run,
   pr: PullRequest,
 ): Promise<{ last?: string; diff: string; recheck: boolean } | undefined> {
-  // Only the reviewer's reviews and summaries count: a fixer-only run reviewed nothing
+  // An interrupted round may have pushed beyond the last verified commit.
   const markers = (await run.reviewer.comments(run.number)).map((c) => readMarker(c.body));
-  const previous = markers
-    .filter((m) => m?.role === "reviewer" && (m.kind === "review" || m.kind === "summary"))
-    .at(-1);
-  const last = previous?.head;
+  const previous = markers.findLast(
+    (m) =>
+      m?.role === "reviewer" &&
+      (m.kind === "review" || m.kind === "summary" || (m.kind === "checkpoint" && m.reviewedHead)),
+  );
+  const last = previous?.kind === "checkpoint" ? previous.reviewedHead : previous?.head;
   const sameBase = previous?.baseRef === pr.baseRef;
   if (sameBase && last === pr.headSha) {
     run.log("no new commits to review");

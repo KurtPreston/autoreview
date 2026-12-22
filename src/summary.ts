@@ -4,6 +4,35 @@ import { compose, plainText, readMarker, type Marker } from "./markers.ts";
 import { openDecision, status } from "./status.ts";
 import { forAuthor, involved, voice } from "./threads.ts";
 
+/** A paused thread or CI failure can be settled externally before the next run. */
+export async function resuming(run: Run, pr: PullRequest): Promise<boolean> {
+  const comments = await run.reviewer.comments(run.number);
+  const last = comments
+    .map((comment) => readMarker(comment.body))
+    .findLast((marker) => marker?.kind === "checkpoint" || marker?.kind === "summary");
+  return last?.kind === "checkpoint" && last.head === pr.headSha && last.baseRef === pr.baseRef;
+}
+
+/** Leave unfinished work with the agents, not the author. A checkpoint is never a summary. */
+export async function checkpoint(run: Run, pr: PullRequest, outcome: Outcome): Promise<Outcome> {
+  const { forge, role } = voice(run);
+  const head = outcome.commits.at(-1) ?? pr.headSha;
+  const marker: Marker = {
+    kind: "checkpoint",
+    role,
+    head,
+    reviewedHead: run.reviewedHead,
+    baseRef: pr.baseRef,
+  };
+  const message = [
+    `Time budget reached at ${head.slice(0, 7)}. ${outcome.paused}`,
+    "Review is incomplete. Rerun this workflow or wait for the next eligible run to resume.",
+  ];
+  run.log(message.join(" "));
+  await forge.comment(run.number, compose("**Autoreview** · paused", message.join("\n\n"), marker));
+  return outcome;
+}
+
 /** Count where every thread ended, post the summary, and label what's left to the author. */
 export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Promise<void> {
   const deferred: string[] = [];

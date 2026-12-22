@@ -81,6 +81,10 @@ export async function fixCi(run: Run, pr: PullRequest, outcome: Outcome): Promis
     checks: checksList(runnable(run, sets)),
     failures: formatFailures(failed),
   });
+  if (run.fixCutoff?.aborted) {
+    outcome.paused = `${count} still to investigate.`;
+    return { acted: false };
+  }
   let answer = await run.agents.fix(task, deny);
   if (answer.action === "fix") {
     answer = await checked(run, { answer, deny });

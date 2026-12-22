@@ -13,7 +13,7 @@ import { Progress } from "./progress.ts";
 import { newChanges, recheck, reviewNew } from "./review.ts";
 import type { Answer, Review, Verification } from "./schemas.ts";
 import { status, type Status } from "./status.ts";
-import { summarise } from "./summary.ts";
+import { checkpoint, resuming, summarise } from "./summary.ts";
 import { notice } from "./threads.ts";
 import { verifyRound } from "./verify.ts";
 
@@ -61,6 +61,8 @@ export interface Deliberation {
   notice?: string;
   /** Stops the run when aborted, as when the job is cancelled or times out. */
   signal?: AbortSignal;
+  /** Stop admitting new fixes, but finish the current one and verify published answers. */
+  fixCutoff?: AbortSignal;
   /**
    * Once cancelled, how long to wait for the work under way to stop before rejecting, so a push
    * that lands meanwhile still gets the run's ending. No wait by default.
@@ -78,6 +80,8 @@ export interface Roles {
 /** A deliberation under way, with the roles its labels ask for. */
 export interface Run extends Deliberation {
   roles: Roles;
+  /** Last head covered by review or a completed verification, for a checkpoint. */
+  reviewedHead?: string;
   /**
    * Convention files in the folders the pull request changes, beyond the configured context:
    * found by name, or listed in a folder's config, each with the folder whose code it's for.
@@ -95,6 +99,8 @@ export interface Outcome {
   /** Why the run did nothing, or stopped early. */
   skipped?: string;
   stopped?: string;
+  /** Time ran out with work remaining. Unlike a stopped run, earlier pushes still dispatch. */
+  paused?: string;
   resolved: number;
   /** Resolved threads settled by a judgement call the author hasn't looked at yet. */
   decided: number;
@@ -178,6 +184,8 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     const result = await Promise.race([work, aborted(signal)]);
     if (result.stopped) {
       await progress.failed(`Stopped: ${result.stopped}`);
+    } else if (result.paused) {
+      await progress.working("Paused: time budget reached; rerun to resume");
     } else {
       await progress.done(describeOutcome(result));
     }
@@ -294,6 +302,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff });
   }
   const reviewed = changes ? await reviewNew(run, pr, changes) : false;
+  if (roles.review) {
+    run.reviewedHead = pr.headSha;
+  }
 
   // Deliberate in rounds while a role has a move to make
   let rounds = 0;
@@ -317,6 +328,10 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
     if (roles.review) {
       await verifyRound(run, pr, { round, start });
+      run.reviewedHead = await checkout.head();
+    }
+    if (outcome.paused) {
+      return checkpoint(run, pr, outcome);
     }
   }
 
@@ -324,10 +339,12 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   const ci = await fixCi(run, pr, outcome);
   if (ci.stopped) {
     return { ...outcome, stopped: ci.stopped };
+  } else if (outcome.paused) {
+    return checkpoint(run, pr, outcome);
   }
 
   // A run with nothing to do posts nothing, so unrelated events stay quiet
-  if (!reviewed && rounds === 0 && !ci.acted) {
+  if (!reviewed && rounds === 0 && !ci.acted && !(await resuming(run, pr))) {
     return { ...outcome, skipped: "nothing new to review, and no open threads" };
   }
 

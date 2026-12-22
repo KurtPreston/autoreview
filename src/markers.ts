@@ -10,7 +10,16 @@ export type Role = "reviewer" | "fixer";
 export interface Marker {
   role: Role;
   /** What the comment is. */
-  kind: "finding" | "answer" | "verdict" | "review" | "summary" | "notes" | "notice" | "ci-fix";
+  kind:
+    | "finding"
+    | "answer"
+    | "verdict"
+    | "review"
+    | "summary"
+    | "notes"
+    | "notice"
+    | "ci-fix"
+    | "checkpoint";
   /** A finding's severity, an answer's action, or a verdict. */
   value?: string;
   /** Set when this comment hands the thread to the author. */
@@ -19,6 +28,8 @@ export interface Marker {
   decision?: Decision;
   /** For reviews and summaries, and reasons for reopening: the head commit they cover. */
   head?: string;
+  /** A checkpoint's published head may include fixes not yet verified. */
+  reviewedHead?: string;
   /** The target branch covered by a review or summary. */
   baseRef?: string;
 }

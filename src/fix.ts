@@ -55,6 +55,10 @@ export async function fixRound(
       thread: describe(thread),
       excerpt: await run.checkout.excerpt(thread.path, thread.line),
     });
+    if (run.fixCutoff?.aborted) {
+      outcome.paused = `Round ${round}: ${position} still needs an answer.`;
+      break;
+    }
     let answer: Answer;
     try {
       answer = await run.agents.fix(task, deny);
