@@ -220,7 +220,7 @@ export async function checked(
   const retry = await run.agents.fix(
     [
       "## Your fix failed the checks",
-      "Your changes are still in place. Fix what the checks report, or answer `defer`. Answer with only the JSON object.",
+      "Your changes are still in place. Fix what the checks report, or answer `defer`. Run only the smallest relevant test or reproduction; Autoreview will rerun the checks. Answer with only the JSON object.",
       "```",
       failure,
       "```",
