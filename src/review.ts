@@ -14,7 +14,7 @@ const MAX_FINDINGS = 10;
 export async function reviewHistory(
   run: Run,
   pr: PullRequest,
-): Promise<{ previous?: Marker; resume?: Marker }> {
+): Promise<{ previous?: Marker; resume?: Marker; reviewUnverified?: boolean }> {
   const markers = (await run.reviewer.comments(run.number)).map((c) => readMarker(c.body));
   const previous = markers.findLast(
     (m) =>
@@ -34,18 +34,6 @@ export async function reviewHistory(
     };
   }
 
-  // An interrupted verification must see the original fix diff. If those answers are
-  // no longer awaiting a verdict, use the normal incremental review instead.
-  const start = last.reviewedHead;
-  if (start && start !== pr.headSha) {
-    if (!/^[0-9a-f]{40,64}$/.test(start) || !(await run.checkout.hasCommit(start))) {
-      return { previous };
-    }
-    const threads = await run.reviewer.threads(run.number);
-    if (!threads.some((thread) => status(thread) === "verify")) {
-      return { previous };
-    }
-  }
   const round = last.round;
   if (
     (round !== undefined &&
@@ -55,6 +43,19 @@ export async function reviewHistory(
         !last.nextRound.every((id) => typeof id === "number" && Number.isSafeInteger(id))))
   ) {
     return { previous };
+  }
+
+  // An interrupted verification must see the original fix diff. If those answers are
+  // no longer awaiting a verdict, review the unverified commits while keeping the round.
+  const start = last.reviewedHead;
+  if (start && start !== pr.headSha) {
+    if (!/^[0-9a-f]{40,64}$/.test(start) || !(await run.checkout.hasCommit(start))) {
+      return { previous };
+    }
+    const threads = await run.reviewer.threads(run.number);
+    if (!threads.some((thread) => status(thread) === "verify")) {
+      return { previous, resume: last, reviewUnverified: true };
+    }
   }
   return { previous, resume: last };
 }
@@ -198,7 +199,12 @@ function reopening(thread: Thread, head: string): boolean {
 export async function reviewNew(
   run: Run,
   pr: PullRequest,
-  { last, diff }: { last?: string; diff: string },
+  {
+    last,
+    diff,
+    round = 1,
+    holdForNextRound = false,
+  }: { last?: string; diff: string; round?: number; holdForNextRound?: boolean },
 ): Promise<boolean> {
   run.log(last ? `reviewing commits since ${last.slice(0, 7)}` : "reviewing the pull request");
 
@@ -217,6 +223,8 @@ export async function reviewNew(
   const { notes } = await postFindings(run, pr.headSha, {
     findings: review.findings.slice(0, MAX_FINDINGS),
     anchors: diffLines(diff),
+    round,
+    holdForNextRound,
   });
   const text = [
     review.summary,
@@ -246,10 +254,17 @@ export async function postFindings(
     findings,
     anchors,
     round = 1,
-  }: { findings: Finding[]; anchors: Map<string, Set<number>>; round?: number },
+    holdForNextRound = false,
+  }: {
+    findings: Finding[];
+    anchors: Map<string, Set<number>>;
+    round?: number;
+    holdForNextRound?: boolean;
+  },
 ): Promise<{ notes: string[]; unshown: string[]; posted: number }> {
   // Lines our findings already sit on; GitHub numbers further threads on a line `#2`, and so on
-  const ours = (await run.reviewer.threads(run.number)).filter((t) => opener(t) === "ours");
+  const existing = await run.reviewer.threads(run.number);
+  const ours = existing.filter((t) => opener(t) === "ours");
   const taken = new Set(ours.map((t) => t.key.replace(/#\d+$/, "")));
 
   // A review comment can only sit on a line the pull request's own diff shows, which lines
@@ -305,5 +320,28 @@ export async function postFindings(
       comments,
     });
   }
+  if (holdForNextRound && posted > 0) {
+    const before = new Set(existing.flatMap((thread) => thread.comments.map((c) => c.id)));
+    const after = await run.reviewer.threads(run.number);
+    const added = after.flatMap((thread) =>
+      thread.comments
+        .filter((comment) => !before.has(comment.id) && nextRoundComment(comment.body))
+        .map((comment) => comment.id),
+    );
+    if (added.length > 0) {
+      run.nextRound = [...new Set([...(run.nextRound ?? []), ...added])];
+    }
+  }
   return { notes, unshown, posted };
+}
+
+/** Whether a reviewer comment opens or reopens work for the next round. */
+export function nextRoundComment(body: string): boolean {
+  const marker = readMarker(body);
+  return (
+    marker?.role === "reviewer" &&
+    !marker.deferred &&
+    (marker.kind === "finding" ||
+      (marker.kind === "verdict" && (marker.value === "follow-up" || marker.value === "ruling")))
+  );
 }

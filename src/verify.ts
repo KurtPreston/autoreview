@@ -2,9 +2,9 @@
 import type { PullRequest } from "./forge.ts";
 import { diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
-import { compose, readMarker, type Marker } from "./markers.ts";
+import { compose, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
-import { postFindings } from "./review.ts";
+import { nextRoundComment, postFindings } from "./review.ts";
 import { opener, status } from "./status.ts";
 import { decisionText, describe, DIFF_LIMIT, finalNote, tidy } from "./threads.ts";
 
@@ -102,15 +102,4 @@ export async function verifyRound(
   if (notes.length > unshown.length) {
     run.log(`dropped ${notes.length - unshown.length} findings outside this round's changes`);
   }
-}
-
-/** Whether a reviewer comment opens or reopens work for the next round. */
-function nextRoundComment(body: string): boolean {
-  const marker = readMarker(body);
-  return (
-    marker?.role === "reviewer" &&
-    !marker.deferred &&
-    (marker.kind === "finding" ||
-      (marker.kind === "verdict" && (marker.value === "follow-up" || marker.value === "ruling")))
-  );
 }

@@ -129,3 +129,126 @@ test("findings from a partial verification wait for the next round on resume", a
   assert.equal((await env.run()).resolved, 3);
   assert.match(env.store.comments.at(-1)?.body ?? "", /Advisory only/);
 });
+
+test("resolving the last pending answer during a later-round pause keeps the round and threshold", async () => {
+  const stop = new AbortController();
+  const options = { workSignal: stop.signal, config: { maxRounds: 2 } };
+  const env = setup(
+    {
+      review: [
+        { summary: "Initial.", findings: [finding] },
+        {
+          summary: "Unverified fix.",
+          findings: [
+            { ...finding, line: 4, severity: "nit", body: "Late nit." },
+            { ...finding, line: 5, severity: "minor", body: "Late minor." },
+            { ...finding, line: 6, severity: "major", body: "Real bug." },
+          ],
+        },
+      ],
+      fix: [fix("n\n    * 2\n    + 1"), fix("n\n    * 2\n    + 2\n    + 3\n    + 4")],
+      verify: [
+        (keys) => ({
+          ...verdict("resolved")(keys),
+          findings: [{ ...finding, line: 3, severity: "minor", body: "Round two fix." }],
+        }),
+        () => {
+          stop.abort(new Error("work deadline"));
+          throw stop.signal.reason;
+        },
+      ],
+    },
+    options,
+  );
+  env.store.liveDiff = async () => git(env.origin, "diff", "main...ferns");
+
+  const paused = await env.run();
+  const head = paused.commits.at(-1)!;
+  const marker = readMarker(env.store.comments.at(-1)?.body ?? "");
+  assert.equal(marker?.kind, "checkpoint");
+  assert.equal(marker.round, 2);
+  assert.notEqual(marker.reviewedHead, head);
+
+  // Resolve the last pending answer externally while paused on the same head.
+  const pending = env.store.threads.find((thread) => thread.key === "a.ts:+3");
+  assert.ok(pending);
+  pending.resolved = true;
+
+  env.store.pr.headSha = head;
+  options.workSignal = new AbortController().signal;
+  const done = await env.run();
+  assert.equal(env.calls.review, 2);
+  assert.equal(env.calls.fix, 2);
+  assert.equal(done.resolved, 2);
+  assert.equal(done.deferred, 1);
+  assert.deepEqual(
+    env.store.threads.map((thread) => thread.line),
+    [2, 3, 6],
+  );
+  const summary = env.store.comments.at(-1)?.body ?? "";
+  assert.match(summary, /Late nit[\s\S]*Late minor/);
+  assert.match(env.store.threads[2].comments.at(-1)?.body ?? "", /Still unsettled after 2 rounds/);
+});
+
+test("a person replying to the last pending answer during a later-round pause keeps the threshold and cap", async () => {
+  const stop = new AbortController();
+  const options = { workSignal: stop.signal, config: { maxRounds: 2 } };
+  const env = setup(
+    {
+      review: [
+        { summary: "Initial.", findings: [finding] },
+        {
+          summary: "Unverified fix.",
+          findings: [
+            { ...finding, line: 4, severity: "nit", body: "Late nit." },
+            { ...finding, line: 5, severity: "minor", body: "Late minor." },
+            { ...finding, line: 6, severity: "major", body: "Real bug." },
+          ],
+        },
+      ],
+      fix: [fix("n\n    * 2\n    + 1"), fix("n\n    * 2\n    + 2\n    + 3\n    + 4"), reply],
+      verify: [
+        (keys) => ({
+          ...verdict("resolved")(keys),
+          findings: [{ ...finding, line: 3, severity: "minor", body: "Round two fix." }],
+        }),
+        () => {
+          stop.abort(new Error("work deadline"));
+          throw stop.signal.reason;
+        },
+        (keys) => {
+          assert.deepEqual(keys, ["a.ts:+3"]);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    options,
+  );
+  env.store.liveDiff = async () => git(env.origin, "diff", "main...ferns");
+
+  const paused = await env.run();
+  const head = paused.commits.at(-1)!;
+  const pending = env.store.threads.find((thread) => thread.key === "a.ts:+3");
+  assert.ok(pending);
+  pending.comments.push({
+    id: 99,
+    author: "kurt",
+    body: "Please also clarify this.",
+    createdAt: "",
+  });
+
+  env.store.pr.headSha = head;
+  options.workSignal = new AbortController().signal;
+  const done = await env.run();
+  assert.equal(env.calls.review, 2);
+  assert.equal(env.calls.fix, 3);
+  assert.equal(done.resolved, 2);
+  assert.equal(done.deferred, 1);
+  assert.deepEqual(
+    env.store.threads.map((thread) => thread.line),
+    [2, 3, 6],
+  );
+  const summary = env.store.comments.at(-1)?.body ?? "";
+  assert.match(summary, /Late nit[\s\S]*Late minor/);
+  assert.match(env.store.threads[2].comments.at(-1)?.body ?? "", /Still unsettled after 2 rounds/);
+});

@@ -348,21 +348,38 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   const { number, config, checkout, roles } = run;
 
   // Recheck what the author's new commits settle, and review them
-  const { previous, resume } = await reviewHistory(run, pr);
+  const { previous, resume, reviewUnverified } = await reviewHistory(run, pr);
+  if (roles.review && resume) {
+    run.reviewedHead = resume.reviewedHead;
+    run.round = resume.round;
+    run.nextRound = resume.nextRound;
+  }
   const changes =
-    roles.review && !resume?.reviewedHead ? await newChanges(run, pr, previous) : undefined;
+    roles.review && (!resume?.reviewedHead || reviewUnverified)
+      ? await newChanges(run, pr, previous)
+      : undefined;
   if (changes?.recheck) {
     await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff });
   }
-  const reviewed = changes ? await reviewNew(run, pr, changes) : false;
+  const unverifiedRound = reviewUnverified ? resume?.round : undefined;
+  const reviewed = changes
+    ? await reviewNew(run, pr, {
+        ...changes,
+        round: unverifiedRound !== undefined ? unverifiedRound + 1 : 1,
+        holdForNextRound: unverifiedRound !== undefined,
+      })
+    : false;
   if (roles.review) {
-    run.reviewedHead = resume?.reviewedHead ?? pr.headSha;
-    run.nextRound = resume?.nextRound;
+    run.reviewedHead = reviewUnverified ? pr.headSha : (resume?.reviewedHead ?? pr.headSha);
+    if (unverifiedRound !== undefined && !(await hasRoundWork(run))) {
+      run.round = unverifiedRound + 1;
+      run.nextRound = undefined;
+    }
   }
 
   // Deliberate in rounds while a role has a move to make
   let rounds = 0;
-  for (let round = resume?.round ?? 1; round <= config.maxRounds; round++) {
+  for (let round = run.round ?? 1; round <= config.maxRounds; round++) {
     const threads = await run.reviewer.threads(number);
     const waiting = threads.filter((t) => hasMove(run, status(t)));
     if (waiting.length === 0) {
@@ -443,4 +460,21 @@ function rolesFor(pr: PullRequest, { config, force }: Deliberation): Roles {
 /** Whether a role this run plays has a move to make in a thread. */
 function hasMove(run: Run, state: Status): boolean {
   return (run.roles.fix && state === "fix") || (run.roles.review && state === "verify");
+}
+
+/** Whether the current round still has open threads outside `run.nextRound`. */
+async function hasRoundWork(run: Run): Promise<boolean> {
+  const next = new Set(run.nextRound);
+  const threads = await run.reviewer.threads(run.number);
+  return threads.some((thread) => {
+    const state = status(thread);
+    if (!hasMove(run, state)) {
+      return false;
+    }
+    if (state !== "fix") {
+      return true;
+    }
+    const latest = thread.comments.at(-1);
+    return latest === undefined || !next.has(latest.id);
+  });
 }
