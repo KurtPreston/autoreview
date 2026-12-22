@@ -418,3 +418,110 @@ test("consecutive CI pauses at the round cap preserve the cap and defer unsettle
   assert.match(env.store.threads[0].comments.at(-1)?.body ?? "", /Still unsettled after 1 rounds/);
   assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.kind, "summary");
 });
+
+test("setup crossing the fix cutoff still verifies previously published answers before checkpointing", async () => {
+  const work = new AbortController();
+  let cutoff = new AbortController();
+  let starts = 0;
+  let prepare = false;
+  const options = {
+    workSignal: work.signal,
+    fixCutoff: cutoff.signal,
+    prepareEnvironment: async () => {
+      starts++;
+      if (prepare) {
+        cutoff.abort();
+      }
+    },
+  };
+  const env = setup(
+    {
+      review: [{ summary: "Two problems.", findings: [finding, { ...finding, line: 1 }] }],
+      fix: [
+        fix("n\n    + 1"),
+        () => {
+          work.abort(new Error("work deadline"));
+          throw work.signal.reason;
+        },
+        reply,
+        reply,
+      ],
+      verify: [
+        (keys) => {
+          assert.deepEqual(keys, ["a.ts:+2"]);
+          return {
+            ...verdict("resolved")(keys),
+            findings: [{ ...finding, line: 3, severity: "minor", body: "Next-round finding." }],
+          };
+        },
+        (keys) => {
+          assert.deepEqual(keys, ["a.ts:+1"]);
+          return verdict("resolved")(keys);
+        },
+        (keys) => {
+          assert.deepEqual(keys, ["a.ts:+3"]);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    options,
+  );
+  env.store.liveDiff = async () => git(env.origin, "diff", "main...ferns");
+
+  // Run 1 publishes the first fix, then hits the work deadline on the second thread.
+  const first = await env.run();
+  const head = first.commits[0];
+  assert.ok(first.paused);
+  assert.equal(env.calls.verify, 0);
+
+  // Run 2 starts lazy setup before the remaining thread; setup crosses the fix cutoff,
+  // so the fixer call is skipped while verification still checks the published answer.
+  env.store.pr.headSha = head;
+  starts = 0;
+  prepare = true;
+  cutoff = new AbortController();
+  options.workSignal = new AbortController().signal;
+  options.fixCutoff = cutoff.signal;
+  const second = await env.run();
+  assert.equal(starts, 1);
+  assert.match(second.paused ?? "", /Round 1: thread 1 of 1 still needs an answer/);
+  assert.deepEqual(env.calls, { review: 1, fix: 2, verify: 1 });
+  assert.equal(env.store.threads[0].resolved, true);
+  const marker = readMarker(env.store.comments.at(-1)?.body ?? "");
+  assert.equal(marker?.kind, "checkpoint");
+  assert.equal(marker.reviewedHead, head);
+  assert.equal(marker.round, 1);
+  assert.equal(marker.nextRound?.length, 1);
+
+  // Run 3 answers the remaining round-1 thread, then handles the held round-2 finding.
+  prepare = false;
+  options.fixCutoff = new AbortController().signal;
+  const done = await env.run();
+  assert.equal(done.resolved, 3);
+  assert.equal(done.deferred, 0);
+  assert.deepEqual(env.calls, { review: 1, fix: 4, verify: 3 });
+});
+
+test("setup crossing the fix cutoff pauses a CI repair cleanly", async () => {
+  const cutoff = new AbortController();
+  let starts = 0;
+  const env = setup(
+    { fix: [reply] },
+    {
+      fixCutoff: cutoff.signal,
+      prepareEnvironment: async () => {
+        starts++;
+        cutoff.abort();
+      },
+      seed(store) {
+        store.pr.labels = ["autofix"];
+        store.failedChecks = { [store.pr.headSha]: [{ name: "Checks" }] };
+      },
+    },
+  );
+  const paused = await env.run();
+  assert.equal(starts, 1);
+  assert.equal(env.calls.fix, 0);
+  assert.match(paused.paused ?? "", /failing CI/);
+  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.kind, "checkpoint");
+});

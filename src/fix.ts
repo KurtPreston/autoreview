@@ -63,7 +63,7 @@ export async function fixRound(
       thread: describe(thread),
       excerpt: await run.checkout.excerpt(thread.path, thread.line),
     });
-    if (run.fixCutoff?.aborted) {
+    if (!(await admitFix(run))) {
       outcome.paused = `Round ${round}: ${position} still needs an answer.`;
       break;
     }
@@ -212,6 +212,15 @@ function matchesFixed(thread: Thread, fixed: FixedComment): boolean {
     latest.id === fixed.id &&
     commentFingerprint(latest.body) === fixed.fingerprint
   );
+}
+
+/** Ensure the environment is ready without starting setup or a fix after the admission cutoff. */
+export async function admitFix(run: Run): Promise<boolean> {
+  if (run.fixCutoff?.aborted) {
+    return false;
+  }
+  await run.prepareEnvironment?.();
+  return !run.fixCutoff?.aborted;
 }
 
 /**

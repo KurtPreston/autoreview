@@ -177,12 +177,14 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
   // Cancellation can come at any point, so race it against setup as well as the rounds,
   // and stop the abandoned rounds at their next call to the forge, checkout or agents
   const { signal } = input;
+  const prepareEnvironment = memoizedSetup(input);
   const run = {
     ...input,
+    prepareEnvironment,
     reviewer: until(input.reviewer, signal),
     fixer: until(input.fixer, signal),
     checkout: until(input.checkout, signal),
-    agents: until(onDemandAgents(input), input.workSignal ?? signal),
+    agents: until(onDemandAgents(input.agents, prepareEnvironment), input.workSignal ?? signal),
     roles,
     progress,
   };
@@ -234,12 +236,8 @@ async function deliberateFrom(
   try {
     return await deliberateRounds(run, pr, outcome);
   } catch (error) {
-    // Setup can cross the admission cutoff before the very first fixer call.
     run.signal?.throwIfAborted();
-    if (run.fixCutoff?.aborted && error === run.fixCutoff.reason) {
-      outcome.paused = "Setup finished too late to start a fix.";
-      return checkpoint(run, pr, outcome);
-    } else if (!run.workSignal?.aborted || error !== run.workSignal.reason) {
+    if (!run.workSignal?.aborted || error !== run.workSignal.reason) {
       throw error;
     }
     // Don't race guest processes or detached host work while discarding unpublished edits.
@@ -266,34 +264,40 @@ async function deliberateFrom(
   }
 }
 
-/** A previously reviewed head may still need a thread answer, verification or CI repair. */
-function onDemandAgents({
-  agents,
+/** Run environment setup at most once, enforcing stop and work deadlines around it. */
+function memoizedSetup({
   prepareEnvironment,
   signal,
   workSignal,
-  fixCutoff,
-}: Deliberation): Agents {
+}: Deliberation): (() => Promise<void>) | undefined {
   if (!prepareEnvironment) {
-    return agents;
+    return undefined;
   }
-
-  // Checks follow a fixer call, so no other path needs to start the container.
   let ready: Promise<void> | undefined;
-  const afterSetup = async <T>(call: () => Promise<T>, fixing = false) => {
-    const starting = !ready;
+  return async () => {
+    signal?.throwIfAborted();
+    workSignal?.throwIfAborted();
     ready ??= prepareEnvironment();
     await ready;
     signal?.throwIfAborted();
     workSignal?.throwIfAborted();
-    if (starting && fixing) {
-      fixCutoff?.throwIfAborted();
-    }
+  };
+}
+
+/** A previously reviewed head may still need a thread answer, verification or CI repair. */
+function onDemandAgents(agents: Agents, prepare?: () => Promise<void>): Agents {
+  if (!prepare) {
+    return agents;
+  }
+
+  // Checks follow a fixer call, so no other path needs to start the container.
+  const afterSetup = async <T>(call: () => Promise<T>) => {
+    await prepare();
     return call();
   };
   return {
     review: (task) => afterSetup(() => agents.review(task)),
-    fix: (task, deny) => afterSetup(() => agents.fix(task, deny), true),
+    fix: (task, deny) => afterSetup(() => agents.fix(task, deny)),
     verify: (task, keys) => afterSetup(() => agents.verify(task, keys)),
   };
 }
