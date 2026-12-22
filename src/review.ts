@@ -278,13 +278,9 @@ export async function postFindings(
     // Anchor on a line both diffs show that we haven't raised anything on yet
     const key = `${finding.path}:+${finding.line}`;
     const inDiff = anchors.get(finding.path)?.has(finding.line) ?? false;
-    const inPr = shown.get(finding.path)?.has(finding.line) ?? false;
     const note = `- \`${finding.path}:${finding.line}\` (${finding.severity}): ${finding.body}`;
-    if (!inDiff || !inPr || taken.has(key)) {
+    if (!inDiff) {
       notes.push(note);
-      if (inDiff && !inPr && !taken.has(key)) {
-        unshown.push(note);
-      }
       continue;
     }
     // Only new findings are filtered. Existing answers and follow-ups always get verdicts.
@@ -293,6 +289,14 @@ export async function postFindings(
       (round >= 3 && finding.severity === "minor")
     ) {
       run.advisories.push(note);
+      continue;
+    }
+    const inPr = shown.get(finding.path)?.has(finding.line) ?? false;
+    if (!inPr || taken.has(key)) {
+      notes.push(note);
+      if (!inPr && !taken.has(key)) {
+        unshown.push(note);
+      }
       continue;
     }
     taken.add(key);

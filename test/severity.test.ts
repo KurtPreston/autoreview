@@ -1,5 +1,7 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { readMarker } from "../src/markers.ts";
 import { finding, fix, git, reply, setup, verdict } from "./harness.ts";
@@ -251,4 +253,53 @@ test("a person replying to the last pending answer during a later-round pause ke
   const summary = env.store.comments.at(-1)?.body ?? "";
   assert.match(summary, /Late nit[\s\S]*Late minor/);
   assert.match(env.store.threads[2].comments.at(-1)?.body ?? "", /Still unsettled after 2 rounds/);
+});
+
+test("low-severity findings on changed lines stay nonblocking notes even when taken or unshown", async () => {
+  const env = setup({
+    review: [{ summary: "Initial.", findings: [finding] }],
+    fix: [
+      (dir) => {
+        writeFileSync(join(dir, "README.md"), "hi\n");
+        return fix("n * 3")(dir);
+      },
+    ],
+    verify: [
+      (keys) => ({
+        ...verdict("resolved")(keys),
+        findings: [
+          { ...finding, line: 2, severity: "nit", body: "Duplicate-line nit." },
+          {
+            path: "README.md",
+            line: 1,
+            severity: "nit",
+            body: "Restored-line nit.",
+            forAuthor: false,
+          },
+          { ...finding, line: 1, severity: "nit", body: "Untouched-line nit." },
+        ],
+      }),
+    ],
+  });
+
+  // Modify README.md on ferns so the fixer can restore it to match main (in round diff, not PR diff).
+  git(env.work, "checkout", "--quiet", "ferns");
+  writeFileSync(join(env.work, "README.md"), "hello\n");
+  git(env.work, "commit", "--quiet", "-am", "Change README");
+  git(env.work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(env.work, "checkout", "--quiet", "--detach");
+  env.store.pr.headSha = git(env.work, "rev-parse", "HEAD");
+  env.store.liveDiff = async () => git(env.origin, "diff", "main...ferns");
+
+  const done = await env.run();
+  assert.equal(done.resolved, 1);
+  assert.equal(done.deferred, 0);
+  assert.equal(env.store.threads.length, 1);
+  assert.ok(!env.store.comments.some((comment) => readMarker(comment.body)?.kind === "notes"));
+  const summary = env.store.comments.at(-1)?.body ?? "";
+  assert.match(
+    summary,
+    /Nonblocking review notes:[\s\S]*Duplicate-line nit[\s\S]*Restored-line nit/,
+  );
+  assert.doesNotMatch(summary, /Untouched-line nit/);
 });
