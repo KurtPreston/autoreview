@@ -2,8 +2,11 @@ import "./scratch.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { timeBudget } from "../src/budget.ts";
+import { DEFAULTS } from "../src/config.ts";
+import { Checkout } from "../src/git.ts";
+import { deliberate } from "../src/loop.ts";
 import { compose, readMarker } from "../src/markers.ts";
-import type { Store } from "../src/memory.ts";
+import { MemoryForge, type Store } from "../src/memory.ts";
 import { HostExecution, type ExecutionCommand } from "../src/processes.ts";
 import { authorCommits, finding, fix, git, reply, setup, verdict } from "./harness.ts";
 
@@ -101,6 +104,55 @@ test("expiry during a failed-check retry leaves the original thread open", async
   assert.equal(env.calls.fix, 2);
   assert.equal(env.store.threads[0].comments.length, 1);
   assert.equal(git(env.work, "status", "--porcelain"), "");
+});
+
+test("a work deadline disposes a disposable checkout instead of cleaning it in place", async () => {
+  const deadline = new AbortController();
+  const { work, store } = setup({});
+  let disposed = 0;
+  const checkout = new Checkout(work, new HostExecution(), {
+    dispose: async () => {
+      disposed++;
+    },
+  });
+  checkout.discard = async () => {
+    throw new Error("EACCES: host clean should not run on a disposable checkout");
+  };
+  let fixCalls = 0;
+  const result = await deliberate({
+    number: 7,
+    config: DEFAULTS,
+    checkout,
+    reviewer: new MemoryForge(store, "reviewer-bot"),
+    fixer: new MemoryForge(store, "fixer-bot"),
+    agents: {
+      review: async () => ({
+        summary: "Two problems.",
+        findings: [finding, { ...finding, line: 1 }],
+      }),
+      fix: async () => {
+        if (fixCalls++ === 0) {
+          return fix("n * 3")(work);
+        }
+        deadline.abort();
+        throw deadline.signal.reason;
+      },
+      verify: async () => {
+        throw new Error("unexpected verify");
+      },
+    },
+    usage: {},
+    push: true,
+    heavy: false,
+    force: false,
+    workSignal: deadline.signal,
+    log: () => {},
+  });
+  assert.ok(result.paused);
+  assert.equal(disposed, 1);
+  assert.equal(result.commits.length, 1);
+  assert.equal(readMarker(store.comments.at(-1)?.body ?? "")?.kind, "checkpoint");
+  assert.equal(store.statuses?.[result.commits[0]].state, "pending");
 });
 
 test("the cutoff verifies the current fix and checkpoints the rest even in the last round", async () => {

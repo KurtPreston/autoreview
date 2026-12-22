@@ -8,8 +8,8 @@ import { DevContainer } from "./devcontainer.ts";
 class ProjectCheckout extends Checkout {
   readonly #source: Checkout;
 
-  constructor(container: DevContainer, source: Checkout) {
-    super(container.dir, container);
+  constructor(container: DevContainer, source: Checkout, dispose: () => Promise<void>) {
+    super(container.dir, container, { dispose });
     this.#source = source;
   }
 
@@ -27,7 +27,8 @@ export async function projectWorkspace(source: Checkout, sha: string, baseSha?: 
   const root = await mkdtemp(join(parent, ".autoreview-project-"));
   const dir = join(root, "repo");
   const container = new DevContainer(dir);
-  const cleanup = async () => {
+  let cleaning: Promise<void> | undefined;
+  const clearWorkspace = async () => {
     try {
       await rm(root, { recursive: true, force: true });
     } catch (error) {
@@ -38,7 +39,18 @@ export async function projectWorkspace(source: Checkout, sha: string, baseSha?: 
       await rm(root, { recursive: true, force: true });
     }
   };
-  const checkout = new ProjectCheckout(container, source);
+  const cleanup = () => {
+    const task = (cleaning ??= clearWorkspace().finally(() => {
+      if (cleaning === task) {
+        cleaning = undefined;
+      }
+    }));
+    return task;
+  };
+  const checkout = new ProjectCheckout(container, source, async () => {
+    await container.close();
+    await cleanup();
+  });
   try {
     // Fetch the head, base and their history without a remote, shared objects or linked worktree.
     await seedCheckout(source, checkout, { head: sha, extra: [baseSha] });

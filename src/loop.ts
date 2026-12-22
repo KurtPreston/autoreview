@@ -242,18 +242,24 @@ async function deliberateFrom(
     } else if (!run.workSignal?.aborted || error !== run.workSignal.reason) {
       throw error;
     }
-    // Don't race guest processes or detached host work while restoring unpublished edits.
-    if (checkout.execution.close) {
-      await checkout.execution.close();
+    // Don't race guest processes or detached host work while discarding unpublished edits.
+    if (checkout.dispose) {
+      await checkout.dispose();
     } else {
-      await checkout.execution.recoverAfterTimeout?.();
-    }
-    await checkout.discard();
-    if (
-      (await checkout.head()) !== (outcome.commits.at(-1) ?? pr.headSha) ||
-      (await checkout.dirty())
-    ) {
-      throw new Error("Could not restore the checkout after the work deadline.", { cause: error });
+      if (checkout.execution.close) {
+        await checkout.execution.close();
+      } else {
+        await checkout.execution.recoverAfterTimeout?.();
+      }
+      await checkout.discard();
+      if (
+        (await checkout.head()) !== (outcome.commits.at(-1) ?? pr.headSha) ||
+        (await checkout.dirty())
+      ) {
+        throw new Error("Could not restore the checkout after the work deadline.", {
+          cause: error,
+        });
+      }
     }
     outcome.paused = "The unfinished turn was discarded. Earlier pushes stand.";
     return checkpoint(run, pr, outcome);
