@@ -6,7 +6,7 @@ import { compose, readMarker } from "../src/markers.ts";
 import { status } from "../src/loop.ts";
 import { MemoryForge, type Store } from "../src/memory.ts";
 import type { Answer } from "../src/schemas.ts";
-import { finding, fix, key, reply, seedFinding, setup, verdict } from "./harness.ts";
+import { authorCommits, finding, fix, key, reply, seedFinding, setup, verdict } from "./harness.ts";
 
 /** A thread on a.ts line 2 that someone other than autoreview opened. */
 function seedThread(store: Store, comments: Omit<Comment, "id" | "createdAt">[]): void {
@@ -72,6 +72,46 @@ test("with both labels, a person's thread gets the verdict and stays open for th
   assert.equal(store.statuses?.[outcome.commits[0]].state, "success");
   assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff?.items, []);
   assert.match(store.comments.at(-1)?.body ?? "", /left open for the commenter:[\s\S]*a\.ts:2/);
+});
+
+test("a deferred thread opened by a person becomes waiting and green once recheck resolves it", async () => {
+  const env = setup(
+    {
+      fix: [() => ({ action: "defer", body: "Your call on clamping." })],
+      verify: [verdict("resolved")],
+    },
+    seeded(["autoreview", "autofix"], [fromPerson]),
+  );
+  const first = await env.run();
+  const [thread] = env.store.threads;
+  assert.equal(first.deferred, 1);
+  assert.equal(status(thread), "deferred");
+  assert.ok(env.store.pr.labels.includes("needs-author"));
+  assert.equal(env.store.statuses?.[env.store.pr.headSha].state, "failure");
+  assert.deepEqual(readMarker(env.store.comments.at(-1)?.body ?? "")?.handoff?.items, [
+    { kind: "thread", commentId: thread.comments[0].id },
+  ]);
+
+  // Author pushes a commit without replying in the thread; recheck accepts it and leaves it open.
+  authorCommits(env, "Math.min(n * 2, MAX)");
+  const second = await env.run();
+  assert.equal(env.calls.verify, 1);
+  assert.equal(env.calls.fix, 1);
+  assert.equal(thread.resolved, false);
+  assert.equal(status(thread), "waiting");
+  assert.deepEqual([second.resolved, second.deferred, second.waiting], [0, 0, 1]);
+  assert.ok(!env.store.pr.labels.includes("needs-author"));
+  assert.equal(env.store.statuses?.[env.store.pr.headSha].state, "success");
+  assert.deepEqual(readMarker(env.store.comments.at(-1)?.body ?? "")?.handoff?.items, []);
+  assert.match(env.store.comments.at(-1)?.body ?? "", /left open for the commenter:[\s\S]*a\.ts:2/);
+
+  // A further commit doesn't recheck the accepted thread again.
+  authorCommits(env, "Math.min(n * 2, LIMIT)");
+  const third = await env.run();
+  assert.equal(env.calls.verify, 1);
+  assert.equal(thread.resolved, false);
+  assert.deepEqual([third.deferred, third.waiting], [0, 1]);
+  assert.equal(env.store.statuses?.[env.store.pr.headSha].state, "success");
 });
 
 test("a deferral mentions the person who commented, but never a bot", async () => {

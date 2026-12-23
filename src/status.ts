@@ -1,5 +1,5 @@
 import type { Comment, Thread } from "./forge.ts";
-import { readMarker } from "./markers.ts";
+import { readMarker, type Marker } from "./markers.ts";
 import type { Decision } from "./schemas.ts";
 
 /**
@@ -7,8 +7,8 @@ import type { Decision } from "./schemas.ts";
  *
  * - `fix`: the fixer's turn, after our reviewer, a person or another bot.
  * - `verify`: the reviewer's turn, after the fixer answered.
- * - `deferred`: left to the author since anyone else last spoke.
- * - `waiting`: our reviewer accepted an answer in a thread a person opened, for them to resolve.
+ * - `deferred`: left to the author since anyone else last spoke and not accepted since.
+ * - `waiting`: our reviewer accepted an answer or later commit in a thread a person opened, for them to resolve.
  */
 export type Status = "resolved" | "deferred" | "fix" | "verify" | "waiting";
 
@@ -25,20 +25,26 @@ export function status(thread: Thread): Status {
     return "fix";
   }
 
+  if (accepted(last)) {
+    return "waiting";
+  }
   if (deferredNow(thread)) {
     return "deferred";
-  }
-  if (last.role === "reviewer" && last.kind === "verdict" && last.value === "resolved") {
-    return "waiting";
   }
   return last.role === "reviewer" ? "fix" : "verify";
 }
 
-/** Whether a thread is deferred since anyone else last spoke: a deferral is final until then. */
+/** Whether a thread is still deferred since anyone else last spoke or the reviewer accepted it. */
 export function deferredNow(thread: Thread): boolean {
   const markers = thread.comments.map((comment) => readMarker(comment.body));
-  const since = markers.slice(markers.findLastIndex((marker) => marker === undefined) + 1);
+  const since = markers.slice(
+    markers.findLastIndex((marker) => marker === undefined || accepted(marker)) + 1,
+  );
   return since.some((marker) => marker?.deferred);
+}
+
+function accepted(marker: Marker | undefined): boolean {
+  return marker?.role === "reviewer" && marker.kind === "verdict" && marker.value === "resolved";
 }
 
 /** Who opened a thread: our reviewer, another bot, or a person. */
