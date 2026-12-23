@@ -8,7 +8,7 @@ Some threads were resolved by someone else, such as another agent fixing the pul
 
 Give each thread a verdict:
 
-- `resolved`: the new commits settle what the thread raised, in whatever way the author chose. Say briefly how, citing the change.
+- `resolved`: the commits settle what the thread raised, or a human decision above confirms the behavior is intentional. Cite the change or decision. Don't require a code change to honor the author's decision.
 - `defer`: it's still unsettled, or you can't tell from the changes. Give a one-sentence reason. It's posted only when a thread someone else resolved is reopened, so write it for whoever fixes it: what's still missing.
 
 Don't report findings here. The new commits get their own review.

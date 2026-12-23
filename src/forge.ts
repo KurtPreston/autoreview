@@ -37,6 +37,7 @@ export interface Thread {
   /** Which side of the diff the line is on. */
   side: "new" | "old";
   resolved: boolean;
+  resolvedBy?: string;
   /** Oldest first; the first opened the thread. */
   comments: Comment[];
 }

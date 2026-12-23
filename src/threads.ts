@@ -53,7 +53,12 @@ export function forAuthor(run: Run, thread: Thread): boolean {
  * someone else speaks in the thread, as in `status()`.
  */
 export function closedEarly(run: Run, thread: Thread): boolean {
-  if (run.roles.fix || !thread.resolved || opener(thread) !== "ours") {
+  if (
+    run.roles.fix ||
+    !thread.resolved ||
+    run.accepted.has(thread.id) ||
+    opener(thread) !== "ours"
+  ) {
     return false;
   }
   if (deferredNow(thread)) {

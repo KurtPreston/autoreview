@@ -139,6 +139,7 @@ test("review comments group into threads by path and line, oldest first", async 
     ],
   );
   assert.equal(threads[1].side, "old");
+  assert.equal(threads[0].resolvedBy, "bot");
 });
 
 test("writes go to the right endpoints with the right bodies", async () => {

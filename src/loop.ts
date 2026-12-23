@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import type { Usage } from "./agent.ts";
 import type { Config } from "./config.ts";
 import { contextFor, type Convention } from "./context.ts";
+import { collectDecisions } from "./decisions.ts";
 import type { Forge, PullRequest } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
 import { instructionsFor, type Instruction } from "./instructions.ts";
@@ -33,6 +34,8 @@ export interface Agents {
 /** Everything one run needs. */
 export interface Deliberation {
   number: number;
+  /** Additional human logins supplied by the operator, not the PR checkout. */
+  decisionMakers?: string[];
   config: Config;
   /** A checkout autoreview owns, at the pull request's head. */
   checkout: Checkout;
@@ -81,6 +84,8 @@ export interface Roles {
 
 /** A deliberation under way, with the roles its labels ask for. */
 export interface Run extends Deliberation {
+  authorComments?: string;
+  accepted: Set<string>;
   roles: Roles;
   /** Last head covered by review or a completed verification, for a checkpoint. */
   reviewedHead?: string;
@@ -180,6 +185,7 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
   const prepareEnvironment = memoizedSetup(input);
   const run = {
     ...input,
+    accepted: new Set<string>(),
     prepareEnvironment,
     reviewer: until(input.reviewer, signal),
     fixer: until(input.fixer, signal),
@@ -352,7 +358,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   const { number, config, checkout, roles } = run;
 
   // Recheck what the author's new commits settle, and review them
-  const { previous, resume, reviewUnverified } = await reviewHistory(run, pr);
+  const comments = await run.reviewer.comments(number);
+  const settled = await collectDecisions(run, pr, comments);
+  const { previous, resume, reviewUnverified } = await reviewHistory(run, pr, comments);
   if (roles.review && resume) {
     run.reviewedHead = resume.reviewedHead;
     run.round = resume.round;
@@ -445,7 +453,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
 
   // A run with nothing to do posts nothing, so unrelated events stay quiet
-  if (!reviewed && rounds === 0 && !ci.acted && !resume) {
+  if (!reviewed && rounds === 0 && !ci.acted && !resume && !settled) {
     return { ...outcome, skipped: "nothing new to review, and no open threads" };
   }
 

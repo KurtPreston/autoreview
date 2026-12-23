@@ -1,5 +1,5 @@
 /** The reviewer's passes: rechecking deferrals against new commits, and reviewing them. */
-import type { NewComment, PullRequest, Thread } from "./forge.ts";
+import type { Comment, NewComment, PullRequest, Thread } from "./forge.ts";
 import { changedFiles, diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
@@ -14,8 +14,9 @@ const MAX_FINDINGS = 10;
 export async function reviewHistory(
   run: Run,
   pr: PullRequest,
+  comments: Comment[],
 ): Promise<{ previous?: Marker; resume?: Marker; reviewUnverified?: boolean }> {
-  const markers = (await run.reviewer.comments(run.number)).map((c) => readMarker(c.body));
+  const markers = comments.map((c) => readMarker(c.body));
   const previous = markers.findLast(
     (m) =>
       m?.role === "reviewer" &&

@@ -1,0 +1,22 @@
+# Continue a long conversation before deciding who spoke last.
+query ($id: ID!, $cursor: String!) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          databaseId
+          body
+          createdAt
+          author {
+            __typename
+            login
+          }
+        }
+      }
+    }
+  }
+}

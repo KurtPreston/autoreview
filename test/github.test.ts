@@ -108,6 +108,7 @@ test("threads come from GraphQL pages, oldest first, with outdated lines kept", 
     createdAt: at,
     author: { login },
   });
+  const lastPage = { hasNextPage: false, endCursor: null };
   const thread = (id: string, extra: object) => ({
     id,
     isResolved: false,
@@ -125,16 +126,23 @@ test("threads come from GraphQL pages, oldest first, with outdated lines kept", 
           line: null,
           originalLine: 9,
           isResolved: true,
-          comments: { nodes: [comment(10, "2026-01-01T00:00:02Z")] },
+          resolvedBy: { login: "kurt" },
+          comments: {
+            pageInfo: { hasNextPage: true, endCursor: "more" },
+            nodes: [comment(10, "2026-01-01T00:00:02Z")],
+          },
         }),
       ],
     },
     {
       pageInfo: { hasNextPage: false, endCursor: null },
       nodes: [
-        thread("T2", { comments: { nodes: [comment(11, "2026-01-01T00:00:00Z")] } }),
+        thread("T2", {
+          comments: { pageInfo: lastPage, nodes: [comment(11, "2026-01-01T00:00:00Z")] },
+        }),
         thread("T3", {
           comments: {
+            pageInfo: lastPage,
             nodes: [
               comment(12, "2026-01-01T00:00:01Z"),
               comment(13, "x", "kurt"),
@@ -143,13 +151,21 @@ test("threads come from GraphQL pages, oldest first, with outdated lines kept", 
             ],
           },
         }),
-        thread("T4", { diffSide: "LEFT", comments: { nodes: [] } }),
+        thread("T4", { diffSide: "LEFT", comments: { pageInfo: lastPage, nodes: [] } }),
       ],
     },
   ];
   const { forge, calls } = stub({
     "POST graphql": (call: Call) => {
-      const variables = call.body?.variables as { cursor: string | null };
+      const variables = call.body?.variables as { cursor: string | null; id?: string };
+      if (variables.id) {
+        assert.deepEqual(variables, { id: "T1", cursor: "more" });
+        const comments = {
+          pageInfo: lastPage,
+          nodes: [comment(16, "2026-01-01T00:00:03Z", "kurt")],
+        };
+        return { data: { node: { comments } } };
+      }
       const page = variables.cursor === null ? pages[0] : pages[1];
       return { data: { repository: { pullRequest: { reviewThreads: page } } } };
     },
@@ -160,17 +176,18 @@ test("threads come from GraphQL pages, oldest first, with outdated lines kept", 
     [
       ["T2", "a.ts:+3", 3, false, [11]],
       ["T3", "a.ts:+3#2", 3, false, [12, 13, 14, 15]],
-      ["T1", "a.ts:+9", 9, true, [10]],
+      ["T1", "a.ts:+9", 9, true, [10, 16]],
     ],
   );
   assert.equal(threads[1].comments[1].author, "kurt");
+  assert.equal(threads[2].resolvedBy, "kurt");
   assert.deepEqual(
     threads[1].comments.map((c) => c.bot),
     [false, false, true, true],
   );
   assert.deepEqual(
     calls.map((c) => (c.body?.variables as { number: number } | undefined)?.number),
-    [7, 7],
+    [7, undefined, 7],
   );
 });
 

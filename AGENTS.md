@@ -30,6 +30,9 @@ design rules when changing the code.
   [paused run](README.md#resuming-a-paused-review) resume. A checkpoint isn't a summary:
   running out of time doesn't settle a thread or hand it to the author. Don't add state
   stored anywhere else.
+- **The author settles intent.** Respect [human decisions](README.md#author-decisions)
+  across review, fixes and later rechecks. Don't make the author defend a rejected
+  proposal again, or treat automated replies from a shared login as human approval.
 
 ## Validation
 

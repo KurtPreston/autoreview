@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { timeBudget } from "./budget.ts";
 import { loadConfig, loadConfigAt, loadConfigFile } from "./config.ts";
+import { decisionMakers } from "./decisions.ts";
 import { Checkout } from "./git.ts";
 import { forgeKind, forges } from "./forges.ts";
 import { copilotAgents, deliberate } from "./loop.ts";
@@ -155,6 +156,7 @@ async function main(): Promise<void> {
       try {
         return await deliberate({
           number: pr,
+          decisionMakers: decisionMakers(process.env.AUTOREVIEW_DECISION_MAKERS),
           config,
           checkout,
           ...roles,

@@ -19,6 +19,9 @@ inputs:
   fixer-token:
     description: Token of the fixer bot account, which also pushes fixes.
     default: ""
+  decision-makers:
+    description: Comma-separated human logins whose decisions carry the same weight as the PR author's.
+    default: ""
   token:
     description: Fallback token when the bot tokens are absent; both roles then post as one identity.
     default: ${{ github.token }}
@@ -118,6 +121,7 @@ runs:
         AUTOREVIEW_COPILOT_VERSION: ${{ inputs.copilot-version }}
         AUTOREVIEW_REVIEWER_TOKEN: ${{ inputs.reviewer-token }}
         AUTOREVIEW_FIXER_TOKEN: ${{ inputs.fixer-token }}
+        AUTOREVIEW_DECISION_MAKERS: ${{ inputs.decision-makers }}
         GITEA_TOKEN: ${{ inputs.token }}
         GITHUB_TOKEN: ${{ inputs.token }}
         AUTOREVIEW_EVENT: ${{ github.event.action }}

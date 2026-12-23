@@ -50,11 +50,13 @@ interface RawComment {
 interface RawThread {
   id: string;
   isResolved: boolean;
+  resolvedBy?: User | null;
   path: string;
   line: number | null;
   originalLine: number | null;
   diffSide: "LEFT" | "RIGHT";
   comments: {
+    pageInfo: { hasNextPage: boolean; endCursor: string | null };
     nodes: {
       databaseId: number;
       body: string;
@@ -171,6 +173,11 @@ export class GitHub implements Forge {
         cursor,
       });
       const { pageInfo, nodes } = page.repository.pullRequest.reviewThreads;
+      for (const thread of nodes) {
+        if (thread.comments.pageInfo.hasNextPage) {
+          await this.#remainingComments(thread);
+        }
+      }
       raw.push(...nodes);
       cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
     } while (cursor);
@@ -182,6 +189,20 @@ export class GitHub implements Forge {
       .map((t) => toThread(t, seen))
       .sort((a, b) => a.comments[0].createdAt.localeCompare(b.comments[0].createdAt));
     return threads;
+  }
+
+  // The last comment on the first page isn't necessarily the author's final word.
+  async #remainingComments(thread: RawThread): Promise<void> {
+    const query = await readFile(new URL("thread-comments.graphql", QUERIES), "utf8");
+    let { pageInfo } = thread.comments;
+    while (pageInfo.hasNextPage) {
+      const { node } = await this.#graphql<{ node: Pick<RawThread, "comments"> }>(query, {
+        id: thread.id,
+        cursor: pageInfo.endCursor,
+      });
+      thread.comments.nodes.push(...node.comments.nodes);
+      pageInfo = node.comments.pageInfo;
+    }
   }
 
   async comments(number: number): Promise<Comment[]> {
@@ -466,6 +487,7 @@ function toThread(raw: RawThread, seen: Map<string, number>): Thread {
     line,
     side,
     resolved: raw.isResolved,
+    resolvedBy: raw.resolvedBy?.login,
     comments: raw.comments.nodes.map((c) => ({
       id: c.databaseId,
       author: c.author?.login ?? "ghost",

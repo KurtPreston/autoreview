@@ -185,6 +185,7 @@ export class Gitea implements Forge {
           line,
           side,
           resolved: raw.resolver !== null,
+          resolvedBy: raw.resolver?.login,
           comments: [],
         };
         threads.set(key, thread);

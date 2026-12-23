@@ -1,12 +1,13 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { decisionMakers } from "../src/decisions.ts";
 import type { Comment } from "../src/forge.ts";
 import { compose, readMarker } from "../src/markers.ts";
 import { status } from "../src/loop.ts";
 import type { Store } from "../src/memory.ts";
 import type { Answer } from "../src/schemas.ts";
-import { finding, fix, key, reply, seedFinding, setup, verdict } from "./harness.ts";
+import { authorCommits, finding, fix, key, reply, seedFinding, setup, verdict } from "./harness.ts";
 
 /** A thread on a.ts line 2 that someone other than autoreview opened. */
 function seedThread(store: Store, comments: Omit<Comment, "id" | "createdAt">[]): void {
@@ -101,6 +102,163 @@ test("a person's reply in our thread goes back to the fixer", async () => {
   assert.deepEqual([calls.fix, calls.verify], [1, 1]);
   assert.match(store.threads[0].comments.at(-2)?.body ?? "", /can't overflow/);
   assert.equal(outcome.resolved, 1);
+});
+
+test("the author's explicit rejection settles our finding without a fixer or a later reopening", async () => {
+  const env = setup(
+    {},
+    {
+      seed(store) {
+        store.pr.labels = ["autoreview", "needs-author"];
+        seedFinding(store);
+        store.threads[0].comments.push({
+          id: 3,
+          author: "Kurt",
+          body: "Works as intended.",
+          createdAt: "",
+        });
+      },
+    },
+  );
+  await env.run();
+  assert.equal(env.store.threads[0].resolved, true);
+  assert.ok(!env.store.pr.labels.includes("needs-author"));
+  authorCommits(env, "n * 3");
+  await env.run();
+  assert.equal(env.calls.verify, 0);
+  assert.match(env.reviews[1], /Works as intended/);
+});
+
+test("an author rejection leaves others' threads and a current CI deferral alone", async () => {
+  const env = setup(
+    {},
+    {
+      seed(store) {
+        store.pr.labels = ["autoreview", "needs-author"];
+        seedFinding(store);
+        const rejection = { author: "kurt", body: "Works as intended!" };
+        store.threads[0].comments.push({ id: 3, createdAt: "", ...rejection });
+        seedThread(store, [fromPerson, rejection]);
+        store.comments.push({
+          id: 4,
+          author: "fixer-bot",
+          createdAt: "",
+          body: compose("CI", "Checks failed.", {
+            role: "fixer",
+            kind: "ci-fix",
+            head: store.pr.headSha,
+            deferred: true,
+          }),
+        });
+      },
+    },
+  );
+  assert.equal((await env.run()).deferred, 1);
+  assert.deepEqual(
+    env.store.threads.map((t) => t.resolved),
+    [true, false],
+  );
+  assert.ok(env.store.pr.labels.includes("needs-author"));
+  assert.ok((await env.run()).skipped);
+});
+
+test("an authorized human's manual resolution clears a stale handoff on the same head", async () => {
+  const env = setup(
+    { review: [{ summary: "One issue", findings: [finding] }] },
+    {
+      decisionMakers: decisionMakers("owner, Alternate"),
+      seed(store) {
+        store.pr.labels = ["autoreview"];
+      },
+    },
+  );
+  await env.run();
+  assert.ok(env.store.pr.labels.includes("needs-author"));
+  const thread = env.store.threads[0];
+  thread.comments.push({
+    id: 4,
+    author: "alternate",
+    body: "We want the existing behavior.",
+    createdAt: "",
+  });
+  thread.resolved = true;
+  thread.resolvedBy = "Alternate";
+  await env.run();
+  assert.ok(!env.store.pr.labels.includes("needs-author"));
+  assert.ok((await env.run()).skipped);
+  authorCommits(env, "n * 3");
+  await env.run();
+  assert.equal(env.calls.verify, 0);
+});
+
+test("the reviewer and fixer see author guidance, not bot posts or other reviewers as decisions", async () => {
+  const check = (task: string) => {
+    assert.match(task, /Keep the old API/);
+    assert.match(task, /No extra dependency/);
+    assert.doesNotMatch(task, /Robot request|Outside request/);
+  };
+  const env = setup(
+    {
+      fix: [
+        (_, task) => {
+          check(task);
+          return reply();
+        },
+      ],
+      verify: [
+        (keys, task) => {
+          check(task);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    {
+      decisionMakers: ["owner"],
+      seed(store) {
+        seedFinding(store);
+        store.threads[0].comments.push({
+          id: 4,
+          author: "owner",
+          body: "Keep the old API",
+          createdAt: "",
+        });
+        store.comments.push(
+          { id: 5, author: "kurt", body: "No extra dependency", createdAt: "" },
+          { id: 6, author: "owner", body: "## 🤖 Robot request", createdAt: "" },
+          { id: 7, author: "kurt", body: "Robot request", bot: true, createdAt: "" },
+          { id: 8, author: "other", body: "Outside request", createdAt: "" },
+        );
+      },
+    },
+  );
+  await env.run();
+  check(env.reviews[0]);
+});
+
+test("an outsider or automated comment cannot dismiss a finding", async () => {
+  for (const comment of [
+    { author: "someone" },
+    { author: "kurt", bot: true },
+    { author: "kurt", body: "🤖 Works as intended" },
+  ]) {
+    const env = setup(
+      {},
+      {
+        seed(store) {
+          store.pr.labels = ["autoreview"];
+          seedFinding(store);
+          store.threads[0].comments.push({
+            id: 3,
+            body: "Works as intended",
+            createdAt: "",
+            ...comment,
+          });
+        },
+      },
+    );
+    assert.equal((await env.run()).deferred, 1);
+    assert.equal(env.store.threads[0].resolved, false);
+  }
 });
 
 test("with only autoreview, a person's reply makes our finding the author's", async () => {

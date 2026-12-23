@@ -20,6 +20,7 @@ export function render(name: string, vars: Record<string, string | number>): str
 
 /** What the agents read beyond the configured context, found for the pull request's changes. */
 export interface Guidance {
+  authorComments?: string;
   /** Convention files in, or listed by, the folders the pull request changes. */
   conventions?: Convention[];
   /** Path-specific instruction files whose `applyTo` matches a changed file. */
@@ -28,10 +29,11 @@ export interface Guidance {
 
 /** A run's guidance for one role, without the instruction files excluded from it. */
 export function guidanceFor(
-  run: { conventions: Convention[]; instructions: Instruction[] },
+  run: { conventions: Convention[]; instructions: Instruction[]; authorComments?: string },
   role: Role,
 ): Guidance {
   return {
+    authorComments: run.authorComments,
     conventions: run.conventions,
     instructions: instructionsForRole(run.instructions, role),
   };
@@ -46,11 +48,12 @@ export function guidanceFor(
 export function common(
   pr: PullRequest,
   config: Config,
-  { conventions = [], instructions = [] }: Guidance = {},
+  { conventions = [], instructions = [], authorComments = "" }: Guidance = {},
 ): string {
   const visual =
     "It can only be judged by looking at the result (a rendering, a layout, an animation)";
   return render("common", {
+    authorComments: authorComments || "(none)",
     deferral: snippet(config, "deferral", {
       visualNote: config.visual ? "" : ", since visual checks aren't available here",
       visualDeferral: config.visual

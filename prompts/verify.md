@@ -8,7 +8,7 @@ Some threads were opened by other bots or people rather than you. Judge them the
 
 Give each thread a verdict:
 
-- `resolved`: the fix settles the problem, or the reply convinces you, including when the remaining impact doesn't justify the simplest fix. Judge the outcome, not whether the fixer followed your suggestion.
+- `resolved`: the fix settles the problem, or the reply convinces you, including when the remaining impact doesn't justify the simplest fix. Judge the outcome, not whether the fixer followed your suggestion. If a human decision above rejects the proposed behavior, accept that decision even if you disagree.
 - `follow-up`: the fix is incomplete or wrong, or the reply doesn't hold up. Identify the remaining failure, unmet requirement or maintenance cost and why it still warrants a change. Don't raise unrelated points here.
 {{deferVerdict}}
 

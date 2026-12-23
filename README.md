@@ -48,7 +48,7 @@ Rules that keep a deliberation from running away:
 - Only the reviewer resolves threads.
 - A deferral, by either agent, is final for the agents until a person replies in the thread, which hands it back to the fixer. Otherwise only the author's later commits settle it.
 - A ruling at the exchange cap gets one more answer; if the reviewer still isn't satisfied, the thread is deferred.
-- A person's reply in a thread goes to the fixer when `autofix` is on. With `autoreview` alone, it leaves the thread to the author, and threads others opened are left alone.
+- Unless an [author decision](#author-decisions) settles it, a person's reply in a thread goes to the fixer when `autofix` is on. With `autoreview` alone, it leaves the thread to the author, and threads others opened are left alone.
 - A run with nothing new to review and no open threads posts nothing.
 - A run started by a push of autoreview's own commit does nothing. Fix commits carry an
   `Autoreview: fixer` trailer, so this works even when one identity does everything.
@@ -58,6 +58,14 @@ Rules that keep a deliberation from running away:
 All state lives in the pull request. Each comment ends with a hidden marker (`<!-- autoreview {…} -->`), so a later run can verify posted answers without asking the fixer to repeat them.
 
 A push and its reply are separate operations. If a run stops between them, the fix commit's `Autoreview-Comment` trailer identifies the comment it answered and its content fingerprint. On the same head, if that comment is still last and unchanged in the thread, the next deliberation posts a short reply citing the commit instead of fixing it again. It can't reconstruct the original explanation or decision text. A new head, a new comment or an edit to that comment sends the unanswered thread back to the fixer.
+
+## Author decisions
+
+On the next run, both roles read the PR author's human comments on the PR and in review threads. Explicit decisions about intended behavior take precedence over the agents' preferences. They don't waive CI or automatically revert a pushed commit.
+
+To reject an Autoreview finding without another debate, reply **Works as intended** in that thread. With the reviewer enabled, that exact reply (optionally ending in `.` or `!`) settles the finding without a model call for it. You can also explain the decision in your own words and resolve the thread yourself. The reviewer won't reopen it on a later push while your reply is last. Comments alone don't schedule runs.
+
+For PRs published by another account, set the action's `decision-makers` input (CLI: `AUTOREVIEW_DECISION_MAKERS`) to a comma-separated list of additional logins without `@`. Matching is case-insensitive. Forge-identified bots, Autoreview markers and comments starting with 🤖 (including in a Markdown heading) aren't human decisions. Mark automated posts from a shared account: unmarked posts from the same login can't be distinguished from a person's.
 
 ## Stacked pull requests
 
@@ -252,7 +260,7 @@ In container mode, autoreview copies only `copilot-instructions.md` and `instruc
 
 ## The action
 
-`action.yml` is a composite action that uses only GitHub-owned actions. It sets up Node and the CLI, points the checkout's `origin` at the pushing token and names commits after its user (`setup-git.sh`), and runs the loop from a copy outside the checkout. Its inputs are `copilot-token` (default on the host: the workflow's token), `reviewer-token`, `fixer-token`, `token` (the fallback, default: the workflow's token), `pr`, `heavy`, `copilot-version`, [`fix-minutes` and `work-minutes`](#resuming-a-paused-review), and [`devcontainer`](#optional-dev-containers) (default: `false`).
+`action.yml` is a composite action that uses only GitHub-owned actions. It sets up Node and the CLI, points the checkout's `origin` at the pushing token and names commits after its user (`setup-git.sh`), and runs the loop from a copy outside the checkout. Its inputs are `copilot-token` (default on the host: the workflow's token), `reviewer-token`, `fixer-token`, `token` (the fallback, default: the workflow's token), [`decision-makers`](#author-decisions), `pr`, `heavy`, `copilot-version`, [`fix-minutes` and `work-minutes`](#resuming-a-paused-review), and [`devcontainer`](#optional-dev-containers) (default: `false`).
 
 Agents run without the forge tokens in their environment, so the Copilot CLI uses `copilot-token` and only the loop can post or push.
 
