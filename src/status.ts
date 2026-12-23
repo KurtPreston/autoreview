@@ -43,6 +43,13 @@ export function deferredNow(thread: Thread): boolean {
   return since.some((marker) => marker?.deferred);
 }
 
+/** Whether our reviewer posted a finding in this thread that it hasn't accepted since. */
+export function openFinding(thread: Thread): boolean {
+  const markers = thread.comments.map((comment) => readMarker(comment.body));
+  const since = markers.slice(markers.findLastIndex(accepted) + 1);
+  return since.some((marker) => marker?.role === "reviewer" && marker.kind === "finding");
+}
+
 function accepted(marker: Marker | undefined): boolean {
   return marker?.role === "reviewer" && marker.kind === "verdict" && marker.value === "resolved";
 }

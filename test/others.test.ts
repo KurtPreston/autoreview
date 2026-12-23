@@ -308,4 +308,42 @@ test("a finding on a line someone else commented on is still posted inline", asy
   const markers = store.threads.flatMap((t) => t.comments.map((c) => readMarker(c.body)));
   assert.ok(markers.some((marker) => marker?.kind === "finding"));
   assert.doesNotMatch(store.comments[0]?.body ?? "", /Outside the diff/);
+  assert.equal(store.threads[0].resolved, false);
+
+  // With only autoreview, a finding that joins someone else's thread still gates the review
+  // while leaving thread resolution with the person who opened it.
+  const reviewOnly = setup(
+    {
+      review: [{ summary: "One problem.", findings: [{ ...finding, severity: "blocker" }] }],
+      verify: [verdict("resolved")],
+    },
+    seeded(["autoreview"], [fromPerson]),
+  );
+  const first = await reviewOnly.run();
+  const [thread] = reviewOnly.store.threads;
+  assert.equal(first.deferred, 1);
+  assert.equal(thread.resolved, false);
+  assert.ok(reviewOnly.store.pr.labels.includes("needs-author"));
+  assert.equal(reviewOnly.store.statuses?.[reviewOnly.store.pr.headSha].state, "failure");
+  assert.deepEqual(readMarker(reviewOnly.store.comments.at(-1)?.body ?? "")?.handoff?.items, [
+    { kind: "thread", commentId: thread.comments[0].id },
+  ]);
+
+  // Rechecking a later commit accepts the joined finding without resolving the person's thread.
+  authorCommits(reviewOnly, "Math.min(n * 2, MAX)");
+  const second = await reviewOnly.run();
+  assert.equal(reviewOnly.calls.verify, 1);
+  assert.equal(thread.resolved, false);
+  assert.equal(status(thread), "waiting");
+  assert.deepEqual([second.deferred, second.waiting], [0, 1]);
+  assert.ok(!reviewOnly.store.pr.labels.includes("needs-author"));
+  assert.equal(reviewOnly.store.statuses?.[reviewOnly.store.pr.headSha].state, "success");
+  assert.deepEqual(readMarker(reviewOnly.store.comments.at(-1)?.body ?? "")?.handoff?.items, []);
+
+  // A later reply by the person after our finding was accepted does not re-gate review-only mode.
+  thread.comments.push({ id: 99, author: "sam", body: "Thanks!", createdAt: "" });
+  const third = await reviewOnly.run();
+  assert.equal(third.deferred, 0);
+  assert.ok(!reviewOnly.store.pr.labels.includes("needs-author"));
+  assert.equal(reviewOnly.store.statuses?.[reviewOnly.store.pr.headSha].state, "success");
 });
