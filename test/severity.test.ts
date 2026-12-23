@@ -68,6 +68,8 @@ test("new findings step up from nit to minor to major, even across a pause", asy
     [2, 3, 6, 7],
   );
   assert.match(env.store.comments.at(-1)?.body ?? "", /Small cleanup[\s\S]*Another correction/);
+  assert.deepEqual(readMarker(env.store.comments.at(-1)?.body ?? "")?.handoff?.items, []);
+  assert.equal(env.store.statuses?.[done.commits[0]].state, "success");
 });
 
 test("a minor follow-up still gets an answer; a new minor at the cap stays a note", async () => {

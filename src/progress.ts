@@ -71,8 +71,8 @@ export class Progress {
    * The run is over: finished, or stopped by something it couldn't handle or a cancellation.
    * The first ending stands, and later updates are ignored.
    */
-  async done(description: string): Promise<void> {
-    await this.#end("success", description);
+  async done(verdict: "success" | "failure", description: string): Promise<void> {
+    await this.#end(verdict, description);
   }
 
   async failed(description: string): Promise<void> {

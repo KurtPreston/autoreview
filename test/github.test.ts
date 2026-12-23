@@ -285,6 +285,12 @@ test("failedChecks returns latest failing check runs with job logs and failing s
     "GET /repos/o/r/commits/abc/status": {
       statuses: [
         { context: "autoreview/deliberation", state: "error", description: "bad", target_url: "" },
+        {
+          context: "autoreview/deliberation",
+          state: "failure",
+          description: "red",
+          target_url: "",
+        },
         { context: "test", state: "failure", description: "dup", target_url: "" },
         {
           context: "ci/build",

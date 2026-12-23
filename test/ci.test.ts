@@ -28,6 +28,7 @@ test("the handoff names the opening review comment and the active CI deferral", 
   store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
   const outcome = await run();
   assert.equal(outcome.deferred, 2);
+  assert.equal(store.statuses?.[store.pr.headSha].state, "failure");
   const ci = store.comments.find((comment) => readMarker(comment.body)?.kind === "ci-fix");
   assert.ok(ci);
   assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? ""), {
@@ -80,6 +81,7 @@ test("a thread push retires the starting head's CI deferral", async () => {
   const summary = readMarker(store.comments.at(-1)?.body ?? "");
   assert.equal(summary?.head, outcome.commits[0]);
   assert.deepEqual(summary.handoff?.items, []);
+  assert.equal(store.statuses?.[outcome.commits[0]].state, "success");
   assert.ok(!store.pr.labels.includes("needs-author"));
 });
 
@@ -182,6 +184,15 @@ test("after 2 consecutive CI-fix attempts, autoreview defers to the author and s
   const deferrals = env.store.comments.filter((c) => readMarker(c.body)?.deferred === true);
   assert.equal(deferrals.length, 1);
   assert.match(deferrals[0].body, /2 consecutive autofix attempts/);
+  const last = env.store.comments.at(-1);
+  assert.equal(readMarker(last?.body ?? "")?.role, "fixer");
+  assert.deepEqual(readMarker(last?.body ?? "")?.handoff?.items, [
+    { kind: "ci", commentId: deferrals[0].id },
+  ]);
+  assert.equal(env.store.statuses?.[second.commits[0]].state, "failure");
+  assert.ok((await env.run()).skipped);
+  assert.equal(env.store.comments.at(-1), last);
+  assert.equal(env.store.statuses?.[second.commits[0]].state, "failure");
 
   // An author commit pushed on top of origin/ferns resets the consecutive attempt cap
   git(env.work, "checkout", "--quiet", "-B", "ferns", "origin/ferns");

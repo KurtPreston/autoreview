@@ -81,6 +81,9 @@ export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
   }
   outcome.deferred = handoff.items.length;
+  if (outcome.skipped) {
+    return;
+  }
 
   // The summary's text: counts, what's left, what was decided, commits, and the cost
   const ofThem = outcome.decided > 0 ? ` (${outcome.decided} decided for you to review)` : "";

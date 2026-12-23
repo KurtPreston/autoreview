@@ -131,6 +131,47 @@ test("a delayed update on the same commit can't outlast its supersession", async
   assert.equal(store.statuses?.[next].description, "Stopped");
 });
 
+test("a late pending write cannot overwrite a completed red review", async () => {
+  const { store } = setup({});
+  const forge = new MemoryForge(store, "reviewer");
+  const sha = store.pr.headSha;
+  const progress = new Progress({ forge, sha, log: () => {} });
+  let release = () => {};
+  const delayed = new Promise<void>((resolve) => (release = resolve));
+  const write = forge.setStatus.bind(forge);
+  forge.setStatus = async (head, status) => {
+    if (status.state === "pending") {
+      await delayed;
+    }
+    await write(head, status);
+  };
+  const pending = progress.working("Reviewing");
+  const done = progress.done("failure", "One for the author");
+  assert.equal(store.statuses?.[sha].state, "failure");
+  release();
+  await Promise.all([pending, done]);
+  assert.equal(store.statuses?.[sha].state, "failure");
+});
+
+test("a denied red status logs the permission error without failing the run", async () => {
+  const { store } = setup({});
+  const forge = new MemoryForge(store, "reviewer");
+  const messages: string[] = [];
+  const progress = new Progress({
+    forge,
+    sha: store.pr.headSha,
+    log: (line) => messages.push(line),
+  });
+  forge.setStatus = async () => {
+    throw new Error("403: statuses: write required");
+  };
+  await progress.done("failure", "One for the author");
+  assert.match(
+    messages.join("\n"),
+    /couldn't set the commit status: 403: statuses: write required/,
+  );
+});
+
 test("a stalled supersession on the previous head doesn't block cancellation on the new head", async () => {
   const { store } = setup({});
   const forge = new MemoryForge(store, "reviewer-bot");

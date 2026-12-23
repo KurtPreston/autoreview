@@ -196,7 +196,7 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     } else if (result.paused) {
       await progress.working("Paused: time budget reached; rerun to resume");
     } else {
-      await progress.done(describeOutcome(result));
+      await progress.done(result.deferred > 0 ? "failure" : "success", describeOutcome(result));
     }
     return result;
   } catch (error) {
@@ -445,9 +445,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     return checkpoint(run, pr, outcome);
   }
 
-  // A run with nothing to do posts nothing, so unrelated events stay quiet
+  // Idle runs still need the current verdict, but must not publish another handoff.
   if (!reviewed && rounds === 0 && !ci.acted && !resume) {
-    return { ...outcome, skipped: "nothing new to review, and no open threads" };
+    outcome.skipped = "nothing new to review or answer";
   }
 
   await summarise(run, beforeCi, outcome);
@@ -457,7 +457,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
 /** One line on how a run ended, for its commit status. */
 function describeOutcome(outcome: Outcome): string {
   if (outcome.skipped) {
-    return "Nothing new to review, and no open threads";
+    return outcome.deferred > 0
+      ? `No new review: ${outcome.deferred} still for the author`
+      : "Nothing new to review or answer";
   }
   const decided = outcome.decided > 0 ? ` (${outcome.decided} decided for you to review)` : "";
   return `Done: ${outcome.resolved} resolved${decided}, ${outcome.deferred} for the author`;

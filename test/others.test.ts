@@ -4,7 +4,7 @@ import { test } from "node:test";
 import type { Comment } from "../src/forge.ts";
 import { compose, readMarker } from "../src/markers.ts";
 import { status } from "../src/loop.ts";
-import type { Store } from "../src/memory.ts";
+import { MemoryForge, type Store } from "../src/memory.ts";
 import type { Answer } from "../src/schemas.ts";
 import { finding, fix, key, reply, seedFinding, setup, verdict } from "./harness.ts";
 
@@ -69,6 +69,8 @@ test("with both labels, a person's thread gets the verdict and stays open for th
   assert.equal(thread.resolved, false);
   assert.equal(status(thread), "waiting");
   assert.deepEqual([outcome.resolved, outcome.waiting], [0, 1]);
+  assert.equal(store.statuses?.[outcome.commits[0]].state, "success");
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff?.items, []);
   assert.match(store.comments.at(-1)?.body ?? "", /left open for the commenter:[\s\S]*a\.ts:2/);
 });
 
@@ -136,6 +138,75 @@ test("a deferred thread the author answers goes back to the fixer", async () => 
   );
   await run();
   assert.equal(calls.fix, 1);
+});
+
+test("outside replies on the same head can narrow a handoff, then settle it", async () => {
+  const { store, run, calls } = setup(
+    {
+      review: [
+        { summary: "Two issues.", findings: [finding, { ...finding, line: 1, severity: "minor" }] },
+      ],
+      fix: [reply, reply, reply, reply, reply],
+      verify: [
+        verdict("defer"),
+        (keys, task) => {
+          assert.deepEqual(keys, [key, "a.ts:+1"]);
+          assert.match(task, /First clarification/);
+          return {
+            threads: [
+              ...verdict("resolved")([key]).threads,
+              ...verdict("defer")(["a.ts:+1"]).threads,
+            ],
+            findings: [],
+          };
+        },
+        (keys, task) => {
+          assert.deepEqual(keys, ["a.ts:+1"]);
+          assert.match(task, /Second clarification/);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    { config: { deferLabel: "author-input" } },
+  );
+  const head = store.pr.headSha;
+  const outside = new MemoryForge(store, "repairer");
+  const items = () => {
+    const summary = readMarker(store.comments.at(-1)?.body ?? "");
+    assert.equal(summary?.kind, "summary");
+    assert.equal(summary.head, head);
+    return summary.handoff?.items;
+  };
+  await run();
+  const expected = store.threads.map((t) => ({ kind: "thread", commentId: t.comments[0].id }));
+  assert.equal(expected.length, 2);
+  assert.deepEqual(items(), expected);
+  assert.equal(store.statuses?.[head].state, "failure");
+  assert.ok(store.pr.labels.includes("author-input"));
+
+  // A label event without replies must not create another repair request.
+  const original = structuredClone(store.comments);
+  assert.ok((await run()).skipped);
+  assert.deepEqual(store.comments, original);
+  assert.equal(store.statuses?.[head].state, "failure");
+  assert.deepEqual(calls, { review: 1, fix: 2, verify: 1 });
+
+  // Answer the entire set before triggering one run. The minor issue still needs work.
+  for (const thread of store.threads) {
+    await outside.reply(store.pr.number, thread, "First clarification.");
+  }
+  assert.deepEqual((await run()).commits, []);
+  assert.deepEqual(items(), expected.slice(1));
+  assert.equal(store.statuses?.[head].state, "failure");
+  assert.ok(store.pr.labels.includes("author-input"));
+
+  await outside.reply(store.pr.number, store.threads[1], "Second clarification.");
+  assert.deepEqual((await run()).commits, []);
+  assert.deepEqual(calls, { review: 1, fix: 5, verify: 3 });
+  assert.deepEqual(store.threads.map(status), ["resolved", "resolved"]);
+  assert.deepEqual(items(), []);
+  assert.equal(store.statuses?.[head].state, "success");
+  assert.ok(!store.pr.labels.includes("author-input"));
 });
 
 test("a finding on a line someone else commented on is still posted inline", async () => {

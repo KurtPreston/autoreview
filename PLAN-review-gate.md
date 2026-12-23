@@ -58,6 +58,9 @@ to trigger a real run after replying in each deferred thread, even without a pus
 The GitHub review comment query used a deprecated 32-bit ID. Read the full database ID
 and reject unsafe or missing IDs rather than publishing a wrong comment reference.
 
+The test compiler targets ES2023. Use the existing delayed-write promise pattern instead
+of `Promise.withResolvers` so the race test needs no compiler changes.
+
 ## Found bugs
 
 In scope: CI repair and summary classification use the starting head even after a
