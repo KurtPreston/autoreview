@@ -1,4 +1,4 @@
-import { positiveId, type PullRequest } from "./forge.ts";
+import { positiveId, type PullRequest, type Thread } from "./forge.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, plainText, readMarker, type Handoff, type Marker } from "./markers.ts";
 import { openDecision, status } from "./status.ts";
@@ -21,8 +21,12 @@ export async function checkpoint(run: Run, pr: PullRequest, outcome: Outcome): P
     nextRound: run.nextRound?.length ? run.nextRound : undefined,
     baseRef: pr.baseRef,
   };
+  const heading =
+    run.fixCutoff?.aborted || run.workSignal?.aborted
+      ? `Time budget reached at ${head.slice(0, 7)}.`
+      : `Paused at ${head.slice(0, 7)}.`;
   const message = [
-    `Time budget reached at ${head.slice(0, 7)}. ${outcome.paused}`,
+    `${heading} ${outcome.paused}`,
     "Review is incomplete. Rerun this workflow or wait for the next eligible run to resume.",
     ...advisoryNotes(run),
   ];
@@ -35,14 +39,14 @@ export async function checkpoint(run: Run, pr: PullRequest, outcome: Outcome): P
 export async function summarise(
   run: Run,
   pr: PullRequest,
-  { outcome, idle = false }: { outcome: Outcome; idle?: boolean },
+  { outcome, threads, idle = false }: { outcome: Outcome; threads?: Thread[]; idle?: boolean },
 ): Promise<void> {
   const head = run.progress.head;
   const handoff: Handoff = { version: 1, pr: positiveId(run.number), items: [] };
   const deferred: string[] = [];
   const decided: string[] = [];
   const waiting: string[] = [];
-  for (const thread of await run.reviewer.threads(run.number)) {
+  for (const thread of threads ?? (await run.reviewer.threads(run.number))) {
     // Threads autoreview never took part in aren't its to report
     if (!involved(thread)) {
       continue;

@@ -19,7 +19,7 @@ export async function fixRound(
   { round, outcome }: { round: number; outcome: Outcome },
 ): Promise<string | undefined> {
   let threads = (await run.reviewer.threads(run.number)).filter((t) => status(t) === "fix");
-  if (round === 1 && threads.length > 0) {
+  if (round === 1 && outcome.commits.length === 0 && threads.length > 0) {
     const recovery = await recoverMissingReply(run, pr, threads);
     if (recovery.stopped) {
       return recovery.stopped;

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { compose, readMarker } from "../src/markers.ts";
 import { MemoryForge } from "../src/memory.ts";
-import { FILE, finding, fix, git, setup, verdict } from "./harness.ts";
+import { FILE, finding, fix, git, reply, setup, verdict } from "./harness.ts";
 
 const CI_FAILURE = {
   name: "Checks / test",
@@ -142,6 +142,117 @@ test("a retry after an interrupted CI deferral publishes the missing handoff wit
   assert.equal(idle.deferred, 1);
   assert.equal(store.comments.at(-1), published);
   assert.equal(store.statuses?.[head].state, "failure");
+});
+
+test("an outside reply arriving during CI repair is handled instead of turning the review green", async () => {
+  const seen: string[] = [];
+  const { store, calls, run } = setup({
+    review: [{ summary: "One issue.", findings: [finding] }],
+    fix: [
+      () => ({ action: "defer", body: "Choose a limit." }),
+      (dir) => {
+        store.threads[0].comments.push({
+          id: 99,
+          author: "kurt",
+          body: "Can we keep the limit at 100?",
+          createdAt: "",
+        });
+        return fix("n * 4")(dir);
+      },
+      (_, task) => {
+        seen.push(task);
+        return reply();
+      },
+    ],
+    verify: [verdict("defer")],
+  });
+  await run();
+  const threadId = store.threads[0].comments[0].id;
+  assert.equal(store.statuses?.[store.pr.headSha].state, "failure");
+
+  // CI fails on the deferred head; the outside reply lands while the CI fixer runs.
+  store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+  const outcome = await run();
+  const pushed = outcome.commits[0];
+  assert.ok(pushed);
+  assert.deepEqual(calls, { review: 1, fix: 3, verify: 1 });
+  assert.match(seen[0], /Can we keep the limit at 100\?/);
+  assert.equal(outcome.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[pushed].state, "failure");
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "thread", commentId: threadId }],
+  });
+});
+
+test("late thread activity that arrives again before summarising checkpoints instead of going green", async (t) => {
+  let injectBeforeSummary = false;
+  let injected = false;
+  const { store, calls, run } = setup({
+    review: [{ summary: "One issue.", findings: [finding] }],
+    fix: [
+      () => ({ action: "defer", body: "Choose a limit." }),
+      (dir) => {
+        store.threads[0].comments.push({
+          id: 99,
+          author: "kurt",
+          body: "First late reply.",
+          createdAt: "",
+        });
+        return fix("n * 4")(dir);
+      },
+      reply,
+      reply,
+    ],
+    verify: [
+      (keys) => {
+        injectBeforeSummary = true;
+        return verdict("defer")(keys);
+      },
+      verdict("resolved"),
+    ],
+  });
+  await run();
+
+  // After the follow-up round finishes with no open moves, inject a reply right before summarising.
+  const originalThreads = MemoryForge.prototype.threads;
+  let scansAfterVerify = 0;
+  t.mock.method(MemoryForge.prototype, "threads", async function (this: MemoryForge) {
+    if (injectBeforeSummary && !injected && ++scansAfterVerify === 3) {
+      injected = true;
+      store.threads[0].comments.push({
+        id: 100,
+        author: "kurt",
+        body: "Second late reply.",
+        createdAt: "",
+      });
+    }
+    return originalThreads.call(this);
+  });
+
+  store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+  const paused = await run();
+  const pushed = paused.commits[0];
+  assert.ok(pushed);
+  assert.match(paused.paused ?? "", /New thread activity/);
+  assert.equal(store.statuses?.[pushed].state, "pending");
+  assert.match(store.statuses?.[pushed].description ?? "", /new thread activity/);
+  const checkpointComment = store.comments.at(-1);
+  assert.equal(readMarker(checkpointComment?.body ?? "")?.kind, "checkpoint");
+  assert.doesNotMatch(checkpointComment?.body ?? "", /Time budget reached/);
+
+  // Resuming on the pushed head handles the second reply and publishes the completed verdict.
+  store.pr.headSha = pushed;
+  store.failedChecks = {};
+  const done = await run();
+  assert.equal(done.paused, undefined);
+  assert.equal(done.resolved, 1);
+  assert.equal(done.deferred, 0);
+  assert.deepEqual(calls, { review: 1, fix: 4, verify: 2 });
+  assert.equal(store.statuses?.[pushed].state, "success");
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff?.items, []);
 });
 
 test("autofix notices failing CI checks, commits and pushes a fix, and posts a ci-fix comment", async () => {

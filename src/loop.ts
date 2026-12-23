@@ -194,7 +194,11 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     if (result.stopped) {
       await progress.failed(`Stopped: ${result.stopped}`);
     } else if (result.paused) {
-      await progress.working("Paused: time budget reached; rerun to resume");
+      await progress.working(
+        run.fixCutoff?.aborted || run.workSignal?.aborted
+          ? "Paused: time budget reached; rerun to resume"
+          : "Paused: new thread activity arrived; rerun to resume",
+      );
     } else {
       await progress.done(result.deferred > 0 ? "failure" : "success", describeOutcome(result));
     }
@@ -349,7 +353,7 @@ function until<T extends object>(target: T, signal: AbortSignal | undefined): T 
 
 /** Review, then fix and verify in rounds, then summarise. */
 async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Promise<Outcome> {
-  const { number, config, checkout, roles } = run;
+  const { number, checkout, roles } = run;
 
   // Recheck what the author's new commits settle, and review them
   const { previous, resume, reviewUnverified } = await reviewHistory(run, pr);
@@ -389,6 +393,56 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
 
   // Deliberate in rounds while a role has a move to make
+  const first = await runRounds(run, pr, outcome);
+  if (first.stopped) {
+    return { ...outcome, stopped: first.stopped };
+  } else if (outcome.paused) {
+    return checkpoint(run, pr, outcome);
+  }
+  let rounds = first.rounds;
+
+  // Thread fixes may have superseded the checks on the starting head.
+  const beforeCi = { ...pr, headSha: run.progress.head };
+  const ci = await fixCi(run, beforeCi, outcome);
+  if (ci.stopped) {
+    return { ...outcome, stopped: ci.stopped };
+  } else if (outcome.paused) {
+    return checkpoint(run, pr, outcome);
+  }
+
+  // Re-check threads before summarising so replies arriving during CI repair are not dropped.
+  let threads = await run.reviewer.threads(number);
+  if (threads.some((t) => hasMove(run, status(t)))) {
+    const followUp = await runRounds(run, pr, outcome);
+    if (followUp.stopped) {
+      return { ...outcome, stopped: followUp.stopped };
+    } else if (outcome.paused) {
+      return checkpoint(run, pr, outcome);
+    }
+    rounds += followUp.rounds;
+    threads = await run.reviewer.threads(number);
+    if (threads.some((t) => hasMove(run, status(t)))) {
+      outcome.paused = "New thread activity arrived before summarising.";
+      return checkpoint(run, pr, outcome);
+    }
+  }
+
+  // Idle runs still need the current verdict, unless a previous run stopped before summarising.
+  await summarise(run, beforeCi, {
+    outcome,
+    threads,
+    idle: !reviewed && rounds === 0 && !ci.acted && !resume,
+  });
+  return outcome;
+}
+
+/** Run fix/verify rounds until no role has a move or the round cap defers what remains. */
+async function runRounds(
+  run: Run,
+  pr: PullRequest,
+  outcome: Outcome,
+): Promise<{ rounds: number; stopped?: string }> {
+  const { number, config, checkout, roles } = run;
   let rounds = 0;
   for (let round = run.round ?? 1; round <= config.maxRounds; round++) {
     const threads = await run.reviewer.threads(number);
@@ -406,7 +460,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     if (roles.fix) {
       const stopped = await fixRound(run, pr, { round, outcome });
       if (stopped) {
-        return { ...outcome, stopped };
+        return { rounds, stopped };
       }
     }
     if (roles.review) {
@@ -414,7 +468,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
       run.reviewedHead = await checkout.head();
     }
     if (outcome.paused) {
-      return checkpoint(run, pr, outcome);
+      return { rounds };
     }
     run.round = round + 1;
     run.nextRound = undefined;
@@ -435,22 +489,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
   run.round = undefined;
   run.nextRound = undefined;
-
-  // Thread fixes may have superseded the checks on the starting head.
-  const beforeCi = { ...pr, headSha: run.progress.head };
-  const ci = await fixCi(run, beforeCi, outcome);
-  if (ci.stopped) {
-    return { ...outcome, stopped: ci.stopped };
-  } else if (outcome.paused) {
-    return checkpoint(run, pr, outcome);
-  }
-
-  // Idle runs still need the current verdict, unless a previous run stopped before summarising.
-  await summarise(run, beforeCi, {
-    outcome,
-    idle: !reviewed && rounds === 0 && !ci.acted && !resume,
-  });
-  return outcome;
+  return { rounds };
 }
 
 /** One line on how a run ended, for its commit status. */
