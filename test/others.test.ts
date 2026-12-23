@@ -295,6 +295,65 @@ test("a retry after an interrupted same-head resolution publishes the cleared ha
   assert.equal(store.comments.at(-1), cleared);
 });
 
+test("a retry after an interrupted same-head re-deferral publishes a new summary ID once", async (t) => {
+  const { store, run, calls } = setup({
+    review: [{ summary: "One issue.", findings: [finding] }],
+    fix: [reply, reply],
+    verify: [verdict("defer"), verdict("defer")],
+  });
+  const head = store.pr.headSha;
+  await run();
+  const threadId = store.threads[0].comments[0].id;
+  const firstSummary = store.comments.at(-1);
+  assert.ok(firstSummary);
+  assert.deepEqual(readMarker(firstSummary.body)?.handoff?.items, [
+    { kind: "thread", commentId: threadId },
+  ]);
+
+  // An outside reply triggers another round that defers the same thread again, then summary fails.
+  await new MemoryForge(store, "repairer").reply(store.pr.number, store.threads[0], "Try again.");
+  const originalComment = MemoryForge.prototype.comment;
+  let failSummary = true;
+  t.mock.method(
+    MemoryForge.prototype,
+    "comment",
+    async function (this: MemoryForge, number: number, body: string) {
+      if (failSummary && readMarker(body)?.kind === "summary") {
+        failSummary = false;
+        throw new Error("502 Bad Gateway");
+      }
+      return originalComment.call(this, number, body);
+    },
+  );
+  await assert.rejects(run(), /502 Bad Gateway/);
+  assert.equal(status(store.threads[0]), "deferred");
+  assert.equal(store.comments.at(-1), firstSummary);
+  assert.equal(store.statuses?.[head].state, "error");
+
+  // The retry publishes a new summary comment ID for the repeated deferral without re-running agents.
+  const recovered = await run();
+  assert.equal(recovered.skipped, undefined);
+  assert.equal(recovered.deferred, 1);
+  assert.deepEqual(calls, { review: 1, fix: 2, verify: 2 });
+  const secondSummary = store.comments.at(-1);
+  assert.ok(secondSummary);
+  assert.notEqual(secondSummary.id, firstSummary.id);
+  assert.deepEqual(readMarker(secondSummary.body)?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "thread", commentId: threadId }],
+  });
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[head].state, "failure");
+
+  // An unchanged idle retry posts no duplicate summary and keeps the failure verdict.
+  const idle = await run();
+  assert.ok(idle.skipped);
+  assert.equal(idle.deferred, 1);
+  assert.equal(store.comments.at(-1), secondSummary);
+  assert.equal(store.statuses?.[head].state, "failure");
+});
+
 test("a finding on a line someone else commented on is still posted inline", async () => {
   const { store, run } = setup(
     {

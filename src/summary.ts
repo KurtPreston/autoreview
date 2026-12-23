@@ -1,4 +1,4 @@
-import { positiveId, type PullRequest, type Thread } from "./forge.ts";
+import { positiveId, type Comment, type PullRequest, type Thread } from "./forge.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, plainText, readMarker, type Handoff, type Marker } from "./markers.ts";
 import { openDecision, status } from "./status.ts";
@@ -46,7 +46,8 @@ export async function summarise(
   const deferred: string[] = [];
   const decided: string[] = [];
   const waiting: string[] = [];
-  for (const thread of threads ?? (await run.reviewer.threads(run.number))) {
+  const allThreads = threads ?? (await run.reviewer.threads(run.number));
+  for (const thread of allThreads) {
     // Threads autoreview never took part in aren't its to report
     if (!involved(thread)) {
       continue;
@@ -72,10 +73,9 @@ export async function summarise(
   }
 
   // Deferrals expire on a push. A CI fix's decision belongs to the head it repaired.
-  const markers: (Marker | undefined)[] = [];
-  for (const comment of await run.reviewer.comments(run.number)) {
+  const comments = await run.reviewer.comments(run.number);
+  for (const comment of comments) {
     const marker = readMarker(comment.body);
-    markers.push(marker);
     if (marker?.kind !== "ci-fix" || marker.head !== (marker.deferred ? head : pr.headSha)) {
       continue;
     }
@@ -91,7 +91,7 @@ export async function summarise(
     }
   }
   outcome.deferred = handoff.items.length;
-  if (idle && summaryCurrent(markers, { head, baseRef: pr.baseRef, handoff })) {
+  if (idle && summaryCurrent(comments, allThreads, { head, baseRef: pr.baseRef, handoff })) {
     await label(run, pr, { name: run.config.deferLabel, on: outcome.deferred > 0 });
     outcome.skipped = "nothing new to review or answer";
     return;
@@ -137,11 +137,14 @@ export async function summarise(
 
 /** Whether the latest summary already covers this head and handoff with no unpublished work after it. */
 function summaryCurrent(
-  markers: (Marker | undefined)[],
+  comments: Comment[],
+  threads: Thread[],
   { head, baseRef, handoff }: { head: string; baseRef: string; handoff: Handoff },
 ): boolean {
+  const markers = comments.map((comment) => readMarker(comment.body));
   const index = markers.findLastIndex((marker) => marker?.kind === "summary");
   const last = index === -1 ? undefined : markers[index];
+  const lastComment = index === -1 ? undefined : comments[index];
   const after = markers.slice(index + 1);
   if (last?.head === head && last.baseRef === baseRef) {
     if (
@@ -150,7 +153,8 @@ function summaryCurrent(
           marker?.kind === "review" ||
           marker?.kind === "checkpoint" ||
           (marker?.kind === "ci-fix" && marker.head === head),
-      )
+      ) ||
+      hasNewerThreadActivity(threads, lastComment)
     ) {
       return false;
     }
@@ -158,6 +162,7 @@ function summaryCurrent(
   }
   return (
     handoff.items.length === 0 &&
+    !hasNewerThreadActivity(threads, lastComment) &&
     !after.some(
       (marker) =>
         ((marker?.kind === "review" || marker?.kind === "checkpoint") &&
@@ -165,6 +170,23 @@ function summaryCurrent(
           marker.baseRef === baseRef) ||
         (marker?.kind === "ci-fix" && marker.head === head && Boolean(marker.decision)),
     )
+  );
+}
+
+/** Whether autoreview posted inline deliberation comments after the latest summary. */
+function hasNewerThreadActivity(threads: Thread[], lastSummary: Comment | undefined): boolean {
+  const after = lastSummary ? Date.parse(lastSummary.createdAt) : undefined;
+  return threads.some((thread) =>
+    thread.comments.some((comment) => {
+      if (readMarker(comment.body) === undefined) {
+        return false;
+      }
+      if (after === undefined) {
+        return true;
+      }
+      const at = Date.parse(comment.createdAt);
+      return Number.isFinite(after) && Number.isFinite(at) && at > after;
+    }),
   );
 }
 
