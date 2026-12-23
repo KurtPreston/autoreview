@@ -445,12 +445,11 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     return checkpoint(run, pr, outcome);
   }
 
-  // Idle runs still need the current verdict, but must not publish another handoff.
-  if (!reviewed && rounds === 0 && !ci.acted && !resume) {
-    outcome.skipped = "nothing new to review or answer";
-  }
-
-  await summarise(run, beforeCi, outcome);
+  // Idle runs still need the current verdict, unless a previous run stopped before summarising.
+  await summarise(run, beforeCi, {
+    outcome,
+    idle: !reviewed && rounds === 0 && !ci.acted && !resume,
+  });
   return outcome;
 }
 

@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { compose, readMarker } from "../src/markers.ts";
+import { MemoryForge } from "../src/memory.ts";
 import { FILE, finding, fix, git, setup, verdict } from "./harness.ts";
 
 const CI_FAILURE = {
@@ -83,6 +84,64 @@ test("a thread push retires the starting head's CI deferral", async () => {
   assert.deepEqual(summary.handoff?.items, []);
   assert.equal(store.statuses?.[outcome.commits[0]].state, "success");
   assert.ok(!store.pr.labels.includes("needs-author"));
+});
+
+test("a retry after an interrupted CI deferral publishes the missing handoff without duplicating", async (t) => {
+  const { store, calls, run } = setup({
+    review: [{ summary: "Looks fine.", findings: [] }],
+    fix: [() => ({ action: "defer", body: "Check the build environment." })],
+  });
+  const head = store.pr.headSha;
+  await run();
+  const green = store.comments.at(-1);
+  assert.deepEqual(readMarker(green?.body ?? "")?.handoff?.items, []);
+  assert.equal(store.statuses?.[head].state, "success");
+
+  // CI fails later on the same head; the run posts the deferral, then fails before the summary.
+  store.failedChecks = { [head]: [CI_FAILURE] };
+  const originalComment = MemoryForge.prototype.comment;
+  let failSummary = true;
+  t.mock.method(
+    MemoryForge.prototype,
+    "comment",
+    async function (this: MemoryForge, number: number, body: string) {
+      if (failSummary && readMarker(body)?.kind === "summary") {
+        failSummary = false;
+        throw new Error("502 Bad Gateway");
+      }
+      return originalComment.call(this, number, body);
+    },
+  );
+  await assert.rejects(run(), /502 Bad Gateway/);
+  const ci = store.comments.find((comment) => readMarker(comment.body)?.kind === "ci-fix");
+  assert.ok(ci);
+  assert.equal(
+    store.comments.findLast((comment) => readMarker(comment.body)?.kind === "summary"),
+    green,
+  );
+  assert.ok(!store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[head].state, "error");
+
+  // The retry skips CI repair because the marker exists, but finishes publishing the handoff.
+  const recovered = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(recovered.skipped, undefined);
+  assert.equal(recovered.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[head].state, "failure");
+  const published = store.comments.at(-1);
+  assert.deepEqual(readMarker(published?.body ?? "")?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "ci", commentId: ci.id }],
+  });
+
+  // Once the handoff is current, a further idle rerun posts no duplicate summary.
+  const idle = await run();
+  assert.ok(idle.skipped);
+  assert.equal(idle.deferred, 1);
+  assert.equal(store.comments.at(-1), published);
+  assert.equal(store.statuses?.[head].state, "failure");
 });
 
 test("autofix notices failing CI checks, commits and pushes a fix, and posts a ci-fix comment", async () => {

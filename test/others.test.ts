@@ -209,6 +209,52 @@ test("outside replies on the same head can narrow a handoff, then settle it", as
   assert.ok(!store.pr.labels.includes("author-input"));
 });
 
+test("a retry after an interrupted same-head resolution publishes the cleared handoff", async (t) => {
+  const { store, run, calls } = setup({
+    review: [{ summary: "One issue.", findings: [finding] }],
+    fix: [reply, reply],
+    verify: [verdict("defer"), verdict("resolved")],
+  });
+  const head = store.pr.headSha;
+  await run();
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff?.items, [
+    { kind: "thread", commentId: store.threads[0].comments[0].id },
+  ]);
+
+  // An outside reply settles the thread on the same head, then publication fails before the summary.
+  await new MemoryForge(store, "repairer").reply(store.pr.number, store.threads[0], "Clarified.");
+  const originalComment = MemoryForge.prototype.comment;
+  let failSummary = true;
+  t.mock.method(
+    MemoryForge.prototype,
+    "comment",
+    async function (this: MemoryForge, number: number, body: string) {
+      if (failSummary && readMarker(body)?.kind === "summary") {
+        failSummary = false;
+        throw new Error("502 Bad Gateway");
+      }
+      return originalComment.call(this, number, body);
+    },
+  );
+  await assert.rejects(run(), /502 Bad Gateway/);
+  assert.equal(status(store.threads[0]), "resolved");
+  assert.ok(store.pr.labels.includes("needs-author"));
+
+  // The retry publishes the clearing summary and removes the label without re-running agents.
+  const recovered = await run();
+  assert.equal(recovered.skipped, undefined);
+  assert.equal(recovered.deferred, 0);
+  assert.deepEqual(calls, { review: 1, fix: 2, verify: 2 });
+  const cleared = store.comments.at(-1);
+  assert.deepEqual(readMarker(cleared?.body ?? "")?.handoff?.items, []);
+  assert.ok(!store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[head].state, "success");
+
+  // A subsequent idle rerun posts nothing further.
+  assert.ok((await run()).skipped);
+  assert.equal(store.comments.at(-1), cleared);
+});
+
 test("a finding on a line someone else commented on is still posted inline", async () => {
   const { store, run } = setup(
     {
