@@ -3,7 +3,7 @@ import type { Comment, PullRequest, Thread } from "./forge.ts";
 import type { Run } from "./loop.ts";
 import { plainText, readMarker } from "./markers.ts";
 import { isHuman } from "./status.ts";
-import { forAuthor } from "./threads.ts";
+import { summaryItems } from "./summary.ts";
 
 export function decisionMakers(value?: string): string[] {
   if (!value?.trim()) {
@@ -72,17 +72,12 @@ export async function collectDecisions(
   }
   decisions.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   run.authorComments = decisions.length ? JSON.stringify(decisions) : "";
-  // An author can also resolve a thread on the same head without a new run.
+  // An author can also resolve a thread or answer a decision on the same head without a new run.
   // Refresh a stale label once, without posting on every idle rerun.
-  const settled =
-    changed ||
-    (run.accepted.size > 0 &&
-      pr.labels.includes(run.config.deferLabel) &&
-      !threads.some((thread) => forAuthor(run, thread)) &&
-      !comments.some((comment) => {
-        const marker = readMarker(comment.body);
-        return marker?.kind === "ci-fix" && marker.head === pr.headSha && marker.deferred;
-      }));
+  const { deferred, decided } = summaryItems(run, pr, { threads, comments });
+  const staleDefer = pr.labels.includes(run.config.deferLabel) && deferred.length === 0;
+  const staleDecision = pr.labels.includes(run.config.decisionLabel) && decided.length === 0;
+  const settled = changed || (run.accepted.size > 0 && (staleDefer || staleDecision));
   return { settled, threads };
 }
 

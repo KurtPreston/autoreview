@@ -1,4 +1,4 @@
-import type { PullRequest } from "./forge.ts";
+import type { Comment, PullRequest, Thread } from "./forge.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, plainText, readMarker, type Marker } from "./markers.ts";
 import { openDecision, status } from "./status.ts";
@@ -31,12 +31,17 @@ export async function checkpoint(run: Run, pr: PullRequest, outcome: Outcome): P
   return outcome;
 }
 
-/** Count where every thread ended, post the summary, and label what's left to the author. */
-export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Promise<void> {
+/** Group threads and active CI-fix comments the way the summary reports and labels them. */
+export function summaryItems(
+  run: Run,
+  pr: PullRequest,
+  { threads, comments }: { threads: Thread[]; comments: Comment[] },
+): { resolved: number; deferred: string[]; decided: string[]; waiting: string[] } {
+  let resolved = 0;
   const deferred: string[] = [];
   const decided: string[] = [];
   const waiting: string[] = [];
-  for (const thread of await run.reviewer.threads(run.number)) {
+  for (const thread of threads) {
     // Threads autoreview never took part in aren't its to report
     if (!involved(thread)) {
       continue;
@@ -45,39 +50,48 @@ export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Pr
     const first = plainText(thread.comments[0].body).split("\n")[0];
     const state = status(thread);
     if (state === "resolved") {
-      outcome.resolved++;
+      resolved++;
       const decision = openDecision(thread);
       if (decision) {
-        outcome.decided++;
         decided.push(`- ${where}: ${decision.chose} Alternative: ${decision.alternative}`);
       }
     } else if (forAuthor(run, thread)) {
-      outcome.deferred++;
       deferred.push(`- ${where}: ${first}`);
     } else if (state === "waiting" || (state === "verify" && !run.roles.review)) {
       // Answered, and left for whoever opened it to settle
-      outcome.waiting++;
       waiting.push(`- ${where}: ${first}`);
     }
   }
 
   // Include active CI-fix deferrals and decisions recorded for this head
-  for (const comment of await run.reviewer.comments(run.number)) {
+  for (const comment of comments) {
     const marker = readMarker(comment.body);
     if (marker?.kind !== "ci-fix" || marker.head !== pr.headSha) {
       continue;
     }
     if (marker.deferred) {
       const first = plainText(comment.body).split("\n")[0];
-      outcome.deferred++;
       deferred.push(`- CI checks: ${first}`);
     } else if (marker.decision) {
-      outcome.decided++;
       decided.push(
         `- CI checks: ${marker.decision.chose} Alternative: ${marker.decision.alternative}`,
       );
     }
   }
+
+  return { resolved, deferred, decided, waiting };
+}
+
+/** Count where every thread ended, post the summary, and label what's left to the author. */
+export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Promise<void> {
+  const { resolved, deferred, decided, waiting } = summaryItems(run, pr, {
+    threads: await run.reviewer.threads(run.number),
+    comments: await run.reviewer.comments(run.number),
+  });
+  outcome.resolved = resolved;
+  outcome.deferred = deferred.length;
+  outcome.decided = decided.length;
+  outcome.waiting = waiting.length;
 
   // The summary's text: counts, what's left, what was decided, commits, and the cost
   const ofThem = outcome.decided > 0 ? ` (${outcome.decided} decided for you to review)` : "";

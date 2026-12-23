@@ -192,6 +192,85 @@ test("an authorized human's manual resolution clears a stale handoff on the same
   assert.equal(env.calls.verify, 0);
 });
 
+test("answering a resolved decision on the same head clears author-review once, unless CI still has one", async () => {
+  const decision = { chose: "Clamp to MAX.", alternative: "Throw on overflow." };
+  const env = setup({
+    review: [{ summary: "One issue", findings: [finding] }],
+    fix: [(dir) => ({ ...fix("Math.min(n * 2, MAX)")(dir), decision })],
+    verify: [verdict("resolved")],
+  });
+  const first = await env.run();
+  assert.equal(first.decided, 1);
+  assert.ok(env.store.pr.labels.includes("author-review"));
+  assert.ok(!env.store.pr.labels.includes("needs-author"));
+  env.store.pr.headSha = first.commits[0];
+
+  env.store.threads[0].comments.push({
+    id: 99,
+    author: "kurt",
+    body: "Works as intended.",
+    createdAt: "",
+  });
+  const refreshed = await env.run();
+  assert.equal(refreshed.skipped, undefined);
+  assert.equal(refreshed.decided, 0);
+  assert.ok(!env.store.pr.labels.includes("author-review"));
+  const summary = env.store.comments.at(-1)?.body ?? "";
+  assert.match(summary, /1 resolved, 0 for the author\./);
+  assert.doesNotMatch(summary, /Decided for you, to review/);
+
+  const posted = env.store.comments.length;
+  assert.ok((await env.run()).skipped);
+  assert.equal(env.store.comments.length, posted);
+
+  // An active CI-fix decision on the same head keeps author-review and stays quiet
+  const ciEnv = setup(
+    {},
+    {
+      seed(store) {
+        store.pr.labels = ["autoreview", "autofix", "author-review"];
+        seedFinding(store);
+        store.threads[0].resolved = true;
+        store.threads[0].comments.push(
+          {
+            id: 3,
+            author: "fixer-bot",
+            body: compose("x", "Clamped.", { role: "fixer", kind: "answer", decision }),
+            createdAt: "",
+          },
+          { id: 4, author: "kurt", body: "Works as intended.", createdAt: "" },
+        );
+        store.comments.push(
+          {
+            id: 5,
+            author: "reviewer-bot",
+            createdAt: "",
+            body: compose("Summary", "Done.", {
+              role: "reviewer",
+              kind: "summary",
+              head: store.pr.headSha,
+              baseRef: store.pr.baseRef,
+            }),
+          },
+          {
+            id: 6,
+            author: "fixer-bot",
+            createdAt: "",
+            body: compose("CI", "Pinned test seed.", {
+              role: "fixer",
+              kind: "ci-fix",
+              head: store.pr.headSha,
+              decision,
+            }),
+          },
+        );
+      },
+    },
+  );
+  assert.ok((await ciEnv.run()).skipped);
+  assert.ok(ciEnv.store.pr.labels.includes("author-review"));
+});
+
 test("the reviewer and fixer see author guidance, not bot posts or other reviewers as decisions", async () => {
   const check = (task: string) => {
     assert.match(task, /Keep the old API/);
