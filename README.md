@@ -41,15 +41,15 @@ Each step runs only when its role's label is on.
 
 5. Rounds repeat up to `maxRounds`. A thread whose agents still disagree after `maxExchanges` answers is deferred in blocking mode. In best-effort mode the reviewer decides it instead: it accepts the fixer's answer as a decision, or rules its own way, and the fixer carries out the ruling. A ruling that is still disputed is deferred, and so is anything open at the round cap, in either mode.
 6. **Failing CI checks.** When `autofix` and `fixChecks` are on, the fixer inspects any failed CI checks on the pull request's head (with Actions job logs where available), fixes the failure, checks and pushes the commit, and posts a top-level comment. After two consecutive autofix attempts that still fail CI, it defers to the author until a new commit lands.
-7. **Summary.** A comment lists what is left for you to decide, what was decided for you to review, what was answered and left open for the commenter, the commits, and the agent calls by model. It sets the labels to match: `needs-author` while any thread or CI failure is deferred, `author-review` while any decision is unreviewed.
+7. **Summary.** A comment lists what is left for you to decide, what was decided for you to review, what was answered and left open for the commenter, the commits, and the agent calls by model. The [review verdict and handoff](#knowing-when-a-run-is-done) reflect the same work as `needs-author`. The separate `author-review` label marks unreviewed decisions.
 
 Rules that keep a deliberation from running away:
 
 - Only the reviewer resolves threads.
-- A deferral, by either agent, is final for the agents until a person replies in the thread, which hands it back to the fixer. Otherwise only the author's later commits settle it.
+- An outside reply in a deferred thread hands it back to the fixer. A push alone lets the reviewer recheck the deferral, but doesn't send it back to the fixer.
 - A ruling at the exchange cap gets one more answer; if the reviewer still isn't satisfied, the thread is deferred.
 - A person's reply in a thread goes to the fixer when `autofix` is on. With `autoreview` alone, it leaves the thread to the author, and threads others opened are left alone.
-- A run with nothing new to review and no open threads posts nothing.
+- A run with nothing new to review, answer or verify posts no new summary.
 - A run started by a push of autoreview's own commit does nothing. Fix commits carry an
   `Autoreview: fixer` trailer, so this works even when one identity does everything.
 - If the server rejects a fix and the branch hasn't moved, autoreview discards that fix, defers it to the author and continues. Check repository rules and push permissions, especially for workflow files.
@@ -97,19 +97,49 @@ On the same head and target branch, a new run resumes the round from the pull re
 
 ## Knowing when a run is done
 
-A completed deliberation ends with a summary comment whose hidden marker records the head and target it covered: `<!-- autoreview {"role":"reviewer","kind":"summary","head":"<sha>","baseRef":"main"} -->`. With only `autofix` on, the fixer posts it, with `"role":"fixer"`. Look for a summary matching the current head and target branch, no later [checkpoint](#resuming-a-paused-review) (`"kind":"checkpoint"`), and no queued or running autoreview workflow. A run with nothing new to do posts nothing, so the earlier summary still stands. Then:
+Check `autoreview/deliberation` on the pull request's **current head** for review readiness. A successful workflow means the job ran successfully, not that the review passed.
 
-- `needs-author` present: threads wait on the author ("For you to decide" in the summary).
-- `author-review` present: nothing blocks, but decisions are listed for review.
-- Neither: the pull request is clean.
+| Review state                                           | `autoreview/deliberation` | Workflow              |
+| ------------------------------------------------------ | ------------------------- | --------------------- |
+| Running                                                | `pending`                 | Running               |
+| [Paused at the time budget](#resuming-a-paused-review) | `pending`                 | Succeeds              |
+| Complete, work left for the author                     | `failure`                 | Succeeds              |
+| Complete, no author work                               | `success`                 | Succeeds              |
+| Operational failure, cancellation or runner timeout    | `error`                   | Fails or is cancelled |
+
+The same work sets the configured `deferLabel` (default `needs-author`) and turns the verdict red: deferred threads, open findings from our reviewer when `autofix` is off, and CI deferred on this head. That includes outstanding major and blocker findings, without a separate severity cutoff. Resolved decisions (`author-review`), answers left for the original commenter and advisory notes don't block. Autoreview ignores its own status when looking for failing CI.
 
 While a run works, the `autoreview/deliberation` status follows each push. The status and log show steps such as `Round 1: fixing thread 3 of 10`, `Round 1: pushed fix for thread 3 of 10` and `Round 1: verifying answers`. The numbers count threads that need answers, not commits. The log also notes when each agent call starts and ends, and every 30 seconds while one is still working.
 
-Only the current head stays pending. After each successful push, autoreview marks the previous head (including the original pull request head) as successful with `Superseded by abc1234`, naming the next commit. This means the run moved on, not that the review passed. The last commit gets the run's result: success with counts, pending if paused, or error if the run fails, is cancelled or hits the runner's timeout.
+After each successful push, autoreview marks the previous head (including the original pull request head) as successful with `Superseded by abc1234`, naming the next commit. This means the run moved on, not that the review passed.
 
 On GitHub the status links to the run. Setting it needs the workflow's `statuses: write` permission; without that, the run logs a note and carries on. A branch rule can require the status, but only labelled pull requests get one. If a superseded commit becomes a branch head again, its success can satisfy that rule until a new run updates it.
 
 Autoreview starts the workflows in `dispatch` once at the end of a run that pushed fixes, not after each thread. A run interrupted before dispatch may leave its pushes without those checks. Workflows the host triggers directly on push follow the repository's own rules.
+
+### Reading the author handoff
+
+Wait until no autoreview workflow is queued or running. Read the latest summary from Autoreview and check that its PR number, head SHA and target branch still match and no checkpoint follows it. With only `autofix` on, the role is `fixer` instead of `reviewer`. The hidden marker for a red review might look like this:
+
+```html
+<!-- autoreview {"role":"reviewer","kind":"summary","head":"<sha>","baseRef":"main","handoff":{"version":1,"pr":42,"items":[{"kind":"thread","commentId":91},{"kind":"ci","commentId":105}]}} -->
+```
+
+`items` replaces the entire previous list. Each `commentId` is a positive number: the **first review comment** in a `thread`, or the **top-level `ci-fix` deferral comment** for `ci`. Use those IDs, not file positions or prose. A green summary explicitly clears the list:
+
+```html
+<!-- autoreview {"role":"reviewer","kind":"summary","head":"<sha>","baseRef":"main","handoff":{"version":1,"pr":42,"items":[]}} -->
+```
+
+An idle rerun leaves unresolved work red without posting another summary. Older summaries without `handoff` still mark review history, but aren't repair requests. Neither are checkpoints. Only act on a completed `failure` with a matching version 1 handoff.
+
+### Requesting another review
+
+1. Keep both `autoreview` and `autofix` enabled. A person or outside repairer should reply in **each deferred thread** with the fix or explanation, without resolving it. A top-level comment doesn't count. A CI deferral instead lasts until a new commit lands.
+2. After the replies, **start an eligible run**, even if nothing was pushed. For example, reapply a role label or rerun a workflow that previously deliberated. An inline reply alone isn't a reliable trigger: the GitHub template listens for submitted reviews, not individual replies, and the Gitea template doesn't listen for reviews. On GitHub, events created with the workflow's own token generally don't start another workflow. A run triggered by autoreview's own push is skipped.
+3. Look for a **new summary comment**, not a new SHA. On the same commit the fixer can answer and the reviewer can verify without reviewing the diff again. The new handoff lists everything still outstanding, even if the same item needs another answer.
+
+An external consumer can coordinate one repair job for the whole list per summary. Use the summary comment ID to avoid repeating a job on an idle rerun. The consumer decides when to retry or escalate; autoreview doesn't schedule external repairs.
 
 ## Setup on GitHub
 

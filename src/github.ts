@@ -8,7 +8,7 @@ import type {
   PullRequest,
   Thread,
 } from "./forge.ts";
-import { STATUS_CONTEXT, threadKey } from "./forge.ts";
+import { positiveId, STATUS_CONTEXT, threadKey } from "./forge.ts";
 
 /** Where a repository lives on GitHub, and who is asking. */
 export interface GitHubOptions {
@@ -56,7 +56,7 @@ interface RawThread {
   diffSide: "LEFT" | "RIGHT";
   comments: {
     nodes: {
-      databaseId: number;
+      fullDatabaseId: string | number | null;
       body: string;
       createdAt: string;
       author: (User & { __typename?: string }) | null;
@@ -467,7 +467,7 @@ function toThread(raw: RawThread, seen: Map<string, number>): Thread {
     side,
     resolved: raw.isResolved,
     comments: raw.comments.nodes.map((c) => ({
-      id: c.databaseId,
+      id: positiveId(Number(c.fullDatabaseId)),
       author: c.author?.login ?? "ghost",
       bot: c.author?.__typename === "Bot" || (c.author?.login.endsWith("[bot]") ?? false),
       body: c.body,

@@ -103,7 +103,7 @@ test("the workflow token, which has no user, posts as the Actions bot", async ()
 test("threads come from GraphQL pages, oldest first, with outdated lines kept", async () => {
   // Two pages: an outdated thread, then two on one line and an empty one
   const comment = (id: number, at: string, login = "bot") => ({
-    databaseId: id,
+    fullDatabaseId: String(id),
     body: `c${id}`,
     createdAt: at,
     author: { login },
@@ -132,7 +132,7 @@ test("threads come from GraphQL pages, oldest first, with outdated lines kept", 
     {
       pageInfo: { hasNextPage: false, endCursor: null },
       nodes: [
-        thread("T2", { comments: { nodes: [comment(11, "2026-01-01T00:00:00Z")] } }),
+        thread("T2", { comments: { nodes: [comment(3_000_000_011, "2026-01-01T00:00:00Z")] } }),
         thread("T3", {
           comments: {
             nodes: [
@@ -158,12 +158,13 @@ test("threads come from GraphQL pages, oldest first, with outdated lines kept", 
   assert.deepEqual(
     threads.map((t) => [t.id, t.key, t.line, t.resolved, t.comments.map((c) => c.id)]),
     [
-      ["T2", "a.ts:+3", 3, false, [11]],
+      ["T2", "a.ts:+3", 3, false, [3_000_000_011]],
       ["T3", "a.ts:+3#2", 3, false, [12, 13, 14, 15]],
       ["T1", "a.ts:+9", 9, true, [10]],
     ],
   );
   assert.equal(threads[1].comments[1].author, "kurt");
+  assert.match(String(calls[0].body?.query), /fullDatabaseId/);
   assert.deepEqual(
     threads[1].comments.map((c) => c.bot),
     [false, false, true, true],
@@ -284,6 +285,12 @@ test("failedChecks returns latest failing check runs with job logs and failing s
     "GET /repos/o/r/commits/abc/status": {
       statuses: [
         { context: "autoreview/deliberation", state: "error", description: "bad", target_url: "" },
+        {
+          context: "autoreview/deliberation",
+          state: "failure",
+          description: "red",
+          target_url: "",
+        },
         { context: "test", state: "failure", description: "dup", target_url: "" },
         {
           context: "ci/build",

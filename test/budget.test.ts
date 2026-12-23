@@ -184,6 +184,7 @@ test("the cutoff verifies the current fix and checkpoints the rest even in the l
   assert.ok(!env.store.pr.labels.includes("needs-author"));
   const marker = readMarker(env.store.comments.at(-1)?.body ?? "");
   assert.equal(marker?.kind, "checkpoint");
+  assert.equal(marker.handoff, undefined);
   assert.equal(marker.reviewedHead, head);
 
   // Resume on the pushed head, without repeating the review or the first answer.
@@ -402,6 +403,8 @@ test("consecutive CI pauses at the round cap preserve the cap and defer unsettle
   const first = await env.run();
   assert.match(first.paused ?? "", /failing CI/);
   assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.round, undefined);
+  assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.handoff, undefined);
+  assert.equal(env.store.statuses?.[env.store.pr.headSha].state, "pending");
   assert.match(env.store.threads[0].comments.at(-1)?.body ?? "", /Still unsettled after 1 rounds/);
 
   // Run 2 skips the round loop and pauses at CI again without reopening the deferred thread.
@@ -415,6 +418,7 @@ test("consecutive CI pauses at the round cap preserve the cap and defer unsettle
   const done = await env.run();
   assert.equal(done.resolved, 0);
   assert.equal(done.deferred, 1);
+  assert.equal(env.store.statuses?.[env.store.pr.headSha].state, "failure");
   assert.deepEqual(env.calls, { review: 1, fix: 1, verify: 1 });
   assert.match(env.store.threads[0].comments.at(-1)?.body ?? "", /Still unsettled after 1 rounds/);
   assert.equal(readMarker(env.store.comments.at(-1)?.body ?? "")?.kind, "summary");

@@ -2,7 +2,7 @@
 import type { Run } from "./loop.ts";
 import type { Forge, Thread } from "./forge.ts";
 import { compose, plainText, readMarker, type Marker, type Role } from "./markers.ts";
-import { deferredNow, opener, status } from "./status.ts";
+import { deferredNow, openFinding, opener, status } from "./status.ts";
 import type { Decision } from "./schemas.ts";
 
 /** How much diff an agent's task carries before it is cut. */
@@ -44,7 +44,10 @@ export function voice(run: Run): { forge: Forge; role: Role } {
 /** Whether a thread waits on the author: deferred, or, with no fixer, any open finding of ours. */
 export function forAuthor(run: Run, thread: Thread): boolean {
   const state = status(thread);
-  return state === "deferred" || (!run.roles.fix && state === "fix" && opener(thread) === "ours");
+  return (
+    state === "deferred" ||
+    (!run.roles.fix && state === "fix" && (opener(thread) === "ours" || openFinding(thread)))
+  );
 }
 
 /**

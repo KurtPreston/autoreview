@@ -2,7 +2,7 @@ import { posix } from "node:path";
 import type { Usage } from "./agent.ts";
 import type { Config } from "./config.ts";
 import { contextFor, type Convention } from "./context.ts";
-import type { Forge, PullRequest } from "./forge.ts";
+import type { Forge, PullRequest, Thread } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
 import { instructionsFor, type Instruction } from "./instructions.ts";
 import { fixCi } from "./ci.ts";
@@ -194,9 +194,13 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     if (result.stopped) {
       await progress.failed(`Stopped: ${result.stopped}`);
     } else if (result.paused) {
-      await progress.working("Paused: time budget reached; rerun to resume");
+      await progress.working(
+        run.fixCutoff?.aborted || run.workSignal?.aborted
+          ? "Paused: time budget reached; rerun to resume"
+          : "Paused: new thread activity arrived; rerun to resume",
+      );
     } else {
-      await progress.done(describeOutcome(result));
+      await progress.done(result.deferred > 0 ? "failure" : "success", describeOutcome(result));
     }
     return result;
   } catch (error) {
@@ -349,7 +353,7 @@ function until<T extends object>(target: T, signal: AbortSignal | undefined): T 
 
 /** Review, then fix and verify in rounds, then summarise. */
 async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Promise<Outcome> {
-  const { number, config, checkout, roles } = run;
+  const { number, checkout, roles } = run;
 
   // Recheck what the author's new commits settle, and review them
   const { previous, resume, reviewUnverified } = await reviewHistory(run, pr);
@@ -388,9 +392,68 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
   }
 
-  // Deliberate in rounds while a role has a move to make
+  // Deliberate in rounds, then check CI on the published head. If late thread activity arrives
+  // during CI repair, run one bounded follow-up pass within the remaining round allowance and
+  // recheck CI if it pushes again.
   let rounds = 0;
-  for (let round = run.round ?? 1; round <= config.maxRounds; round++) {
+  let ciActed = false;
+  let beforeCi = { ...pr, headSha: run.progress.head };
+  let threads: Thread[] = [];
+  for (let pass = 0; pass < 2; pass++) {
+    const headBeforeRounds = run.progress.head;
+    const roundResult = await runRounds(run, pr, outcome);
+    if (roundResult.stopped) {
+      return { ...outcome, stopped: roundResult.stopped };
+    } else if (outcome.paused) {
+      return checkpoint(run, pr, outcome);
+    }
+    rounds += roundResult.rounds;
+
+    // Thread fixes may have superseded the checks on the starting or previous head.
+    if (pass === 0 || run.progress.head !== headBeforeRounds) {
+      const nextBeforeCi = { ...pr, headSha: run.progress.head };
+      const ci = await fixCi(run, nextBeforeCi, outcome);
+      if (ci.stopped) {
+        return { ...outcome, stopped: ci.stopped };
+      } else if (outcome.paused) {
+        return checkpoint(run, pr, outcome);
+      }
+      if (pass === 0 || ci.acted) {
+        beforeCi = nextBeforeCi;
+      }
+      ciActed ||= ci.acted;
+    }
+
+    threads = await run.reviewer.threads(number);
+    if (!threads.some((t) => hasMove(run, status(t)))) {
+      break;
+    }
+    if (pass === 1 || roundResult.nextRound > run.config.maxRounds) {
+      outcome.paused = "New thread activity arrived before summarising.";
+      return checkpoint(run, pr, outcome);
+    }
+    run.round = roundResult.nextRound;
+  }
+
+  // Idle runs still need the current verdict, unless a previous run stopped before summarising.
+  await summarise(run, beforeCi, {
+    outcome,
+    threads,
+    idle: !reviewed && rounds === 0 && !ciActed && !resume,
+  });
+  return outcome;
+}
+
+/** Run fix/verify rounds until no role has a move or the round cap defers what remains. */
+async function runRounds(
+  run: Run,
+  pr: PullRequest,
+  outcome: Outcome,
+): Promise<{ rounds: number; nextRound: number; stopped?: string }> {
+  const { number, config, checkout, roles } = run;
+  let rounds = 0;
+  let nextRound = run.round ?? 1;
+  for (let round = nextRound; round <= config.maxRounds; round++) {
     const threads = await run.reviewer.threads(number);
     const waiting = threads.filter((t) => hasMove(run, status(t)));
     if (waiting.length === 0) {
@@ -406,7 +469,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     if (roles.fix) {
       const stopped = await fixRound(run, pr, { round, outcome });
       if (stopped) {
-        return { ...outcome, stopped };
+        return { rounds, nextRound, stopped };
       }
     }
     if (roles.review) {
@@ -414,15 +477,16 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
       run.reviewedHead = await checkout.head();
     }
     if (outcome.paused) {
-      return checkpoint(run, pr, outcome);
+      return { rounds, nextRound };
     }
-    run.round = round + 1;
+    nextRound = round + 1;
+    run.round = nextRound;
     run.nextRound = undefined;
   }
 
   // Threads still open at the round cap go to the author before CI repair, so pausing at CI
   // doesn't carry a capped round over to new outside reviews.
-  if ((run.round ?? 1) > config.maxRounds) {
+  if (nextRound > config.maxRounds) {
     for (const thread of await run.reviewer.threads(number)) {
       if (hasMove(run, status(thread))) {
         await notice(
@@ -435,28 +499,15 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
   run.round = undefined;
   run.nextRound = undefined;
-
-  // Notice and repair failing CI checks on the pull request's head
-  const ci = await fixCi(run, pr, outcome);
-  if (ci.stopped) {
-    return { ...outcome, stopped: ci.stopped };
-  } else if (outcome.paused) {
-    return checkpoint(run, pr, outcome);
-  }
-
-  // A run with nothing to do posts nothing, so unrelated events stay quiet
-  if (!reviewed && rounds === 0 && !ci.acted && !resume) {
-    return { ...outcome, skipped: "nothing new to review, and no open threads" };
-  }
-
-  await summarise(run, pr, outcome);
-  return outcome;
+  return { rounds, nextRound };
 }
 
 /** One line on how a run ended, for its commit status. */
 function describeOutcome(outcome: Outcome): string {
   if (outcome.skipped) {
-    return "Nothing new to review, and no open threads";
+    return outcome.deferred > 0
+      ? `No new review: ${outcome.deferred} still for the author`
+      : "Nothing new to review or answer";
   }
   const decided = outcome.decided > 0 ? ` (${outcome.decided} decided for you to review)` : "";
   return `Done: ${outcome.resolved} resolved${decided}, ${outcome.deferred} for the author`;
