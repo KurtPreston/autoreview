@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { compose, readMarker } from "../src/markers.ts";
-import { FILE, fix, git, setup } from "./harness.ts";
+import { FILE, finding, fix, git, setup, verdict } from "./harness.ts";
 
 const CI_FAILURE = {
   name: "Checks / test",
@@ -12,6 +12,76 @@ const CI_FAILURE = {
   output: "AssertionError: expected 4, got 2",
   url: "https://ci.example/runs/1",
 };
+
+test("the handoff names the opening review comment and the active CI deferral", async () => {
+  const { store, run } = setup({
+    review: [{ summary: "One issue.", findings: [finding] }],
+    fix: [
+      () => ({ action: "defer", body: "Choose a limit." }),
+      () => ({
+        action: "defer",
+        body: "Check the build environment.",
+      }),
+    ],
+  });
+  store.nextId = 91;
+  store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+  const outcome = await run();
+  assert.equal(outcome.deferred, 2);
+  const ci = store.comments.find((comment) => readMarker(comment.body)?.kind === "ci-fix");
+  assert.ok(ci);
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? ""), {
+    role: "reviewer",
+    kind: "summary",
+    head: store.pr.headSha,
+    baseRef: store.pr.baseRef,
+    handoff: {
+      version: 1,
+      pr: store.pr.number,
+      items: [
+        { kind: "thread", commentId: 91 },
+        { kind: "ci", commentId: ci.id },
+      ],
+    },
+  });
+});
+
+test("an invalid CI comment ID fails the run instead of posting an unusable handoff", async () => {
+  const { store, run } = setup({
+    fix: [() => ({ action: "defer", body: "Check the build." })],
+  });
+  store.pr.labels = ["autofix"];
+  store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+  store.nextId = 0;
+  await assert.rejects(run(), /positive, safe integer forge ID/);
+  assert.equal(store.statuses?.[store.pr.headSha].state, "error");
+  assert.ok(!store.comments.some((comment) => readMarker(comment.body)?.kind === "summary"));
+});
+
+test("a thread push retires the starting head's CI deferral", async () => {
+  const { store, run } = setup({
+    review: [{ summary: "One issue.", findings: [finding] }],
+    fix: [fix("n * 3")],
+    verify: [verdict("resolved")],
+  });
+  store.pr.labels.push("needs-author");
+  store.comments.push({
+    id: 105,
+    author: "fixer",
+    body: compose("CI", "Check the build.", {
+      role: "fixer",
+      kind: "ci-fix",
+      head: store.pr.headSha,
+      deferred: true,
+    }),
+    createdAt: "",
+  });
+  const outcome = await run();
+  const summary = readMarker(store.comments.at(-1)?.body ?? "");
+  assert.equal(summary?.head, outcome.commits[0]);
+  assert.deepEqual(summary.handoff?.items, []);
+  assert.ok(!store.pr.labels.includes("needs-author"));
+});
 
 test("autofix notices failing CI checks, commits and pushes a fix, and posts a ci-fix comment", async () => {
   const tasks: string[] = [];

@@ -55,7 +55,8 @@ to trigger a real run after replying in each deferred thread, even without a pus
 
 ## Obstacles
 
-None so far.
+The GitHub review comment query used a deprecated 32-bit ID. Read the full database ID
+and reject unsafe or missing IDs rather than publishing a wrong comment reference.
 
 ## Found bugs
 

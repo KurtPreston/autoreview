@@ -1,6 +1,6 @@
-import type { PullRequest } from "./forge.ts";
+import { positiveId, type PullRequest } from "./forge.ts";
 import type { Outcome, Run } from "./loop.ts";
-import { compose, plainText, readMarker, type Marker } from "./markers.ts";
+import { compose, plainText, readMarker, type Handoff, type Marker } from "./markers.ts";
 import { openDecision, status } from "./status.ts";
 import { forAuthor, involved, voice } from "./threads.ts";
 
@@ -33,6 +33,8 @@ export async function checkpoint(run: Run, pr: PullRequest, outcome: Outcome): P
 
 /** Count where every thread ended, post the summary, and label what's left to the author. */
 export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Promise<void> {
+  const head = run.progress.head;
+  const handoff: Handoff = { version: 1, pr: positiveId(run.number), items: [] };
   const deferred: string[] = [];
   const decided: string[] = [];
   const waiting: string[] = [];
@@ -52,7 +54,7 @@ export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Pr
         decided.push(`- ${where}: ${decision.chose} Alternative: ${decision.alternative}`);
       }
     } else if (forAuthor(run, thread)) {
-      outcome.deferred++;
+      handoff.items.push({ kind: "thread", commentId: positiveId(thread.comments[0].id) });
       deferred.push(`- ${where}: ${first}`);
     } else if (state === "waiting" || (state === "verify" && !run.roles.review)) {
       // Answered, and left for whoever opened it to settle
@@ -61,15 +63,15 @@ export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
   }
 
-  // Include active CI-fix deferrals and decisions recorded for this head
+  // Deferrals expire on a push. A CI fix's decision belongs to the head it repaired.
   for (const comment of await run.reviewer.comments(run.number)) {
     const marker = readMarker(comment.body);
-    if (marker?.kind !== "ci-fix" || marker.head !== pr.headSha) {
+    if (marker?.kind !== "ci-fix" || marker.head !== (marker.deferred ? head : pr.headSha)) {
       continue;
     }
     if (marker.deferred) {
       const first = plainText(comment.body).split("\n")[0];
-      outcome.deferred++;
+      handoff.items.push({ kind: "ci", commentId: positiveId(comment.id) });
       deferred.push(`- CI checks: ${first}`);
     } else if (marker.decision) {
       outcome.decided++;
@@ -78,6 +80,7 @@ export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Pr
       );
     }
   }
+  outcome.deferred = handoff.items.length;
 
   // The summary's text: counts, what's left, what was decided, commits, and the cost
   const ofThem = outcome.decided > 0 ? ` (${outcome.decided} decided for you to review)` : "";
@@ -99,13 +102,13 @@ export async function summarise(run: Run, pr: PullRequest, outcome: Outcome): Pr
   sections.push(`Agent calls: ${calls.join(", ") || "none"}`);
 
   // Record the head reviewed, so the next run looks only at newer commits
-  const head = await run.checkout.head();
   const { forge, role } = voice(run);
   const marker: Marker = {
     role,
     kind: "summary",
-    head: run.push ? head : pr.headSha,
+    head,
     baseRef: pr.baseRef,
+    handoff,
   };
   await forge.comment(
     run.number,

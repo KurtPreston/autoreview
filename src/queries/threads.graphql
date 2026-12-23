@@ -16,7 +16,7 @@ query ($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
           diffSide
           comments(first: 100) {
             nodes {
-              databaseId
+              fullDatabaseId
               body
               createdAt
               author {

@@ -436,8 +436,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   run.round = undefined;
   run.nextRound = undefined;
 
-  // Notice and repair failing CI checks on the pull request's head
-  const ci = await fixCi(run, pr, outcome);
+  // Thread fixes may have superseded the checks on the starting head.
+  const beforeCi = { ...pr, headSha: run.progress.head };
+  const ci = await fixCi(run, beforeCi, outcome);
   if (ci.stopped) {
     return { ...outcome, stopped: ci.stopped };
   } else if (outcome.paused) {
@@ -449,7 +450,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     return { ...outcome, skipped: "nothing new to review, and no open threads" };
   }
 
-  await summarise(run, pr, outcome);
+  await summarise(run, beforeCi, outcome);
   return outcome;
 }
 

@@ -540,16 +540,6 @@ test("after uncontained checkout isolation, subsequent fixers are told about the
   const head = git(work, "rev-parse", "HEAD");
   store.pr.headSha = head;
   store.diff = git(work, "diff", "main..ferns");
-  store.failedChecks = {
-    [head]: [
-      {
-        name: "Checks / lint",
-        summary: "1 lint error",
-        output: "unused import",
-        url: "https://ci.example/runs/1",
-      },
-    ],
-  };
 
   const installTool = (dir: string) => {
     const binDir = join(dir, "node_modules", ".bin");
@@ -595,7 +585,10 @@ test("after uncontained checkout isolation, subsequent fixers are told about the
         assert.match(task, /fresh standalone checkout without gitignored workflow setup/);
         return { action: "reply", body: "Already covered by the pushed fix." };
       },
-      verify: async (_task, keys) => verdict("resolved")(keys),
+      verify: async (_task, keys) => {
+        store.failedChecks = { [await checkout.head()]: [{ name: "Checks / lint" }] };
+        return verdict("resolved")(keys);
+      },
     },
     usage: {},
     push: true,

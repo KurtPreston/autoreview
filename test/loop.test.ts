@@ -161,6 +161,9 @@ test("in blocking mode, findings for the author, or outside the diff, never reac
   assert.equal(calls.fix, 0);
   assert.equal(outcome.deferred, 1);
   assert.match(store.comments[0].body, /Outside the diff, for the author:[\s\S]*README\.md:1/);
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff?.items, [
+    { kind: "thread", commentId: store.threads[0].comments[0].id },
+  ]);
 });
 
 test("a rerun resumes: it verifies an answered thread and reviews nothing old", async () => {
@@ -396,6 +399,7 @@ test("a judgement call is resolved, flagged, listed for review and labelled", as
     /Decided for you, to review:\n\n- `a\.ts:2`: Clamp to MAX\. Alternative: Widen the accepted range\./,
   );
   assert.doesNotMatch(summary, /For you to decide/);
+  assert.deepEqual(readMarker(summary)?.handoff, { version: 1, pr: 7, items: [] });
   assert.ok(store.pr.labels.includes("author-review"));
   assert.ok(!store.pr.labels.includes("needs-author"));
 });

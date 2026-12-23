@@ -27,6 +27,11 @@ export class Progress {
     this.#log = options.log;
   }
 
+  /** The published head, excluding any local-only dry-run commits. */
+  get head(): string {
+    return this.#sha;
+  }
+
   /** Show the same step in the log and on the latest pushed commit. */
   async round(round: number, step: string, sha?: string): Promise<void> {
     const description = `Round ${round}: ${step}`;

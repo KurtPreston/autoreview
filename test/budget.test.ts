@@ -184,6 +184,7 @@ test("the cutoff verifies the current fix and checkpoints the rest even in the l
   assert.ok(!env.store.pr.labels.includes("needs-author"));
   const marker = readMarker(env.store.comments.at(-1)?.body ?? "");
   assert.equal(marker?.kind, "checkpoint");
+  assert.equal(marker.handoff, undefined);
   assert.equal(marker.reviewedHead, head);
 
   // Resume on the pushed head, without repeating the review or the first answer.
