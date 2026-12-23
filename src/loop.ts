@@ -393,7 +393,8 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
 
   // Deliberate in rounds, then check CI on the published head. If late thread activity arrives
-  // during CI repair, run one bounded follow-up pass and recheck CI if it pushes again.
+  // during CI repair, run one bounded follow-up pass within the remaining round allowance and
+  // recheck CI if it pushes again.
   let rounds = 0;
   let ciActed = false;
   let beforeCi = { ...pr, headSha: run.progress.head };
@@ -427,10 +428,11 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     if (!threads.some((t) => hasMove(run, status(t)))) {
       break;
     }
-    if (pass === 1) {
+    if (pass === 1 || roundResult.nextRound > run.config.maxRounds) {
       outcome.paused = "New thread activity arrived before summarising.";
       return checkpoint(run, pr, outcome);
     }
+    run.round = roundResult.nextRound;
   }
 
   // Idle runs still need the current verdict, unless a previous run stopped before summarising.
@@ -447,10 +449,11 @@ async function runRounds(
   run: Run,
   pr: PullRequest,
   outcome: Outcome,
-): Promise<{ rounds: number; stopped?: string }> {
+): Promise<{ rounds: number; nextRound: number; stopped?: string }> {
   const { number, config, checkout, roles } = run;
   let rounds = 0;
-  for (let round = run.round ?? 1; round <= config.maxRounds; round++) {
+  let nextRound = run.round ?? 1;
+  for (let round = nextRound; round <= config.maxRounds; round++) {
     const threads = await run.reviewer.threads(number);
     const waiting = threads.filter((t) => hasMove(run, status(t)));
     if (waiting.length === 0) {
@@ -466,7 +469,7 @@ async function runRounds(
     if (roles.fix) {
       const stopped = await fixRound(run, pr, { round, outcome });
       if (stopped) {
-        return { rounds, stopped };
+        return { rounds, nextRound, stopped };
       }
     }
     if (roles.review) {
@@ -474,15 +477,16 @@ async function runRounds(
       run.reviewedHead = await checkout.head();
     }
     if (outcome.paused) {
-      return { rounds };
+      return { rounds, nextRound };
     }
-    run.round = round + 1;
+    nextRound = round + 1;
+    run.round = nextRound;
     run.nextRound = undefined;
   }
 
   // Threads still open at the round cap go to the author before CI repair, so pausing at CI
   // doesn't carry a capped round over to new outside reviews.
-  if ((run.round ?? 1) > config.maxRounds) {
+  if (nextRound > config.maxRounds) {
     for (const thread of await run.reviewer.threads(number)) {
       if (hasMove(run, status(thread))) {
         await notice(
@@ -495,7 +499,7 @@ async function runRounds(
   }
   run.round = undefined;
   run.nextRound = undefined;
-  return { rounds };
+  return { rounds, nextRound };
 }
 
 /** One line on how a run ended, for its commit status. */

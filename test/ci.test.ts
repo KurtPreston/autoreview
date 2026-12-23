@@ -388,6 +388,113 @@ test("late thread activity that arrives again before summarising checkpoints ins
   assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff?.items, []);
 });
 
+test("late thread activity after reaching maxRounds checkpoints instead of starting another round", async () => {
+  const env = setup(
+    {
+      review: [
+        { summary: "One issue.", findings: [finding] },
+        { summary: "CI fix looks fine.", findings: [] },
+      ],
+      fix: [
+        fix("n * 4"),
+        (dir) => {
+          env.store.threads.push({
+            id: "outside",
+            key: "README.md:+1",
+            path: "README.md",
+            line: 1,
+            side: "new",
+            resolved: false,
+            comments: [{ id: 99, author: "kurt", body: "Mention the new factor.", createdAt: "" }],
+          });
+          return fix("n * 5")(dir);
+        },
+        reply,
+      ],
+      verify: [
+        (keys) => {
+          const fixedHead = git(env.origin, "rev-parse", "ferns");
+          env.store.failedChecks = { [fixedHead]: [CI_FAILURE] };
+          return verdict("resolved")(keys);
+        },
+        verdict("resolved"),
+      ],
+    },
+    { config: { maxRounds: 1 } },
+  );
+
+  // Round 1 uses the full maxRounds allowance; a late thread during CI repair must checkpoint.
+  const paused = await env.run();
+  const pushed = paused.commits.at(-1);
+  assert.ok(pushed);
+  assert.match(paused.paused ?? "", /New thread activity/);
+  assert.deepEqual(env.calls, { review: 1, fix: 2, verify: 1 });
+  assert.equal(env.store.statuses?.[pushed].state, "pending");
+  const checkpoint = readMarker(env.store.comments.at(-1)?.body ?? "");
+  assert.equal(checkpoint?.kind, "checkpoint");
+  assert.equal(checkpoint?.round, undefined);
+  assert.equal(env.store.threads[1].comments.length, 1);
+
+  // Resuming handles the late thread in a fresh round without deferring it at the old cap.
+  env.store.pr.headSha = pushed;
+  env.store.failedChecks = {};
+  const done = await env.run();
+  assert.equal(done.paused, undefined);
+  assert.equal(done.resolved, 1);
+  assert.equal(done.deferred, 0);
+  assert.deepEqual(env.calls, { review: 2, fix: 3, verify: 2 });
+  assert.equal(env.store.statuses?.[pushed].state, "success");
+  assert.equal(readMarker(env.store.threads[1].comments.at(-1)?.body ?? "")?.value, "resolved");
+});
+
+test("a post-CI follow-up pass preserves the round number and severity thresholds", async () => {
+  const env = setup(
+    {
+      review: [{ summary: "One issue.", findings: [finding] }],
+      fix: [
+        fix("n * 4"),
+        (dir) => {
+          env.store.threads.push({
+            id: "outside",
+            key: "README.md:+1",
+            path: "README.md",
+            line: 1,
+            side: "new",
+            resolved: false,
+            comments: [{ id: 99, author: "kurt", body: "Clamp the factor.", createdAt: "" }],
+          });
+          return fix("n * 5")(dir);
+        },
+        fix("n * 6"),
+      ],
+      verify: [
+        (keys) => {
+          const fixedHead = git(env.origin, "rev-parse", "ferns");
+          env.store.failedChecks = { [fixedHead]: [CI_FAILURE] };
+          return verdict("resolved")(keys);
+        },
+        (keys) => ({
+          ...verdict("resolved")(keys),
+          findings: [{ ...finding, severity: "minor", body: "Minor follow-up style note." }],
+        }),
+      ],
+    },
+    { config: { maxRounds: 2 } },
+  );
+
+  // Round 1 runs before CI, so the follow-up pass runs as round 2 and demotes new minors.
+  const outcome = await env.run();
+  assert.equal(outcome.paused, undefined);
+  assert.deepEqual(env.calls, { review: 1, fix: 3, verify: 2 });
+  assert.equal(env.store.threads.length, 2);
+  assert.equal(outcome.resolved, 1);
+  assert.equal(outcome.deferred, 0);
+  const summary = env.store.comments.at(-1)?.body ?? "";
+  assert.equal(readMarker(summary)?.kind, "summary");
+  assert.match(summary, /Nonblocking review notes:/);
+  assert.match(summary, /Minor follow-up style note\./);
+});
+
 test("autofix notices failing CI checks, commits and pushes a fix, and posts a ci-fix comment", async () => {
   const tasks: string[] = [];
   const env = setup(
