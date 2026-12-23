@@ -1,6 +1,6 @@
 /** Helpers for reading and posting in threads, shared by the deliberation's steps. */
 import type { Run } from "./loop.ts";
-import type { Forge, Thread } from "./forge.ts";
+import type { Comment, Forge, Thread } from "./forge.ts";
 import { compose, plainText, readMarker, type Marker, type Role } from "./markers.ts";
 import { deferredNow, isHuman, opener, status } from "./status.ts";
 import type { Decision } from "./schemas.ts";
@@ -92,6 +92,12 @@ export function describe(thread: Thread): string {
       return `**${who}:**\n\n${plainText(comment.body)}`;
     })
     .join("\n\n");
+}
+
+/** Whether a thread's latest comment is still the same one an agent answered. */
+export function sameLatest(thread: Thread, previous?: Comment): boolean {
+  const latest = thread.comments.at(-1);
+  return latest?.id === previous?.id && latest?.body === previous?.body;
 }
 
 /** Throw away anything a read-only agent changed. */

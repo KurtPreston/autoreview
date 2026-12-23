@@ -1,4 +1,5 @@
 /** The reviewer's passes: rechecking deferrals against new commits, and reviewing them. */
+import { collectDecisions } from "./decisions.ts";
 import type { Comment, NewComment, PullRequest, Thread } from "./forge.ts";
 import { changedFiles, diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
@@ -6,7 +7,7 @@ import { compose, readMarker, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
 import type { Finding } from "./schemas.ts";
 import { opener, status } from "./status.ts";
-import { closedEarly, describe, DIFF_LIMIT, forAuthor, tidy } from "./threads.ts";
+import { closedEarly, describe, DIFF_LIMIT, forAuthor, sameLatest, tidy } from "./threads.ts";
 
 const MAX_FINDINGS = 10;
 
@@ -105,7 +106,7 @@ export async function recheck(
   pr: PullRequest,
   { last, diff, threads: initial }: { last: string; diff: string; threads?: Thread[] },
 ): Promise<void> {
-  const threads = initial ?? (await run.reviewer.threads(run.number));
+  const threads = initial ?? (await collectDecisions(run, pr)).threads;
   const closed = threads.filter((t) => closedEarly(run, t) && !reopening(t, pr.headSha));
 
   // A reopening cut short after its reason was posted, with no commits since, only needs the
@@ -139,26 +140,35 @@ export async function recheck(
   );
   await tidy(run);
 
+  // Reconcile before posting verdicts or reopening in case an author decision arrived during recheck
+  const latest = (await collectDecisions(run, pr)).threads;
+
   // Resolve what's settled; anything else stays with the author, unremarked unless reopened
   for (const { key, verdict, body } of verification.threads) {
     const thread = deferred.find((t) => t.key === key);
-    if (!thread) {
+    const current = thread && latest.find((t) => t.id === thread.id);
+    if (!thread || !current || !sameLatest(current, thread.comments.at(-1))) {
+      continue;
+    }
+    const stillClosed = closed.includes(thread) && closedEarly(run, current);
+    const stillWaiting = !closed.includes(thread) && forAuthor(run, current);
+    if (!stillClosed && !stillWaiting) {
       continue;
     }
     if (verdict !== "resolved") {
-      if (closed.includes(thread)) {
-        await reopen(run, thread, { reason: body, head: pr.headSha });
+      if (stillClosed) {
+        await reopen(run, current, { reason: body, head: pr.headSha });
       }
       continue;
     }
     const marker: Marker = { role: "reviewer", kind: "verdict", value: "resolved" };
     await run.reviewer.reply(
       run.number,
-      thread,
+      current,
       compose(`**Autoreview reviewer** · ${run.config.reviewer.model} · resolved`, body, marker),
     );
-    if (!thread.resolved && opener(thread) !== "person") {
-      await run.reviewer.resolve(thread);
+    if (!current.resolved && opener(current) !== "person") {
+      await run.reviewer.resolve(current);
     }
   }
 }

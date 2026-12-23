@@ -8,7 +8,17 @@ import { describe, status } from "../src/loop.ts";
 import type { Store } from "../src/memory.ts";
 import type { Answer } from "../src/schemas.ts";
 import { openDecision } from "../src/status.ts";
-import { authorCommits, finding, fix, key, reply, seedFinding, setup, verdict } from "./harness.ts";
+import {
+  authorCommits,
+  finding,
+  fix,
+  git,
+  key,
+  reply,
+  seedFinding,
+  setup,
+  verdict,
+} from "./harness.ts";
 
 /** A thread on a.ts line 2 that someone other than autoreview opened. */
 function seedThread(store: Store, comments: Omit<Comment, "id" | "createdAt">[]): void {
@@ -589,4 +599,86 @@ test("an author reply arriving during review is reconciled before fixing", async
   assert.equal(between.store.threads[0].resolved, true);
   assert.equal(between.store.threads[1].resolved, true);
   assert.equal(between.store.threads[1].comments.at(-1)?.body, "Works as intended.");
+});
+
+test("an author rejection during an active fixer, verifier or recheck call discards stale output", async () => {
+  // Rejection during an active fix discards unpublished edits without pushing or displacing it
+  const duringFix = setup(
+    {
+      review: [{ summary: "One issue.", findings: [finding] }],
+      fix: [fix("Math.min(n * 2, MAX)")],
+    },
+    { seed: (store) => (store.pr.labels = ["autoreview", "autofix"]) },
+  );
+  const runFix = duringFix.agents.fix;
+  duringFix.agents.fix = async (task, deny) => {
+    const answer = await runFix(task, deny);
+    duringFix.store.threads[0].comments.push({
+      id: 99,
+      author: "kurt",
+      body: "Works as intended.",
+      createdAt: "2026-01-01T00:00:01Z",
+    });
+    return answer;
+  };
+  const fixOutcome = await duringFix.run();
+  assert.deepEqual([duringFix.calls.fix, duringFix.calls.verify], [1, 0]);
+  assert.deepEqual(fixOutcome.commits, []);
+  assert.equal(git(duringFix.work, "status", "--porcelain"), "");
+  assert.match(git(duringFix.work, "show", "HEAD:a.ts"), /return n \* 2;/);
+  assert.equal(duringFix.store.threads[0].resolved, true);
+  assert.equal(duringFix.store.threads[0].comments.at(-1)?.body, "Works as intended.");
+
+  // Rejection during an active verify skips the stale follow-up verdict and avoids another round
+  const duringVerify = setup({
+    review: [{ summary: "One issue.", findings: [finding] }],
+    fix: [reply],
+    verify: [verdict("follow-up")],
+  });
+  const runVerify = duringVerify.agents.verify;
+  duringVerify.agents.verify = async (task, keys) => {
+    const verification = await runVerify(task, keys);
+    duringVerify.store.threads[0].comments.push({
+      id: 99,
+      author: "kurt",
+      body: "Works as intended.",
+      createdAt: "2026-01-01T00:00:02Z",
+    });
+    return verification;
+  };
+  await duringVerify.run();
+  assert.deepEqual([duringVerify.calls.fix, duringVerify.calls.verify], [1, 1]);
+  assert.equal(duringVerify.store.threads[0].resolved, true);
+  assert.equal(duringVerify.store.threads[0].comments.at(-1)?.body, "Works as intended.");
+
+  // Rejection during an active recheck prevents reopening an early-closed finding
+  const duringRecheck = setup(
+    {
+      review: [
+        { summary: "One issue.", findings: [finding] },
+        { summary: "Fine.", findings: [] },
+      ],
+      verify: [verdict("follow-up")],
+    },
+    { seed: (store) => (store.pr.labels = ["autoreview"]) },
+  );
+  await duringRecheck.run();
+  duringRecheck.store.threads[0].resolved = true;
+  duringRecheck.store.threads[0].resolvedBy = "outside-bot";
+  authorCommits(duringRecheck, "n * 3");
+  const runRecheck = duringRecheck.agents.verify;
+  duringRecheck.agents.verify = async (task, keys) => {
+    const verification = await runRecheck(task, keys);
+    duringRecheck.store.threads[0].comments.push({
+      id: 99,
+      author: "kurt",
+      body: "Works as intended.",
+      createdAt: "2026-01-01T00:00:03Z",
+    });
+    return verification;
+  };
+  await duringRecheck.run();
+  assert.equal(duringRecheck.calls.verify, 1);
+  assert.equal(duringRecheck.store.threads[0].resolved, true);
+  assert.equal(duringRecheck.store.threads[0].comments.at(-1)?.body, "Works as intended.");
 });

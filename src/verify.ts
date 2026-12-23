@@ -1,4 +1,5 @@
 /** The reviewer's judgement of the fixer's answers. */
+import { collectDecisions } from "./decisions.ts";
 import type { PullRequest, Thread } from "./forge.ts";
 import { diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
@@ -6,7 +7,7 @@ import { compose, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
 import { holdNextRound, postFindings } from "./review.ts";
 import { opener, status } from "./status.ts";
-import { decisionText, describe, DIFF_LIMIT, finalNote, tidy } from "./threads.ts";
+import { decisionText, describe, DIFF_LIMIT, finalNote, sameLatest, tidy } from "./threads.ts";
 
 /** The reviewer judges every answered thread at once, and checks this round's changes. */
 export async function verifyRound(
@@ -19,7 +20,7 @@ export async function verifyRound(
     threads,
   }: { round: number; start: string; partial?: boolean; threads?: Thread[] },
 ): Promise<void> {
-  const existing = threads ?? (await run.reviewer.threads(run.number));
+  const existing = threads ?? (await collectDecisions(run, pr)).threads;
   const waiting = existing.filter((t) => status(t) === "verify");
   if (waiting.length === 0) {
     return;
@@ -47,11 +48,20 @@ export async function verifyRound(
   );
   await tidy(run);
 
+  // Reconcile before posting verdicts in case an author decision arrived during verification
+  const latest = (await collectDecisions(run, pr)).threads;
+
   // Post each verdict, resolving what's settled; a follow-up with a decision is a ruling
   let createdNextRound = false;
   for (const { key, verdict, body, decision } of verification.threads) {
     const thread = waiting.find((t) => t.key === key);
-    if (!thread) {
+    const current = thread && latest.find((t) => t.id === thread.id);
+    if (
+      !thread ||
+      !current ||
+      status(current) !== "verify" ||
+      !sameLatest(current, thread.comments.at(-1))
+    ) {
       continue;
     }
     const value = verdict === "follow-up" && decision ? "ruling" : verdict;
@@ -69,10 +79,10 @@ export async function verifyRound(
     }
     const label = value === "defer" ? "for the author" : value;
     const header = `**Autoreview reviewer** · ${run.config.reviewer.model} · ${label}${decision && value === "resolved" ? " · decision" : ""}`;
-    await run.reviewer.reply(run.number, thread, compose(header, text, marker));
+    await run.reviewer.reply(run.number, current, compose(header, text, marker));
     // A person who opened a thread resolves it themselves
-    if (verdict === "resolved" && opener(thread) !== "person") {
-      await run.reviewer.resolve(thread);
+    if (verdict === "resolved" && opener(current) !== "person") {
+      await run.reviewer.resolve(current);
     }
   }
 

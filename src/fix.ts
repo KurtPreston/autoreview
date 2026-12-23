@@ -11,7 +11,7 @@ import { compose, type Marker } from "./markers.ts";
 import { common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
 import type { Answer } from "./schemas.ts";
 import { latestPerson, status } from "./status.ts";
-import { decisionText, describe, exchanges, notice, ruled } from "./threads.ts";
+import { decisionText, describe, exchanges, notice, ruled, sameLatest } from "./threads.ts";
 
 /** Publish each answer before starting the next thread. */
 export async function fixRound(
@@ -108,11 +108,21 @@ export async function fixRound(
         throw new Error(`checkout still dirty after ${position} timed out`, { cause: error });
       }
       const minutes = run.config.agentTimeoutMinutes;
-      await notice(
-        run,
-        thread,
-        `The fixer timed out after ${minutes} ${minutes === 1 ? "minute" : "minutes"}. I discarded its unfinished changes and left this thread for you. Reply here to ask the fixer to try again.`,
-      );
+      const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
+      if (current && status(current) === "fix" && sameLatest(current, latest)) {
+        await notice(
+          run,
+          current,
+          `The fixer timed out after ${minutes} ${minutes === 1 ? "minute" : "minutes"}. I discarded its unfinished changes and left this thread for you. Reply here to ask the fixer to try again.`,
+        );
+      }
+      continue;
+    }
+
+    // Reconcile before publishing in case the author settled or updated this thread mid-fix
+    const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
+    if (!current || status(current) !== "fix" || !sameLatest(current, latest)) {
+      await run.checkout.discard();
       continue;
     }
 
@@ -121,12 +131,12 @@ export async function fixRound(
     if ("stopped" in result) {
       return result.stopped;
     } else if ("rejected" in result) {
-      await notice(run, thread, result.rejected);
+      await notice(run, current, result.rejected);
       continue;
     } else if (run.push && result.commit) {
       await run.progress.round(round, `pushed fix for ${position}`, result.commit);
     }
-    await answerThread(run, { thread, ...result });
+    await answerThread(run, { thread: current, ...result });
   }
   return undefined;
 }
