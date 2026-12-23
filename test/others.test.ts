@@ -389,3 +389,125 @@ test("a finding on a line someone else commented on is still posted inline", asy
   assert.ok(markers.some((marker) => marker?.kind === "finding"));
   assert.doesNotMatch(store.comments[0]?.body ?? "", /Outside the diff/);
 });
+
+test("an author reply arriving during review is reconciled before fixing", async () => {
+  const deferred = compose("x", "Your call.", { role: "fixer", kind: "answer", deferred: true });
+  const fixTasks: string[] = [];
+  const verifyTasks: string[] = [];
+  const newFinding = { ...finding, line: 1, body: "Rename grow." };
+  const closed = setup(
+    {
+      review: [{ summary: "One new issue.", findings: [newFinding] }],
+      fix: [
+        (_, task) => {
+          fixTasks.push(task);
+          return reply();
+        },
+      ],
+      verify: [
+        (keys, task) => {
+          verifyTasks.push(task);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    {
+      seed(store) {
+        store.pr.labels = ["autoreview", "autofix", "needs-author"];
+        seedFinding(store);
+        store.threads[0].comments.push({
+          id: 3,
+          author: "fixer-bot",
+          body: deferred,
+          createdAt: "",
+        });
+      },
+    },
+  );
+  const reviewClosed = closed.agents.review;
+  closed.agents.review = async (task) => {
+    closed.store.threads[0].comments.push({
+      id: 4,
+      author: "kurt",
+      body: "Works as intended.",
+      createdAt: "2026-01-01T00:00:01Z",
+    });
+    return reviewClosed(task);
+  };
+  await closed.run();
+  assert.deepEqual([closed.calls.fix, closed.calls.verify], [1, 1]);
+  assert.equal(closed.store.threads[0].resolved, true);
+  assert.equal(closed.store.threads[0].comments.at(-1)?.body, "Works as intended.");
+  assert.equal(closed.store.threads[1].resolved, true);
+  assert.ok(!closed.store.pr.labels.includes("needs-author"));
+  assert.match(fixTasks[0], /## Human decisions[\s\S]*Works as intended\./);
+  assert.match(verifyTasks[0], /## Human decisions[\s\S]*Works as intended\./);
+
+  // A non-shortcut author reply arriving during review reaches the fixer and verifier as guidance
+  const guidedFixTasks: string[] = [];
+  const guidedVerifyTasks: string[] = [];
+  const guided = setup(
+    {
+      review: [{ summary: "Looks fine.", findings: [] }],
+      fix: [
+        (_, task) => {
+          guidedFixTasks.push(task);
+          return reply();
+        },
+      ],
+      verify: [
+        (keys, task) => {
+          guidedVerifyTasks.push(task);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    {
+      seed(store) {
+        seedFinding(store);
+        store.threads[0].comments.push({
+          id: 3,
+          author: "fixer-bot",
+          body: deferred,
+          createdAt: "",
+        });
+      },
+    },
+  );
+  const reviewGuided = guided.agents.review;
+  guided.agents.review = async (task) => {
+    guided.store.threads[0].comments.push({
+      id: 4,
+      author: "kurt",
+      body: "Keep doubling as is; just document the limit.",
+      createdAt: "2026-01-01T00:00:02Z",
+    });
+    return reviewGuided(task);
+  };
+  await guided.run();
+  assert.deepEqual([guided.calls.fix, guided.calls.verify], [1, 1]);
+  assert.match(guidedFixTasks[0], /## Human decisions[\s\S]*Keep doubling as is; just document/);
+  assert.match(guidedVerifyTasks[0], /## Human decisions[\s\S]*Keep doubling as is; just document/);
+
+  // An author reply arriving while fixing an earlier thread resolves the later thread before fixing
+  const between = setup({
+    review: [{ summary: "Two issues.", findings: [newFinding, finding] }],
+    fix: [reply],
+    verify: [verdict("resolved")],
+  });
+  const fixBetween = between.agents.fix;
+  between.agents.fix = async (task) => {
+    between.store.threads[1].comments.push({
+      id: 99,
+      author: "kurt",
+      body: "Works as intended.",
+      createdAt: "2026-01-01T00:00:03Z",
+    });
+    return fixBetween(task);
+  };
+  await between.run();
+  assert.deepEqual([between.calls.fix, between.calls.verify], [1, 1]);
+  assert.equal(between.store.threads[0].resolved, true);
+  assert.equal(between.store.threads[1].resolved, true);
+  assert.equal(between.store.threads[1].comments.at(-1)?.body, "Works as intended.");
+});

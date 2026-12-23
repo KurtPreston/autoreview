@@ -26,11 +26,12 @@ function humanDecision(comment: Comment, accounts: Set<string>): boolean {
 export async function collectDecisions(
   run: Run,
   pr: PullRequest,
-  comments: Comment[],
-): Promise<boolean> {
+  prefetched: { comments?: Comment[]; threads?: Thread[] } = {},
+): Promise<{ settled: boolean; threads: Thread[] }> {
   const accounts = new Set(
     [pr.author, ...(run.decisionMakers ?? [])].map((login) => login.toLowerCase()),
   );
+  const comments = prefetched.comments ?? (await run.reviewer.comments(run.number));
   const reviews = await run.reviewer.reviews(run.number);
   const decisions = [...comments, ...reviews]
     .filter((c) => humanDecision(c, accounts))
@@ -40,7 +41,7 @@ export async function collectDecisions(
       body: c.body,
       createdAt: c.createdAt,
     }));
-  const threads = await run.reviewer.threads(run.number);
+  const threads = prefetched.threads ?? (await run.reviewer.threads(run.number));
   let changed = false;
   for (const thread of threads) {
     const first = thread.comments[0];
@@ -65,6 +66,7 @@ export async function collectDecisions(
     run.accepted.add(thread.id);
     if (!thread.resolved) {
       await run.reviewer.resolve(thread);
+      thread.resolved = true;
       changed = true;
     }
   }
@@ -72,7 +74,7 @@ export async function collectDecisions(
   run.authorComments = decisions.length ? JSON.stringify(decisions) : "";
   // An author can also resolve a thread on the same head without a new run.
   // Refresh a stale label once, without posting on every idle rerun.
-  return (
+  const settled =
     changed ||
     (run.accepted.size > 0 &&
       pr.labels.includes(run.config.deferLabel) &&
@@ -80,8 +82,8 @@ export async function collectDecisions(
       !comments.some((comment) => {
         const marker = readMarker(comment.body);
         return marker?.kind === "ci-fix" && marker.head === pr.headSha && marker.deferred;
-      }))
-  );
+      }));
+  return { settled, threads };
 }
 
 function authorClosed(thread: Thread, accounts: Set<string>): boolean {

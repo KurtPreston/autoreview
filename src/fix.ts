@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { AgentTimeoutError } from "./agent.ts";
 import { CONFIG_FILE, type FolderConfig } from "./config.ts";
+import { collectDecisions } from "./decisions.ts";
 import type { Comment, PullRequest, Thread } from "./forge.ts";
 import { commentFingerprint, type FixedComment, PushRejected } from "./git.ts";
 import type { Outcome, Run } from "./loop.ts";
@@ -16,9 +17,11 @@ import { decisionText, describe, exchanges, notice, ruled } from "./threads.ts";
 export async function fixRound(
   run: Run,
   pr: PullRequest,
-  { round, outcome }: { round: number; outcome: Outcome },
+  { round, outcome, threads: initial }: { round: number; outcome: Outcome; threads?: Thread[] },
 ): Promise<string | undefined> {
-  let threads = (await run.reviewer.threads(run.number)).filter((t) => status(t) === "fix");
+  let threads = (initial ?? (await collectDecisions(run, pr)).threads).filter(
+    (t) => status(t) === "fix",
+  );
   if (round === 1 && threads.length > 0) {
     const recovery = await recoverMissingReply(run, pr, threads);
     if (recovery.stopped) {
@@ -35,7 +38,14 @@ export async function fixRound(
     });
   }
   let deny: string[] | undefined;
-  for (const [index, thread] of threads.entries()) {
+  for (const [index, candidate] of threads.entries()) {
+    const thread =
+      index === 0
+        ? candidate
+        : (await collectDecisions(run, pr)).threads.find((t) => t.id === candidate.id);
+    if (!thread || status(thread) !== "fix") {
+      continue;
+    }
     const latest = thread.comments.at(-1);
 
     // A thread that keeps going back and forth goes to the author, unless the reviewer ruled
@@ -187,7 +197,7 @@ async function recoverMissingReply(
       stopped: `${pr.headRef} moved during the run; review the new head`,
     };
   }
-  const fresh = await run.reviewer.threads(run.number);
+  const fresh = (await collectDecisions(run, pr)).threads;
   const current = fresh.find((thread) => thread.id === candidate.id);
   if (current && status(current) === "fix" && matchesFixed(current, fixed)) {
     await answerThread(run, {

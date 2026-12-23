@@ -103,9 +103,9 @@ export async function newChanges(
 export async function recheck(
   run: Run,
   pr: PullRequest,
-  { last, diff }: { last: string; diff: string },
+  { last, diff, threads: initial }: { last: string; diff: string; threads?: Thread[] },
 ): Promise<void> {
-  const threads = await run.reviewer.threads(run.number);
+  const threads = initial ?? (await run.reviewer.threads(run.number));
   const closed = threads.filter((t) => closedEarly(run, t) && !reopening(t, pr.headSha));
 
   // A reopening cut short after its reason was posted, with no commits since, only needs the

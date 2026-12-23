@@ -1,5 +1,5 @@
 /** The reviewer's judgement of the fixer's answers. */
-import type { PullRequest } from "./forge.ts";
+import type { PullRequest, Thread } from "./forge.ts";
 import { diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
 import { compose, type Marker } from "./markers.ts";
@@ -12,9 +12,14 @@ import { decisionText, describe, DIFF_LIMIT, finalNote, tidy } from "./threads.t
 export async function verifyRound(
   run: Run,
   pr: PullRequest,
-  { round, start, partial = false }: { round: number; start: string; partial?: boolean },
+  {
+    round,
+    start,
+    partial = false,
+    threads,
+  }: { round: number; start: string; partial?: boolean; threads?: Thread[] },
 ): Promise<void> {
-  const existing = await run.reviewer.threads(run.number);
+  const existing = threads ?? (await run.reviewer.threads(run.number));
   const waiting = existing.filter((t) => status(t) === "verify");
   if (waiting.length === 0) {
     return;

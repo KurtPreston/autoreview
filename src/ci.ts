@@ -1,4 +1,5 @@
 /** Fixing failing CI checks on the pull request's head commit. */
+import { collectDecisions } from "./decisions.ts";
 import type { FailedCheck, PullRequest } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
 import {
@@ -76,6 +77,7 @@ export async function fixCi(run: Run, pr: PullRequest, outcome: Outcome): Promis
   }
 
   // Ask the fixer to diagnose and repair the failing checks
+  await collectDecisions(run, pr, { comments });
   const count = `${failed.length} failing CI check${failed.length === 1 ? "" : "s"}`;
   run.log(`fixing ${count}: ${failed.map((check) => check.name).join(", ")}`);
   await run.progress.working(`Fixing ${count}`);
