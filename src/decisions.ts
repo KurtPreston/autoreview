@@ -2,6 +2,7 @@
 import type { Comment, PullRequest, Thread } from "./forge.ts";
 import type { Run } from "./loop.ts";
 import { plainText, readMarker } from "./markers.ts";
+import { isHuman } from "./status.ts";
 import { forAuthor } from "./threads.ts";
 
 export function decisionMakers(value?: string): string[] {
@@ -17,13 +18,7 @@ export function decisionMakers(value?: string): string[] {
 
 function humanDecision(comment: Comment, accounts: Set<string>): boolean {
   return (
-    !comment.bot &&
-    comment.author.toLowerCase() !== "ghost" &&
-    !comment.author.toLowerCase().endsWith("[bot]") &&
-    accounts.has(comment.author.toLowerCase()) &&
-    comment.body.trim() !== "" &&
-    !readMarker(comment.body) &&
-    !/^\s*(?:#{1,6}\s+)?🤖/u.test(comment.body)
+    isHuman(comment) && accounts.has(comment.author.toLowerCase()) && comment.body.trim() !== ""
   );
 }
 

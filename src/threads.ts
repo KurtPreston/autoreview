@@ -2,7 +2,7 @@
 import type { Run } from "./loop.ts";
 import type { Forge, Thread } from "./forge.ts";
 import { compose, plainText, readMarker, type Marker, type Role } from "./markers.ts";
-import { deferredNow, opener, status } from "./status.ts";
+import { deferredNow, isHuman, opener, status } from "./status.ts";
 import type { Decision } from "./schemas.ts";
 
 /** How much diff an agent's task carries before it is cut. */
@@ -88,7 +88,7 @@ export function describe(thread: Thread): string {
       const marker = readMarker(comment.body);
       const who = marker
         ? `${marker.role === "reviewer" ? "Reviewer" : "Fixer"} (${marker.kind}${marker.value ? `, ${marker.value}` : ""})`
-        : `${comment.author} (${comment.bot ? "a bot" : "a person"})`;
+        : `${comment.author} (${isHuman(comment) ? "a person" : "a bot"})`;
       return `**${who}:**\n\n${plainText(comment.body)}`;
     })
     .join("\n\n");

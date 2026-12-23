@@ -61,10 +61,14 @@ export function readMarker(body: string): Marker | undefined {
 }
 
 /**
- * A comment's text without its header line and marker, for agents to read. Earlier versions
- * opened comments with a 🤖 notice line above the header, so every leading 🤖 line is skipped.
+ * An autoreview comment's text without its header line and marker, for agents to read. Earlier
+ * versions opened comments with a 🤖 notice line above the header, so every leading 🤖 line is
+ * skipped; non-autoreview comments are returned untouched.
  */
 export function plainText(body: string): string {
+  if (!readMarker(body)) {
+    return body.trim();
+  }
   return body
     .replace(PATTERN, "")
     .replace(/^(🤖 [^\n]*\n+)+/, "")

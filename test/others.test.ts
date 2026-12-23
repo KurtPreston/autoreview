@@ -4,9 +4,10 @@ import { test } from "node:test";
 import { decisionMakers } from "../src/decisions.ts";
 import type { Comment } from "../src/forge.ts";
 import { compose, readMarker } from "../src/markers.ts";
-import { status } from "../src/loop.ts";
+import { describe, status } from "../src/loop.ts";
 import type { Store } from "../src/memory.ts";
 import type { Answer } from "../src/schemas.ts";
+import { openDecision } from "../src/status.ts";
 import { authorCommits, finding, fix, key, reply, seedFinding, setup, verdict } from "./harness.ts";
 
 /** A thread on a.ts line 2 that someone other than autoreview opened. */
@@ -266,6 +267,77 @@ test("an outsider or automated comment cannot dismiss a finding", async () => {
     assert.equal((await env.run()).deferred, 1);
     assert.equal(env.store.threads[0].resolved, false);
   }
+});
+
+test("a shared-login automated thread post stays a bot in descriptions, mentions, resolution and decisions", async () => {
+  const automated = { author: "kurt", body: "🤖 External fixer\n\nWorks as intended." };
+  const decision = { chose: "Clamp to MAX.", alternative: "Throw on overflow." };
+  const fixTasks: string[] = [];
+
+  // In a finding thread, the automated post is described as a bot with its 🤖 header intact,
+  // excluded from human decisions, and not @-mentioned on deferral
+  const replyEnv = setup(
+    {
+      fix: [
+        (_, task) => {
+          fixTasks.push(task);
+          return { action: "defer", body: "Needs human input." };
+        },
+      ],
+    },
+    {
+      seed(store) {
+        seedFinding(store);
+        store.threads[0].comments.push({ id: 3, createdAt: "", ...automated });
+      },
+    },
+  );
+  await replyEnv.run();
+  assert.match(fixTasks[0], /\*\*kurt \(a bot\):\*\*\n\n🤖 External fixer\n\nWorks as intended\./);
+  assert.match(fixTasks[0], /## Human decisions[\s\S]*\(none\)/);
+  assert.doesNotMatch(replyEnv.store.threads[0].comments.at(-1)?.body ?? "", /@kurt/);
+
+  // A thread opened by a shared-login automated post is resolved like a bot's thread
+  const openerEnv = setup(
+    { fix: [fix("Math.min(n * 2, MAX)")], verify: [verdict("resolved")] },
+    seeded(["autoreview", "autofix"], [automated]),
+  );
+  const openerOutcome = await openerEnv.run();
+  assert.equal(openerOutcome.resolved, 1);
+  assert.equal(openerEnv.store.threads[0].resolved, true);
+
+  // Automated replies after a decision don't mark it reviewed; a human reply does
+  const resolved = {
+    id: "2",
+    key,
+    path: "a.ts",
+    line: 2,
+    side: "new" as const,
+    resolved: true,
+    comments: [
+      {
+        id: 1,
+        author: "reviewer-bot",
+        body: compose("x", "Overflow.", { role: "reviewer", kind: "finding" }),
+        createdAt: "",
+      },
+      {
+        id: 2,
+        author: "fixer-bot",
+        body: compose("x", "Clamped.", { role: "fixer", kind: "answer", decision }),
+        createdAt: "",
+      },
+      { id: 3, createdAt: "", ...automated },
+      { id: 4, author: "lint-bot[bot]", bot: true, body: "Checked.", createdAt: "" },
+    ],
+  };
+  assert.deepEqual(openDecision(resolved), decision);
+  assert.match(
+    describe(resolved),
+    /\*\*kurt \(a bot\):\*\*\n\n🤖 External fixer\n\nWorks as intended\./,
+  );
+  resolved.comments.push({ id: 5, author: "kurt", body: "Looks good.", createdAt: "" });
+  assert.equal(openDecision(resolved), undefined);
 });
 
 test("with only autoreview, a person's reply makes our finding the author's", async () => {
