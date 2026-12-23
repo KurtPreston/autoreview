@@ -2,7 +2,7 @@ import { posix } from "node:path";
 import type { Usage } from "./agent.ts";
 import type { Config } from "./config.ts";
 import { contextFor, type Convention } from "./context.ts";
-import type { Forge, PullRequest } from "./forge.ts";
+import type { Forge, PullRequest, Thread } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
 import { instructionsFor, type Instruction } from "./instructions.ts";
 import { fixCi } from "./ci.ts";
@@ -392,36 +392,42 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
   }
 
-  // Deliberate in rounds while a role has a move to make
-  const first = await runRounds(run, pr, outcome);
-  if (first.stopped) {
-    return { ...outcome, stopped: first.stopped };
-  } else if (outcome.paused) {
-    return checkpoint(run, pr, outcome);
-  }
-  let rounds = first.rounds;
-
-  // Thread fixes may have superseded the checks on the starting head.
-  const beforeCi = { ...pr, headSha: run.progress.head };
-  const ci = await fixCi(run, beforeCi, outcome);
-  if (ci.stopped) {
-    return { ...outcome, stopped: ci.stopped };
-  } else if (outcome.paused) {
-    return checkpoint(run, pr, outcome);
-  }
-
-  // Re-check threads before summarising so replies arriving during CI repair are not dropped.
-  let threads = await run.reviewer.threads(number);
-  if (threads.some((t) => hasMove(run, status(t)))) {
-    const followUp = await runRounds(run, pr, outcome);
-    if (followUp.stopped) {
-      return { ...outcome, stopped: followUp.stopped };
+  // Deliberate in rounds, then check CI on the published head. If late thread activity arrives
+  // during CI repair, run one bounded follow-up pass and recheck CI if it pushes again.
+  let rounds = 0;
+  let ciActed = false;
+  let beforeCi = { ...pr, headSha: run.progress.head };
+  let threads: Thread[] = [];
+  for (let pass = 0; pass < 2; pass++) {
+    const headBeforeRounds = run.progress.head;
+    const roundResult = await runRounds(run, pr, outcome);
+    if (roundResult.stopped) {
+      return { ...outcome, stopped: roundResult.stopped };
     } else if (outcome.paused) {
       return checkpoint(run, pr, outcome);
     }
-    rounds += followUp.rounds;
+    rounds += roundResult.rounds;
+
+    // Thread fixes may have superseded the checks on the starting or previous head.
+    if (pass === 0 || run.progress.head !== headBeforeRounds) {
+      const nextBeforeCi = { ...pr, headSha: run.progress.head };
+      const ci = await fixCi(run, nextBeforeCi, outcome);
+      if (ci.stopped) {
+        return { ...outcome, stopped: ci.stopped };
+      } else if (outcome.paused) {
+        return checkpoint(run, pr, outcome);
+      }
+      if (pass === 0 || ci.acted) {
+        beforeCi = nextBeforeCi;
+      }
+      ciActed ||= ci.acted;
+    }
+
     threads = await run.reviewer.threads(number);
-    if (threads.some((t) => hasMove(run, status(t)))) {
+    if (!threads.some((t) => hasMove(run, status(t)))) {
+      break;
+    }
+    if (pass === 1) {
       outcome.paused = "New thread activity arrived before summarising.";
       return checkpoint(run, pr, outcome);
     }
@@ -431,7 +437,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   await summarise(run, beforeCi, {
     outcome,
     threads,
-    idle: !reviewed && rounds === 0 && !ci.acted && !resume,
+    idle: !reviewed && rounds === 0 && !ciActed && !resume,
   });
   return outcome;
 }

@@ -267,6 +267,59 @@ test("an outside reply arriving during CI repair is handled instead of turning t
   });
 });
 
+test("a follow-up thread push runs final-head CI handling before summarising", async () => {
+  const env = setup({
+    review: [{ summary: "One issue.", findings: [finding] }],
+    fix: [
+      () => ({ action: "defer", body: "Choose a limit." }),
+      (dir) => {
+        env.store.threads[0].comments.push({
+          id: 99,
+          author: "kurt",
+          body: "Clamp it at 100.",
+          createdAt: "",
+        });
+        return fix("n * 4")(dir);
+      },
+      fix("Math.min(n * 4, 100)"),
+      () => ({ action: "defer", body: "Check the new limit in CI." }),
+    ],
+    verify: [
+      (keys) => {
+        const followUpHead = git(env.origin, "rev-parse", "ferns");
+        env.store.failedChecks = { [followUpHead]: [CI_FAILURE] };
+        return verdict("resolved")(keys);
+      },
+    ],
+  });
+  await env.run();
+  assert.equal(env.store.statuses?.[env.store.pr.headSha].state, "failure");
+
+  // CI fails on the deferred head; a late reply arrives during CI repair, and its fix fails CI too.
+  env.store.failedChecks = { [env.store.pr.headSha]: [CI_FAILURE] };
+  const outcome = await env.run();
+  assert.equal(outcome.commits.length, 2);
+  const [ciHead, threadHead] = outcome.commits;
+  assert.deepEqual(env.calls, { review: 1, fix: 4, verify: 1 });
+  assert.equal(outcome.resolved, 1);
+  assert.equal(outcome.deferred, 1);
+  assert.ok(env.store.pr.labels.includes("needs-author"));
+  assert.equal(env.store.statuses?.[ciHead].state, "success");
+  assert.equal(env.store.statuses?.[threadHead].state, "failure");
+  const ciDeferral = env.store.comments.find((comment) => {
+    const marker = readMarker(comment.body);
+    return marker?.kind === "ci-fix" && marker.deferred && marker.head === threadHead;
+  });
+  assert.ok(ciDeferral);
+  const summary = readMarker(env.store.comments.at(-1)?.body ?? "");
+  assert.equal(summary?.head, threadHead);
+  assert.deepEqual(summary?.handoff, {
+    version: 1,
+    pr: env.store.pr.number,
+    items: [{ kind: "ci", commentId: ciDeferral.id }],
+  });
+});
+
 test("late thread activity that arrives again before summarising checkpoints instead of going green", async (t) => {
   let injectBeforeSummary = false;
   let injected = false;
