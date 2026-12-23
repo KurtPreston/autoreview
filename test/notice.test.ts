@@ -26,6 +26,7 @@ function store(writes: string[]): Store {
     diff: "",
     threads: [],
     comments: [],
+    reviews: [],
     nextId: 1,
     onWrite: (_, action, detail) => writes.push(`${action}: ${detail}`),
   };

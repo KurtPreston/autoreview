@@ -21,6 +21,7 @@ function humanDecision(comment: Comment, accounts: Set<string>): boolean {
     comment.author.toLowerCase() !== "ghost" &&
     !comment.author.toLowerCase().endsWith("[bot]") &&
     accounts.has(comment.author.toLowerCase()) &&
+    comment.body.trim() !== "" &&
     !readMarker(comment.body) &&
     !/^\s*(?:#{1,6}\s+)?🤖/u.test(comment.body)
   );
@@ -35,7 +36,8 @@ export async function collectDecisions(
   const accounts = new Set(
     [pr.author, ...(run.decisionMakers ?? [])].map((login) => login.toLowerCase()),
   );
-  const decisions = comments
+  const reviews = await run.reviewer.reviews(run.number);
+  const decisions = [...comments, ...reviews]
     .filter((c) => humanDecision(c, accounts))
     .map((c) => ({
       where: "PR",

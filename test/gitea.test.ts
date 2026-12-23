@@ -142,6 +142,55 @@ test("review comments group into threads by path and line, oldest first", async 
   assert.equal(threads[0].resolvedBy, "bot");
 });
 
+test("submitted review bodies are read oldest first, skipping pending and empty reviews", async () => {
+  const { forge } = stub({
+    "GET /repos/o/r/pulls/7/reviews": [
+      {
+        id: 1,
+        state: "PENDING",
+        body: "Draft note",
+        user: user("kurt"),
+        submitted_at: "2026-01-01T00:00:01Z",
+      },
+      {
+        id: 2,
+        state: "APPROVED",
+        body: "",
+        user: user("kurt"),
+        submitted_at: "2026-01-01T00:00:02Z",
+      },
+      {
+        id: 3,
+        state: "REQUEST_CHANGES",
+        body: "Keep the existing API.",
+        user: user("owner"),
+        submitted_at: "2026-01-01T00:00:04Z",
+      },
+      {
+        id: 4,
+        state: "COMMENT",
+        body: "Earlier note",
+        user: null,
+        submitted_at: "2026-01-01T00:00:03Z",
+      },
+    ],
+  });
+  assert.deepEqual(await forge.reviews(7), [
+    {
+      id: 4,
+      author: "ghost",
+      body: "Earlier note",
+      createdAt: "2026-01-01T00:00:03Z",
+    },
+    {
+      id: 3,
+      author: "owner",
+      body: "Keep the existing API.",
+      createdAt: "2026-01-01T00:00:04Z",
+    },
+  ]);
+});
+
 test("writes go to the right endpoints with the right bodies", async () => {
   const { forge, calls } = stub({
     "POST /repos/o/r/pulls/7/reviews": {},

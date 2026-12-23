@@ -61,7 +61,7 @@ A push and its reply are separate operations. If a run stops between them, the f
 
 ## Author decisions
 
-On the next run, both roles read the PR author's human comments on the PR and in review threads. Explicit decisions about intended behavior take precedence over the agents' preferences. They don't waive CI or automatically revert a pushed commit.
+On the next run, both roles read the PR author's human comments on the PR, in submitted reviews and in review threads. Explicit decisions about intended behavior take precedence over the agents' preferences. They don't waive CI or automatically revert a pushed commit.
 
 To reject an Autoreview finding without another debate, reply **Works as intended** in that thread. With the reviewer enabled, that exact reply (optionally ending in `.` or `!`) settles the finding without a model call for it. You can also explain the decision in your own words and resolve the thread yourself. The reviewer won't reopen it on a later push while your reply is last. Comments alone don't schedule runs.
 

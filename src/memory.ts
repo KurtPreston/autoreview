@@ -19,6 +19,7 @@ export interface Store {
   liveDiff?: () => Promise<string>;
   threads: Thread[];
   comments: Comment[];
+  reviews: Comment[];
   /** Autoreview's latest status on each commit. */
   statuses?: Record<string, CommitStatus>;
   /** Failed CI checks on each commit. */
@@ -45,6 +46,7 @@ export async function snapshot(forge: Forge, number: number): Promise<Store> {
     diff: await forge.diff(number),
     threads: await forge.threads(number),
     comments: await forge.comments(number),
+    reviews: await forge.reviews(number),
     failedChecks,
     nextId: 1_000_000_000,
   };
@@ -105,6 +107,10 @@ export class MemoryForge implements Forge {
     return structuredClone(this.store.comments);
   }
 
+  async reviews(): Promise<Comment[]> {
+    return structuredClone(this.store.reviews);
+  }
+
   async review(
     _: number,
     review: { body: string; commit: string; comments: NewComment[] },
@@ -128,7 +134,10 @@ export class MemoryForge implements Forge {
       }
       thread.comments.push(posted);
     }
-    // Also like Gitea, the review's own body isn't a conversation comment
+    // The review's own body lives on the review, not in top-level conversation comments
+    if (review.body.trim()) {
+      this.store.reviews.push(this.#comment(review.body));
+    }
     this.#log(
       "review",
       `${review.comments.length} comments at ${review.commit.slice(0, 7)}\n${review.body}`,

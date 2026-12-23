@@ -38,6 +38,9 @@ interface RawPull {
 interface RawReview {
   id: number;
   state: string;
+  body?: string | null;
+  user?: User | null;
+  submitted_at?: string | null;
 }
 interface RawReviewComment {
   id: number;
@@ -208,6 +211,19 @@ export class Gitea implements Forge {
       body: c.body,
       createdAt: c.created_at,
     }));
+  }
+
+  async reviews(number: number): Promise<Comment[]> {
+    const raw = await this.#pages<RawReview>(`${this.#repo}/pulls/${number}/reviews`);
+    return raw
+      .filter((r) => r.state.toUpperCase() !== "PENDING" && Boolean(r.body?.trim()))
+      .map((r) => ({
+        id: r.id,
+        author: r.user?.login ?? "ghost",
+        body: r.body ?? "",
+        createdAt: r.submitted_at ?? "",
+      }))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id - b.id);
   }
 
   async review(

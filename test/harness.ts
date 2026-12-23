@@ -132,6 +132,7 @@ export function setup(
     diff: git(work, "diff", "main..ferns"),
     threads: [],
     comments: [],
+    reviews: [],
     nextId: 1,
   };
   options.seed?.(store);

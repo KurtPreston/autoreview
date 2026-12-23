@@ -195,6 +195,7 @@ test("the reviewer and fixer see author guidance, not bot posts or other reviewe
   const check = (task: string) => {
     assert.match(task, /Keep the old API/);
     assert.match(task, /No extra dependency/);
+    assert.match(task, /Keep the public signature/);
     assert.doesNotMatch(task, /Robot request|Outside request/);
   };
   const env = setup(
@@ -227,6 +228,12 @@ test("the reviewer and fixer see author guidance, not bot posts or other reviewe
           { id: 6, author: "owner", body: "## 🤖 Robot request", createdAt: "" },
           { id: 7, author: "kurt", body: "Robot request", bot: true, createdAt: "" },
           { id: 8, author: "other", body: "Outside request", createdAt: "" },
+        );
+        store.reviews.push(
+          { id: 9, author: "owner", body: "Keep the public signature", createdAt: "" },
+          { id: 10, author: "kurt", body: "🤖 Robot request", createdAt: "" },
+          { id: 11, author: "owner", body: "Robot request", bot: true, createdAt: "" },
+          { id: 12, author: "other", body: "Outside request", createdAt: "" },
         );
       },
     },

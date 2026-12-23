@@ -47,6 +47,13 @@ interface RawComment {
   user: (User & { type?: string }) | null;
   created_at: string;
 }
+interface RawReview {
+  id: number;
+  body: string | null;
+  state: string;
+  user: (User & { type?: string }) | null;
+  submitted_at?: string | null;
+}
 interface RawThread {
   id: string;
   isResolved: boolean;
@@ -214,6 +221,20 @@ export class GitHub implements Forge {
       body: c.body,
       createdAt: c.created_at,
     }));
+  }
+
+  async reviews(number: number): Promise<Comment[]> {
+    const raw = await this.#pages<RawReview>(`${this.#repo}/pulls/${number}/reviews`);
+    return raw
+      .filter((r) => r.state.toUpperCase() !== "PENDING" && Boolean(r.body?.trim()))
+      .map((r) => ({
+        id: r.id,
+        author: r.user?.login ?? "ghost",
+        bot: r.user?.type === "Bot",
+        body: r.body ?? "",
+        createdAt: r.submitted_at ?? "",
+      }))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id - b.id);
   }
 
   async review(

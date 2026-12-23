@@ -191,6 +191,71 @@ test("threads come from GraphQL pages, oldest first, with outdated lines kept", 
   );
 });
 
+test("submitted review bodies are read oldest first, skipping pending and empty reviews", async () => {
+  const { forge } = stub({
+    "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1": [
+      {
+        id: 1,
+        state: "PENDING",
+        body: "Draft note",
+        user: { login: "kurt", type: "User" },
+        submitted_at: null,
+      },
+      {
+        id: 2,
+        state: "APPROVED",
+        body: "   ",
+        user: { login: "kurt", type: "User" },
+        submitted_at: "2026-01-01T00:00:01Z",
+      },
+      {
+        id: 3,
+        state: "CHANGES_REQUESTED",
+        body: "Keep the existing API.",
+        user: { login: "owner", type: "User" },
+        submitted_at: "2026-01-01T00:00:03Z",
+      },
+      {
+        id: 4,
+        state: "COMMENTED",
+        body: "Automated note",
+        user: { login: "lint[bot]", type: "Bot" },
+        submitted_at: "2026-01-01T00:00:02Z",
+      },
+      {
+        id: 5,
+        state: "DISMISSED",
+        body: "Former user note",
+        user: null,
+        submitted_at: "2026-01-01T00:00:04Z",
+      },
+    ],
+  });
+  assert.deepEqual(await forge.reviews(7), [
+    {
+      id: 4,
+      author: "lint[bot]",
+      bot: true,
+      body: "Automated note",
+      createdAt: "2026-01-01T00:00:02Z",
+    },
+    {
+      id: 3,
+      author: "owner",
+      bot: false,
+      body: "Keep the existing API.",
+      createdAt: "2026-01-01T00:00:03Z",
+    },
+    {
+      id: 5,
+      author: "ghost",
+      bot: false,
+      body: "Former user note",
+      createdAt: "2026-01-01T00:00:04Z",
+    },
+  ]);
+});
+
 test("writes go to the right endpoints with the right bodies", async () => {
   const { forge, calls } = stub({
     "POST /repos/o/r/pulls/7/reviews": {},
