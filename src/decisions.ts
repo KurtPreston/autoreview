@@ -77,7 +77,7 @@ export async function collectDecisions(
   const { deferred, decided } = summaryItems(run, pr, { threads, comments });
   const staleDefer = pr.labels.includes(run.config.deferLabel) && deferred.length === 0;
   const staleDecision = pr.labels.includes(run.config.decisionLabel) && decided.length === 0;
-  const settled = changed || (run.accepted.size > 0 && (staleDefer || staleDecision));
+  const settled = changed || staleDecision || (run.accepted.size > 0 && staleDefer);
   return { settled, threads };
 }
 

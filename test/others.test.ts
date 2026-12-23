@@ -204,34 +204,31 @@ test("an authorized human's manual resolution clears a stale handoff on the same
 
 test("answering a resolved decision on the same head clears author-review once, unless CI still has one", async () => {
   const decision = { chose: "Clamp to MAX.", alternative: "Throw on overflow." };
-  const env = setup({
-    review: [{ summary: "One issue", findings: [finding] }],
-    fix: [(dir) => ({ ...fix("Math.min(n * 2, MAX)")(dir), decision })],
-    verify: [verdict("resolved")],
-  });
-  const first = await env.run();
-  assert.equal(first.decided, 1);
-  assert.ok(env.store.pr.labels.includes("author-review"));
-  assert.ok(!env.store.pr.labels.includes("needs-author"));
-  env.store.pr.headSha = first.commits[0];
+  for (const body of ["Looks good.", "Works as intended."]) {
+    const env = setup({
+      review: [{ summary: "One issue", findings: [finding] }],
+      fix: [(dir) => ({ ...fix("Math.min(n * 2, MAX)")(dir), decision })],
+      verify: [verdict("resolved")],
+    });
+    const first = await env.run();
+    assert.equal(first.decided, 1);
+    assert.ok(env.store.pr.labels.includes("author-review"));
+    assert.ok(!env.store.pr.labels.includes("needs-author"));
+    env.store.pr.headSha = first.commits[0];
 
-  env.store.threads[0].comments.push({
-    id: 99,
-    author: "kurt",
-    body: "Works as intended.",
-    createdAt: "",
-  });
-  const refreshed = await env.run();
-  assert.equal(refreshed.skipped, undefined);
-  assert.equal(refreshed.decided, 0);
-  assert.ok(!env.store.pr.labels.includes("author-review"));
-  const summary = env.store.comments.at(-1)?.body ?? "";
-  assert.match(summary, /1 resolved, 0 for the author\./);
-  assert.doesNotMatch(summary, /Decided for you, to review/);
+    env.store.threads[0].comments.push({ id: 99, author: "kurt", body, createdAt: "" });
+    const refreshed = await env.run();
+    assert.equal(refreshed.skipped, undefined);
+    assert.equal(refreshed.decided, 0);
+    assert.ok(!env.store.pr.labels.includes("author-review"));
+    const summary = env.store.comments.at(-1)?.body ?? "";
+    assert.match(summary, /1 resolved, 0 for the author\./);
+    assert.doesNotMatch(summary, /Decided for you, to review/);
 
-  const posted = env.store.comments.length;
-  assert.ok((await env.run()).skipped);
-  assert.equal(env.store.comments.length, posted);
+    const posted = env.store.comments.length;
+    assert.ok((await env.run()).skipped);
+    assert.equal(env.store.comments.length, posted);
+  }
 
   // An active CI-fix decision on the same head keeps author-review and stays quiet
   const ciEnv = setup(
