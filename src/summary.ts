@@ -92,6 +92,7 @@ export async function summarise(
   }
   outcome.deferred = handoff.items.length;
   if (idle && summaryCurrent(markers, { head, baseRef: pr.baseRef, handoff })) {
+    await label(run, pr, { name: run.config.deferLabel, on: outcome.deferred > 0 });
     outcome.skipped = "nothing new to review or answer";
     return;
   }

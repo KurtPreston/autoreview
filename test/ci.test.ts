@@ -144,6 +144,86 @@ test("a retry after an interrupted CI deferral publishes the missing handoff wit
   assert.equal(store.statuses?.[head].state, "failure");
 });
 
+test("with only autofix, a passing author commit clears the configured defer label without posting a summary", async () => {
+  const { store, work, run } = setup(
+    {
+      fix: [() => ({ action: "defer", body: "Check the build environment." })],
+    },
+    {
+      config: { deferLabel: "author-input" },
+      seed: (store) => {
+        store.pr.labels = ["autofix"];
+        store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+      },
+    },
+  );
+  const first = await run();
+  assert.equal(first.deferred, 1);
+  assert.ok(store.pr.labels.includes("author-input"));
+  const firstSummary = store.comments.at(-1);
+  assert.equal(readMarker(firstSummary?.body ?? "")?.kind, "summary");
+  assert.equal(store.statuses?.[store.pr.headSha].state, "failure");
+
+  // Author pushes a new commit whose CI checks pass, with no open threads.
+  git(work, "checkout", "--quiet", "-B", "ferns", "origin/ferns");
+  writeFileSync(join(work, "a.ts"), FILE.replace("n * 2", "n * 5"));
+  git(work, "commit", "--quiet", "-am", "Author fixes CI");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(work, "checkout", "--quiet", "--detach");
+  const nextHead = git(work, "rev-parse", "HEAD");
+  store.pr.headSha = nextHead;
+  store.diff = git(work, "diff", "main...HEAD");
+  store.failedChecks = {};
+
+  const second = await run();
+  assert.ok(second.skipped);
+  assert.equal(second.deferred, 0);
+  assert.equal(store.comments.at(-1), firstSummary);
+  assert.ok(!store.pr.labels.includes("author-input"));
+  assert.equal(store.statuses?.[nextHead].state, "success");
+});
+
+test("a retry after a failed defer-label write reconciles the label without duplicating the summary", async (t) => {
+  const { store, calls, run } = setup(
+    {
+      fix: [() => ({ action: "defer", body: "Check the build environment." })],
+    },
+    {
+      seed: (store) => {
+        store.pr.labels = ["autofix"];
+        store.failedChecks = { [store.pr.headSha]: [CI_FAILURE] };
+      },
+    },
+  );
+  const head = store.pr.headSha;
+  const originalAddLabel = MemoryForge.prototype.addLabel;
+  let failLabel = true;
+  t.mock.method(
+    MemoryForge.prototype,
+    "addLabel",
+    async function (this: MemoryForge, number: number, name: string) {
+      if (failLabel && name === "needs-author") {
+        failLabel = false;
+        throw new Error("502 Bad Gateway");
+      }
+      return originalAddLabel.call(this, number, name);
+    },
+  );
+  await assert.rejects(run(), /502 Bad Gateway/);
+  const published = store.comments.at(-1);
+  assert.equal(readMarker(published?.body ?? "")?.kind, "summary");
+  assert.ok(!store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[head].state, "error");
+
+  const recovered = await run();
+  assert.equal(calls.fix, 1);
+  assert.ok(recovered.skipped);
+  assert.equal(recovered.deferred, 1);
+  assert.equal(store.comments.at(-1), published);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[head].state, "failure");
+});
+
 test("an outside reply arriving during CI repair is handled instead of turning the review green", async () => {
   const seen: string[] = [];
   const { store, calls, run } = setup({
