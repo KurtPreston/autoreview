@@ -679,3 +679,67 @@ test("an author rejection during an active fixer, verifier or recheck call disca
   assert.equal(duringRecheck.store.threads[0].resolved, true);
   assert.equal(duringRecheck.store.threads[0].comments.at(-1)?.body, "Works as intended.");
 });
+
+test("settling the last pending answer before verify still reviews the round's pushed diff", async () => {
+  const second = { ...finding, line: 1, body: "Rename grow." };
+  const env = setup({
+    review: [
+      { summary: "Two issues.", findings: [finding, second] },
+      {
+        summary: "Unverified round diff.",
+        findings: [
+          { ...finding, line: 3, severity: "major", body: "Zero fallback breaks callers." },
+          { ...finding, line: 3, severity: "nit", body: "Round-two nit." },
+          { ...finding, line: 5, severity: "major", body: "Context line." },
+        ],
+      },
+    ],
+    fix: [
+      fix("n > 0\n    ? n * 2\n    : 0"),
+      () => ({ action: "defer", body: "Needs human input." }),
+      reply,
+    ],
+    verify: [verdict("resolved")],
+  });
+  env.store.liveDiff = async () => git(env.origin, "diff", "main...ferns");
+
+  const runFix = env.agents.fix;
+  let fixCalls = 0;
+  env.agents.fix = async (task, deny) => {
+    fixCalls++;
+    const answer = await runFix(task, deny);
+    if (fixCalls === 2) {
+      env.store.threads[0].comments.push({
+        id: 99,
+        author: "kurt",
+        body: "Works as intended.",
+        createdAt: "2026-01-01T00:00:01Z",
+      });
+    }
+    return answer;
+  };
+
+  const outcome = await env.run();
+  assert.deepEqual(env.calls, { review: 2, fix: 3, verify: 1 });
+  assert.equal(outcome.commits.length, 1);
+  assert.deepEqual([outcome.resolved, outcome.deferred], [2, 1]);
+  assert.match(env.reviews[1], /\? n \* 2/);
+  assert.match(env.reviews[1], /## Human decisions[\s\S]*Works as intended\./);
+  assert.deepEqual(
+    env.store.threads.map((thread) => [thread.line, status(thread)]),
+    [
+      [2, "resolved"],
+      [1, "deferred"],
+      [3, "resolved"],
+    ],
+  );
+  assert.equal(env.store.threads[0].comments.at(-1)?.body, "Works as intended.");
+  const fallbackReview = env.store.comments
+    .map((comment) => readMarker(comment.body))
+    .filter((marker) => marker?.kind === "review")
+    .at(-1);
+  assert.equal(fallbackReview?.head, outcome.commits[0]);
+  const summary = env.store.comments.at(-1)?.body ?? "";
+  assert.match(summary, /Nonblocking review notes:[\s\S]*Round-two nit\./);
+  assert.doesNotMatch(summary, /Context line\./);
+});

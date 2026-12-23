@@ -5,7 +5,7 @@ import { diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
 import { compose, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
-import { holdNextRound, postFindings } from "./review.ts";
+import { holdNextRound, postFindings, reviewNew } from "./review.ts";
 import { opener, status } from "./status.ts";
 import { decisionText, describe, DIFF_LIMIT, finalNote, sameLatest, tidy } from "./threads.ts";
 
@@ -22,7 +22,20 @@ export async function verifyRound(
 ): Promise<void> {
   const existing = threads ?? (await collectDecisions(run, pr)).threads;
   const waiting = existing.filter((t) => status(t) === "verify");
+  const end = await run.checkout.head();
+  const changes = start === end ? "" : await run.checkout.diff(start, end);
   if (waiting.length === 0) {
+    if (changes.trim() !== "") {
+      await run.progress.round(round, "reviewing round changes");
+      await reviewNew(run, pr, {
+        last: start,
+        diff: changes,
+        head: end,
+        round: round + 1,
+        roundChanges: true,
+        holdForNextRound: partial,
+      });
+    }
     return;
   }
   const before = partial
@@ -31,8 +44,6 @@ export async function verifyRound(
 
   // Ask for verdicts, with the round's changes
   await run.progress.round(round, "verifying answers");
-  const end = await run.checkout.head();
-  const changes = start === end ? "" : await run.checkout.diff(start, end);
   const task = render("verify", {
     ...modeText(run.config),
     common: common(pr, run.config, guidanceFor(run, "reviewer")),

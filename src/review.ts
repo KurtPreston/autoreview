@@ -213,9 +213,18 @@ export async function reviewNew(
   {
     last,
     diff,
+    head = pr.headSha,
     round = 1,
     roundChanges = false,
-  }: { last?: string; diff: string; round?: number; roundChanges?: boolean },
+    holdForNextRound = roundChanges,
+  }: {
+    last?: string;
+    diff: string;
+    head?: string;
+    round?: number;
+    roundChanges?: boolean;
+    holdForNextRound?: boolean;
+  },
 ): Promise<boolean> {
   run.log(last ? `reviewing commits since ${last.slice(0, 7)}` : "reviewing the pull request");
 
@@ -235,11 +244,11 @@ export async function reviewNew(
   await tidy(run);
 
   // Post findings as threads, then the summary that records what was reviewed
-  const { notes, unshown } = await postFindings(run, pr.headSha, {
+  const { notes, unshown } = await postFindings(run, head, {
     findings: review.findings.slice(0, MAX_FINDINGS),
     anchors: diffLines(diff, !roundChanges),
     round,
-    holdForNextRound: roundChanges,
+    holdForNextRound,
   });
   const reported = roundChanges ? unshown : notes;
   if (roundChanges && notes.length > unshown.length) {
@@ -254,7 +263,7 @@ export async function reviewNew(
     compose(`**Autoreview reviewer** · ${run.config.reviewer.model}`, text, {
       role: "reviewer",
       kind: "review",
-      head: pr.headSha,
+      head: run.push ? head : pr.headSha,
       baseRef: pr.baseRef,
     }),
   );
