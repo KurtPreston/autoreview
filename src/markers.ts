@@ -7,10 +7,15 @@ import type { Decision } from "./schemas.ts";
 
 export type Role = "reviewer" | "fixer";
 
+export interface SummaryItem {
+  kind: "thread" | "ci";
+  commentId: number;
+}
+
 export interface Handoff {
   version: 1;
   pr: number;
-  items: { kind: "thread" | "ci"; commentId: number }[];
+  items: SummaryItem[];
 }
 
 export interface Marker {
@@ -44,6 +49,8 @@ export interface Marker {
   baseRef?: string;
   /** Outstanding author work on a completed review. Older summaries omit it. */
   handoff?: Handoff;
+  /** Outstanding resolved decisions on a completed review. Omitted when empty or on older summaries. */
+  decisions?: SummaryItem[];
 }
 
 const PATTERN = /\n*<!-- autoreview (\{.*?\}) -->\s*$/s;

@@ -1,6 +1,13 @@
 import { positiveId, type Comment, type PullRequest, type Thread } from "./forge.ts";
 import type { Outcome, Run } from "./loop.ts";
-import { compose, plainText, readMarker, type Handoff, type Marker } from "./markers.ts";
+import {
+  compose,
+  plainText,
+  readMarker,
+  type Handoff,
+  type Marker,
+  type SummaryItem,
+} from "./markers.ts";
 import { openDecision, status } from "./status.ts";
 import { forAuthor, involved, voice } from "./threads.ts";
 
@@ -43,6 +50,7 @@ export async function summarise(
 ): Promise<void> {
   const head = run.progress.head;
   const handoff: Handoff = { version: 1, pr: positiveId(run.number), items: [] };
+  const decisions: SummaryItem[] = [];
   const deferred: string[] = [];
   const decided: string[] = [];
   const waiting: string[] = [];
@@ -58,6 +66,7 @@ export async function summarise(
       outcome.resolved++;
       const decision = openDecision(thread);
       if (decision) {
+        decisions.push({ kind: "thread", commentId: positiveId(thread.comments[0].id) });
         decided.push(`- ${where}: ${decision.chose} Alternative: ${decision.alternative}`);
       }
     } else if (forAuthor(run, thread)) {
@@ -81,13 +90,14 @@ export async function summarise(
       handoff.items.push({ kind: "ci", commentId: positiveId(comment.id) });
       deferred.push(`- CI checks: ${first}`);
     } else if (marker.decision) {
+      decisions.push({ kind: "ci", commentId: positiveId(comment.id) });
       decided.push(
         `- CI checks: ${marker.decision.chose} Alternative: ${marker.decision.alternative}`,
       );
     }
   }
   outcome.deferred = handoff.items.length;
-  outcome.decided = decided.length;
+  outcome.decided = decisions.length;
   outcome.waiting = waiting.length;
 
   // A same-head resolution or acknowledgement can clear a label without any agent work.
@@ -98,7 +108,7 @@ export async function summarise(
     idle &&
     !staleDefer &&
     !staleDecision &&
-    summaryCurrent(comments, threads, { head, baseRef: pr.baseRef, handoff })
+    summaryCurrent(comments, threads, { head, baseRef: pr.baseRef, handoff, decisions })
   ) {
     await label(run, pr, { name: run.config.deferLabel, on: outcome.deferred > 0 });
     outcome.skipped = "nothing new to review or answer";
@@ -132,6 +142,7 @@ export async function summarise(
     head,
     baseRef: pr.baseRef,
     handoff,
+    decisions: decisions.length ? decisions : undefined,
   };
   await forge.comment(
     run.number,
@@ -143,11 +154,16 @@ export async function summarise(
   await label(run, pr, { name: run.config.decisionLabel, on: outcome.decided > 0 });
 }
 
-/** Whether the latest summary already covers this head and handoff with no unpublished work after it. */
+/** Whether the latest summary already covers this head, handoff and decisions with no unpublished work after it. */
 function summaryCurrent(
   comments: Comment[],
   threads: Thread[],
-  { head, baseRef, handoff }: { head: string; baseRef: string; handoff: Handoff },
+  {
+    head,
+    baseRef,
+    handoff,
+    decisions,
+  }: { head: string; baseRef: string; handoff: Handoff; decisions: SummaryItem[] },
 ): boolean {
   const markers = comments.map((comment) => readMarker(comment.body));
   const index = markers.findLastIndex((marker) => marker?.kind === "summary");
@@ -166,10 +182,14 @@ function summaryCurrent(
     ) {
       return false;
     }
-    return last.handoff === undefined || sameHandoff(last.handoff, handoff);
+    return (
+      (last.handoff === undefined || sameHandoff(last.handoff, handoff)) &&
+      sameItems(last.decisions ?? [], decisions)
+    );
   }
   return (
     handoff.items.length === 0 &&
+    sameItems(last?.decisions ?? [], decisions) &&
     !hasNewerThreadActivity(threads, lastComment) &&
     !after.some(
       (marker) =>
@@ -200,20 +220,24 @@ function hasNewerThreadActivity(threads: Thread[], lastSummary: Comment | undefi
 
 /** Whether a published handoff names the exact same version, pull request and items. */
 function sameHandoff(published: Handoff, current: Handoff): boolean {
-  if (
-    published.version !== current.version ||
-    published.pr !== current.pr ||
-    !Array.isArray(published.items) ||
-    published.items.length !== current.items.length
-  ) {
+  return (
+    published.version === current.version &&
+    published.pr === current.pr &&
+    sameItems(published.items, current.items)
+  );
+}
+
+/** Whether two published item lists name the exact same threads and CI comments. */
+function sameItems(published: unknown, current: SummaryItem[]): boolean {
+  if (!Array.isArray(published) || published.length !== current.length) {
     return false;
   }
-  const left = published.items.map(handoffKey).sort();
-  const right = current.items.map(handoffKey).sort();
+  const left = published.map(itemKey).sort();
+  const right = current.map(itemKey).sort();
   return left.every((entry, index) => entry !== undefined && entry === right[index]);
 }
 
-function handoffKey(item: unknown): string | undefined {
+function itemKey(item: unknown): string | undefined {
   if (typeof item !== "object" || item === null) {
     return undefined;
   }

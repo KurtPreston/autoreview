@@ -330,6 +330,65 @@ test("answering a resolved decision on the same head clears author-review once, 
   assert.ok(ciEnv.store.pr.labels.includes("author-review"));
 });
 
+test("acknowledging one of two resolved decisions refreshes the summary once and keeps author-review", async () => {
+  const firstDecision = { chose: "Clamp to MAX.", alternative: "Throw on overflow." };
+  const secondDecision = { chose: "Keep the export name.", alternative: "Rename the helper." };
+  const second = { ...finding, line: 1, body: "Rename it." };
+  const env = setup({
+    review: [{ summary: "Two issues", findings: [finding, second] }],
+    fix: [
+      () => ({ ...reply(), decision: firstDecision }),
+      () => ({ ...reply(), decision: secondDecision }),
+    ],
+    verify: [verdict("resolved")],
+  });
+  const first = await env.run();
+  assert.equal(first.decided, 2);
+  assert.ok(env.store.pr.labels.includes("author-review"));
+  assert.deepEqual(readMarker(env.store.comments.at(-1)?.body ?? "")?.decisions, [
+    { kind: "thread", commentId: env.store.threads[0].comments[0].id },
+    { kind: "thread", commentId: env.store.threads[1].comments[0].id },
+  ]);
+  assert.ok((await env.run()).skipped);
+
+  env.store.threads[0].comments.push({
+    id: 99,
+    author: "kurt",
+    body: "Looks good.",
+    createdAt: "",
+  });
+  const refreshed = await env.run();
+  assert.equal(refreshed.skipped, undefined);
+  assert.equal(refreshed.decided, 1);
+  assert.ok(env.store.pr.labels.includes("author-review"));
+  const updated = env.store.comments.at(-1)?.body ?? "";
+  assert.match(updated, /2 resolved \(1 decided for you to review\), 0 for the author\./);
+  assert.doesNotMatch(updated, /Clamp to MAX\./);
+  assert.match(updated, /Keep the export name\./);
+  assert.deepEqual(readMarker(updated)?.decisions, [
+    { kind: "thread", commentId: env.store.threads[1].comments[0].id },
+  ]);
+
+  const posted = env.store.comments.length;
+  assert.ok((await env.run()).skipped);
+  assert.equal(env.store.comments.length, posted);
+  assert.ok(env.store.pr.labels.includes("author-review"));
+
+  env.store.threads[1].comments.push({ id: 100, author: "kurt", body: "Fine too.", createdAt: "" });
+  const cleared = await env.run();
+  assert.equal(cleared.skipped, undefined);
+  assert.equal(cleared.decided, 0);
+  assert.ok(!env.store.pr.labels.includes("author-review"));
+  const finalSummary = env.store.comments.at(-1)?.body ?? "";
+  assert.match(finalSummary, /2 resolved, 0 for the author\./);
+  assert.doesNotMatch(finalSummary, /Decided for you, to review/);
+  assert.equal(readMarker(finalSummary)?.decisions, undefined);
+
+  const afterClear = env.store.comments.length;
+  assert.ok((await env.run()).skipped);
+  assert.equal(env.store.comments.length, afterClear);
+});
+
 test("the reviewer and fixer see author guidance, not bot posts or other reviewers as decisions", async () => {
   const check = (task: string) => {
     assert.match(task, /Keep the old API/);
