@@ -389,6 +389,42 @@ test("acknowledging one of two resolved decisions refreshes the summary once and
   assert.equal(env.store.comments.length, afterClear);
 });
 
+test("a retry after a failed decision-label write reconciles the label without duplicating the summary", async (t) => {
+  const decision = { chose: "Clamp to MAX.", alternative: "Throw on overflow." };
+  const { store, calls, run } = setup({
+    review: [{ summary: "One issue", findings: [finding] }],
+    fix: [() => ({ ...reply(), decision })],
+    verify: [verdict("resolved")],
+  });
+  const head = store.pr.headSha;
+  const originalAddLabel = MemoryForge.prototype.addLabel;
+  let failLabel = true;
+  t.mock.method(
+    MemoryForge.prototype,
+    "addLabel",
+    async function (this: MemoryForge, number: number, name: string) {
+      if (failLabel && name === "author-review") {
+        failLabel = false;
+        throw new Error("502 Bad Gateway");
+      }
+      return originalAddLabel.call(this, number, name);
+    },
+  );
+  await assert.rejects(run(), /502 Bad Gateway/);
+  const published = store.comments.at(-1);
+  assert.equal(readMarker(published?.body ?? "")?.kind, "summary");
+  assert.ok(!store.pr.labels.includes("author-review"));
+  assert.equal(store.statuses?.[head].state, "error");
+
+  const recovered = await run();
+  assert.deepEqual(calls, { review: 1, fix: 1, verify: 1 });
+  assert.ok(recovered.skipped);
+  assert.equal(recovered.decided, 1);
+  assert.equal(store.comments.at(-1), published);
+  assert.ok(store.pr.labels.includes("author-review"));
+  assert.equal(store.statuses?.[head].state, "success");
+});
+
 test("the reviewer and fixer see author guidance, not bot posts or other reviewers as decisions", async () => {
   const check = (task: string) => {
     assert.match(task, /Keep the old API/);

@@ -110,7 +110,7 @@ export async function summarise(
     !staleDecision &&
     summaryCurrent(comments, threads, { head, baseRef: pr.baseRef, handoff, decisions })
   ) {
-    await label(run, pr, { name: run.config.deferLabel, on: outcome.deferred > 0 });
+    await reconcileLabels(run, pr, outcome);
     outcome.skipped = "nothing new to review or answer";
     return;
   }
@@ -150,8 +150,7 @@ export async function summarise(
   );
 
   // Label the pull request while anything waits on the author, or is left for them to review
-  await label(run, pr, { name: run.config.deferLabel, on: outcome.deferred > 0 });
-  await label(run, pr, { name: run.config.decisionLabel, on: outcome.decided > 0 });
+  await reconcileLabels(run, pr, outcome);
 }
 
 /** Whether the latest summary already covers this head, handoff and decisions with no unpublished work after it. */
@@ -246,6 +245,12 @@ function itemKey(item: unknown): string | undefined {
     return undefined;
   }
   return `${kind}:${commentId}`;
+}
+
+/** Add or remove both author labels so they match the run's outcome. */
+async function reconcileLabels(run: Run, pr: PullRequest, outcome: Outcome): Promise<void> {
+  await label(run, pr, { name: run.config.deferLabel, on: outcome.deferred > 0 });
+  await label(run, pr, { name: run.config.decisionLabel, on: outcome.decided > 0 });
 }
 
 /** Add or remove a label so it matches what the threads say. */
