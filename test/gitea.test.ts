@@ -259,6 +259,12 @@ test("failedChecks returns failing and errored commit statuses, skipping autorev
     "GET /repos/o/r/commits/abc/status": {
       statuses: [
         { context: "autoreview/deliberation", status: "error", description: "err", target_url: "" },
+        {
+          context: "autoreview/deliberation",
+          status: "failure",
+          description: "red",
+          target_url: "",
+        },
         { context: "checks/test", status: "failure", description: "2 failed", target_url: "u1" },
         { context: "checks/lint", status: "error", description: "crashed", target_url: "" },
         { context: "checks/build", status: "success", description: "ok", target_url: "" },

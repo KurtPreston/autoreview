@@ -131,6 +131,47 @@ test("a delayed update on the same commit can't outlast its supersession", async
   assert.equal(store.statuses?.[next].description, "Stopped");
 });
 
+test("a late pending write cannot overwrite a completed red review", async () => {
+  const { store } = setup({});
+  const forge = new MemoryForge(store, "reviewer");
+  const sha = store.pr.headSha;
+  const progress = new Progress({ forge, sha, log: () => {} });
+  let release = () => {};
+  const delayed = new Promise<void>((resolve) => (release = resolve));
+  const write = forge.setStatus.bind(forge);
+  forge.setStatus = async (head, status) => {
+    if (status.state === "pending") {
+      await delayed;
+    }
+    await write(head, status);
+  };
+  const pending = progress.working("Reviewing");
+  const done = progress.done("failure", "One for the author");
+  assert.equal(store.statuses?.[sha].state, "failure");
+  release();
+  await Promise.all([pending, done]);
+  assert.equal(store.statuses?.[sha].state, "failure");
+});
+
+test("a denied red status logs the permission error without failing the run", async () => {
+  const { store } = setup({});
+  const forge = new MemoryForge(store, "reviewer");
+  const messages: string[] = [];
+  const progress = new Progress({
+    forge,
+    sha: store.pr.headSha,
+    log: (line) => messages.push(line),
+  });
+  forge.setStatus = async () => {
+    throw new Error("403: statuses: write required");
+  };
+  await progress.done("failure", "One for the author");
+  assert.match(
+    messages.join("\n"),
+    /couldn't set the commit status: 403: statuses: write required/,
+  );
+});
+
 test("a stalled supersession on the previous head doesn't block cancellation on the new head", async () => {
   const { store } = setup({});
   const forge = new MemoryForge(store, "reviewer-bot");
@@ -540,16 +581,6 @@ test("after uncontained checkout isolation, subsequent fixers are told about the
   const head = git(work, "rev-parse", "HEAD");
   store.pr.headSha = head;
   store.diff = git(work, "diff", "main..ferns");
-  store.failedChecks = {
-    [head]: [
-      {
-        name: "Checks / lint",
-        summary: "1 lint error",
-        output: "unused import",
-        url: "https://ci.example/runs/1",
-      },
-    ],
-  };
 
   const installTool = (dir: string) => {
     const binDir = join(dir, "node_modules", ".bin");
@@ -595,7 +626,10 @@ test("after uncontained checkout isolation, subsequent fixers are told about the
         assert.match(task, /fresh standalone checkout without gitignored workflow setup/);
         return { action: "reply", body: "Already covered by the pushed fix." };
       },
-      verify: async (_task, keys) => verdict("resolved")(keys),
+      verify: async (_task, keys) => {
+        store.failedChecks = { [await checkout.head()]: [{ name: "Checks / lint" }] };
+        return verdict("resolved")(keys);
+      },
     },
     usage: {},
     push: true,

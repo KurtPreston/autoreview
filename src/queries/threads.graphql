@@ -23,7 +23,7 @@ query ($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
               endCursor
             }
             nodes {
-              databaseId
+              fullDatabaseId
               body
               createdAt
               author {

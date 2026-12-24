@@ -8,7 +8,7 @@ query ($id: ID!, $cursor: String!) {
           endCursor
         }
         nodes {
-          databaseId
+          fullDatabaseId
           body
           createdAt
           author {

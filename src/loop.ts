@@ -200,9 +200,13 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     if (result.stopped) {
       await progress.failed(`Stopped: ${result.stopped}`);
     } else if (result.paused) {
-      await progress.working("Paused: time budget reached; rerun to resume");
+      await progress.working(
+        run.fixCutoff?.aborted || run.workSignal?.aborted
+          ? "Paused: time budget reached; rerun to resume"
+          : "Paused: new thread activity arrived; rerun to resume",
+      );
     } else {
-      await progress.done(describeOutcome(result));
+      await progress.done(result.deferred > 0 ? "failure" : "success", describeOutcome(result));
     }
     return result;
   } catch (error) {
@@ -355,20 +359,15 @@ function until<T extends object>(target: T, signal: AbortSignal | undefined): T 
 
 /** Review, then fix and verify in rounds, then summarise. */
 async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Promise<Outcome> {
-  const { number, config, checkout, roles } = run;
+  const { number, checkout, roles } = run;
 
   // Recheck what the author's new commits settle, and review them
   const comments = await run.reviewer.comments(number);
   let { settled, threads } = await collectDecisions(run, pr, { comments });
-  let fresh = true;
-  const refresh = async (): Promise<Thread[]> => {
-    if (!fresh) {
-      const latest = await collectDecisions(run, pr);
-      settled ||= latest.settled;
-      threads = latest.threads;
-      fresh = true;
-    }
-    return threads;
+  const refresh = async (): Promise<void> => {
+    const latest = await collectDecisions(run, pr);
+    settled ||= latest.settled;
+    threads = latest.threads;
   };
   const { previous, resume, reviewUnverified } = await reviewHistory(run, pr, comments);
   if (roles.review && resume) {
@@ -389,12 +388,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
   if (changes?.recheck) {
     await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff, threads });
-    fresh = false;
-  }
-  const unverifiedRound = reviewUnverified ? (resume?.round ?? 1) : undefined;
-  if (changes) {
     await refresh();
   }
+  const unverifiedRound = reviewUnverified ? (resume?.round ?? 1) : undefined;
   const reviewed = changes
     ? await reviewNew(run, pr, {
         ...changes,
@@ -403,20 +399,78 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
       })
     : false;
   if (reviewed) {
-    fresh = false;
+    await refresh();
   }
   if (roles.review) {
     run.reviewedHead = reviewUnverified ? pr.headSha : (resume?.reviewedHead ?? pr.headSha);
-    if (unverifiedRound !== undefined && !hasRoundWork(run, await refresh())) {
+    if (unverifiedRound !== undefined && !hasRoundWork(run, threads)) {
       run.round = unverifiedRound + 1;
       run.nextRound = undefined;
     }
   }
 
-  // Deliberate in rounds while a role has a move to make
+  // Deliberate in rounds, then check CI on the published head. If late thread activity arrives
+  // during CI repair, run one bounded follow-up pass within the remaining round allowance and
+  // recheck CI if it pushes again.
   let rounds = 0;
-  for (let round = run.round ?? 1; round <= config.maxRounds; round++) {
-    const waiting = (await refresh()).filter((t) => hasMove(run, status(t)));
+  let ciActed = false;
+  let beforeCi = { ...pr, headSha: run.progress.head };
+  for (let pass = 0; pass < 2; pass++) {
+    const headBeforeRounds = run.progress.head;
+    const roundResult = await runRounds(run, pr, { outcome, threads });
+    if (roundResult.stopped) {
+      return { ...outcome, stopped: roundResult.stopped };
+    } else if (outcome.paused) {
+      return checkpoint(run, pr, outcome);
+    }
+    rounds += roundResult.rounds;
+
+    // Thread fixes may have superseded the checks on the starting or previous head.
+    if (pass === 0 || run.progress.head !== headBeforeRounds) {
+      const nextBeforeCi = { ...pr, headSha: run.progress.head };
+      const ci = await fixCi(run, nextBeforeCi, outcome);
+      if (ci.stopped) {
+        return { ...outcome, stopped: ci.stopped };
+      } else if (outcome.paused) {
+        return checkpoint(run, pr, outcome);
+      }
+      if (pass === 0 || ci.acted) {
+        beforeCi = nextBeforeCi;
+      }
+      ciActed ||= ci.acted;
+    }
+
+    await refresh();
+    if (!threads.some((t) => hasMove(run, status(t)))) {
+      break;
+    }
+    if (pass === 1 || roundResult.nextRound > run.config.maxRounds) {
+      outcome.paused = "New thread activity arrived before summarising.";
+      return checkpoint(run, pr, outcome);
+    }
+    run.round = roundResult.nextRound;
+  }
+
+  // Idle runs still need the current verdict, unless a previous run stopped before summarising.
+  await summarise(run, beforeCi, {
+    outcome,
+    threads,
+    idle: !reviewed && rounds === 0 && !ciActed && !resume && !settled,
+  });
+  return outcome;
+}
+
+/** Run fix/verify rounds until no role has a move or the round cap defers what remains. */
+async function runRounds(
+  run: Run,
+  pr: PullRequest,
+  { outcome, threads }: { outcome: Outcome; threads: Thread[] },
+): Promise<{ rounds: number; nextRound: number; stopped?: string }> {
+  const { config, checkout, roles } = run;
+  let rounds = 0;
+  let nextRound = run.round ?? 1;
+  for (let round = nextRound; round <= config.maxRounds; round++) {
+    const waiting = threads.filter((t) => hasMove(run, status(t)));
     if (waiting.length === 0) {
       break;
     }
@@ -429,9 +483,8 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     const start = run.reviewedHead ?? (await checkout.head());
     if (roles.fix) {
       const stopped = await fixRound(run, pr, { round, outcome, threads });
-      fresh = false;
       if (stopped) {
-        return { ...outcome, stopped };
+        return { rounds, nextRound, stopped };
       }
     }
     if (roles.review) {
@@ -439,22 +492,23 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
         round,
         start,
         partial: Boolean(outcome.paused),
-        threads: await refresh(),
+        threads: roles.fix ? undefined : threads,
       });
-      fresh = false;
       run.reviewedHead = await checkout.head();
     }
     if (outcome.paused) {
-      return checkpoint(run, pr, outcome);
+      return { rounds, nextRound };
     }
-    run.round = round + 1;
+    nextRound = round + 1;
+    run.round = nextRound;
     run.nextRound = undefined;
+    threads = (await collectDecisions(run, pr)).threads;
   }
 
   // Threads still open at the round cap go to the author before CI repair, so pausing at CI
   // doesn't carry a capped round over to new outside reviews.
-  if ((run.round ?? 1) > config.maxRounds) {
-    for (const thread of await refresh()) {
+  if (nextRound > config.maxRounds) {
+    for (const thread of threads) {
       if (hasMove(run, status(thread))) {
         await notice(
           run,
@@ -466,28 +520,15 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
   run.round = undefined;
   run.nextRound = undefined;
-
-  // Notice and repair failing CI checks on the pull request's head
-  const ci = await fixCi(run, pr, outcome);
-  if (ci.stopped) {
-    return { ...outcome, stopped: ci.stopped };
-  } else if (outcome.paused) {
-    return checkpoint(run, pr, outcome);
-  }
-
-  // A run with nothing to do posts nothing, so unrelated events stay quiet
-  if (!reviewed && rounds === 0 && !ci.acted && !resume && !settled) {
-    return { ...outcome, skipped: "nothing new to review, and no open threads" };
-  }
-
-  await summarise(run, pr, outcome);
-  return outcome;
+  return { rounds, nextRound };
 }
 
 /** One line on how a run ended, for its commit status. */
 function describeOutcome(outcome: Outcome): string {
   if (outcome.skipped) {
-    return "Nothing new to review, and no open threads";
+    return outcome.deferred > 0
+      ? `No new review: ${outcome.deferred} still for the author`
+      : "Nothing new to review or answer";
   }
   const decided = outcome.decided > 0 ? ` (${outcome.decided} decided for you to review)` : "";
   return `Done: ${outcome.resolved} resolved${decided}, ${outcome.deferred} for the author`;

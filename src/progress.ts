@@ -27,6 +27,11 @@ export class Progress {
     this.#log = options.log;
   }
 
+  /** The published head, excluding any local-only dry-run commits. */
+  get head(): string {
+    return this.#sha;
+  }
+
   /** Show the same step in the log and on the latest pushed commit. */
   async round(round: number, step: string, sha?: string): Promise<void> {
     const description = `Round ${round}: ${step}`;
@@ -66,8 +71,8 @@ export class Progress {
    * The run is over: finished, or stopped by something it couldn't handle or a cancellation.
    * The first ending stands, and later updates are ignored.
    */
-  async done(description: string): Promise<void> {
-    await this.#end("success", description);
+  async done(verdict: "success" | "failure", description: string): Promise<void> {
+    await this.#end(verdict, description);
   }
 
   async failed(description: string): Promise<void> {

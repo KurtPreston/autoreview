@@ -7,6 +7,12 @@ import type { Decision } from "./schemas.ts";
 
 export type Role = "reviewer" | "fixer";
 
+export interface Handoff {
+  version: 1;
+  pr: number;
+  items: { kind: "thread" | "ci"; commentId: number }[];
+}
+
 export interface Marker {
   role: Role;
   /** What the comment is. */
@@ -36,6 +42,8 @@ export interface Marker {
   nextRound?: number[];
   /** The target branch covered by a review or summary. */
   baseRef?: string;
+  /** Outstanding author work on a completed review. Older summaries omit it. */
+  handoff?: Handoff;
 }
 
 const PATTERN = /\n*<!-- autoreview (\{.*?\}) -->\s*$/s;

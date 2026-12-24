@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { Checkout } from "../src/git.ts";
-import { FILE, git, repository, running } from "./harness.ts";
+import { readMarker } from "../src/markers.ts";
+import { FILE, finding, git, repository, running, verdict } from "./harness.ts";
 
 const CLI = new URL("../src/autoreview.ts", import.meta.url).pathname;
 const FAKE = new URL("./fake-copilot.ts", import.meta.url).pathname;
@@ -56,22 +57,23 @@ async function pullRequest(
   const baseSha = git(work, "rev-parse", "main");
   execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", head]);
 
-  // The stub answers reads from what's above, and accepts every write
+  // Reflect replies on later reads so the final thread scan sees the fixer's answers.
+  const comments: StubReviewComment[] = lines.map((line, index) => ({
+    id: 10 + index,
+    body: "Doubling overflows.",
+    user: { login: "kurt" },
+    path: "a.ts",
+    position: line,
+    original_position: line,
+    resolver: null,
+    created_at: "2026-01-01T00:00:00Z",
+  }));
   const routes: Record<string, unknown> = {
     "/user": { login: "fixer-bot" },
     "/repos/o/r/pulls": [],
     "/repos/o/r/pulls/7.diff": git(work, "diff", "main..ferns"),
     "/repos/o/r/pulls/7/reviews": [{ id: 1, state: "COMMENT" }],
-    "/repos/o/r/pulls/7/reviews/1/comments": lines.map((line, index) => ({
-      id: 10 + index,
-      body: "Doubling overflows.",
-      user: { login: "kurt" },
-      path: "a.ts",
-      position: line,
-      original_position: line,
-      resolver: null,
-      created_at: "2026-01-01T00:00:00Z",
-    })),
+    "/repos/o/r/pulls/7/reviews/1/comments": comments,
     "/repos/o/r/issues/7/comments": [],
   };
   const writes: Write[] = [];
@@ -88,6 +90,17 @@ async function pullRequest(
         body: text ? JSON.parse(text) : undefined,
       };
       writes.push(write);
+      const reply = /^\/repos\/o\/r\/pulls\/7\/comments\/(\d+)\/replies$/.exec(path);
+      if (reply) {
+        const target = comments.find((comment) => comment.id === Number(reply[1]));
+        assert.ok(target && write.body?.body);
+        comments.push({
+          ...target,
+          id: 10 + comments.length,
+          user: { login: "fixer-bot" },
+          body: write.body.body,
+        });
+      }
       onWrite?.(write, origin);
       response.writeHead(200, { "Content-Type": "application/json" }).end("{}");
     } else if (path === "/repos/o/r/pulls/7") {
@@ -686,6 +699,8 @@ async function livePullRequest(config: object): Promise<{
       );
     } else if (path === "/repos/o/r/pulls") {
       response.end("[]");
+    } else if (path === "/repos/o/r/labels") {
+      response.end(JSON.stringify([{ id: 1, name: "needs-author" }]));
     } else if (path === "/repos/o/r/pulls/7.diff") {
       response
         .writeHead(200, { "Content-Type": "text/plain" })
@@ -713,6 +728,52 @@ async function livePullRequest(config: object): Promise<{
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return { url, origin, work, writes, reviews };
 }
+
+test("four fixes out of five leave a red final head but a successful CLI run", async () => {
+  const { url, origin, work, writes, reviews } = await livePullRequest({ fixChecks: false });
+  const lines = [1, 2, 3, 4, 5];
+  const source = (fixedCount: number) =>
+    lines.map((n) => `export const limit${n} = ${n <= fixedCount ? 100 : -1};\n`).join("");
+  writeFileSync(join(work, "a.ts"), source(0));
+  git(work, "commit", "--quiet", "-am", "Set limits");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  const first = branch(origin);
+
+  const findings = lines.map((line) => ({
+    ...finding,
+    line,
+    severity: line === 5 ? "blocker" : "major",
+    body: "Negative limit.",
+  }));
+  const repaired = lines.slice(0, 4);
+  const run = start(url, work, {
+    steps: [
+      { stdout: JSON.stringify({ summary: "Invalid limits.", findings }) },
+      ...repaired.map((line) => ({ ...fixed, write: { "a.ts": source(line) } })),
+      { stdout: JSON.stringify({ action: "defer", body: "What is the last limit?" }) },
+      { stdout: JSON.stringify(verdict("resolved")(repaired.map((n) => `a.ts:+${n}`))) },
+    ],
+  });
+  assert.equal(await within(run.exited, 20_000, "the run"), 0, run.log());
+
+  const head = branch(origin);
+  assert.equal(git(origin, "rev-parse", "ferns~4"), first);
+  const statuses = writes.filter((write) => write.path.includes("/statuses/"));
+  assert.equal(statuses.filter((s) => s.body?.state === "success").length, 4);
+  assert.equal(statuses.at(-1)?.path, `/repos/o/r/statuses/${head}`);
+  assert.equal(statuses.at(-1)?.body?.state, "failure");
+  const threads = reviews.get(1);
+  assert.ok(threads);
+  assert.equal(threads.filter((c) => c.resolver).length, 4);
+  const summary = writes.findLast((write) => write.path.endsWith("/issues/7/comments"));
+  assert.deepEqual(readMarker(summary?.body?.body ?? ""), {
+    role: "reviewer",
+    kind: "summary",
+    head,
+    baseRef: "main",
+    handoff: { version: 1, pr: 7, items: [{ kind: "thread", commentId: threads[4].id }] },
+  });
+});
 
 test("rerunning an interrupted synchronize workflow resumes on the fixer-authored head instead of skipping", async () => {
   const { url, origin, work, writes, reviews } = await livePullRequest({ fixChecks: false });

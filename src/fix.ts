@@ -22,7 +22,7 @@ export async function fixRound(
   let threads = (initial ?? (await collectDecisions(run, pr)).threads).filter(
     (t) => status(t) === "fix",
   );
-  if (round === 1 && threads.length > 0) {
+  if (round === 1 && outcome.commits.length === 0 && threads.length > 0) {
     const recovery = await recoverMissingReply(run, pr, threads);
     if (recovery.stopped) {
       return recovery.stopped;

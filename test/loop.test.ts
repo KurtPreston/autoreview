@@ -161,6 +161,9 @@ test("in blocking mode, findings for the author, or outside the diff, never reac
   assert.equal(calls.fix, 0);
   assert.equal(outcome.deferred, 1);
   assert.match(store.comments[0].body, /Outside the diff, for the author:[\s\S]*README\.md:1/);
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff?.items, [
+    { kind: "thread", commentId: store.threads[0].comments[0].id },
+  ]);
 });
 
 test("a rerun resumes: it verifies an answered thread and reviews nothing old", async () => {
@@ -351,6 +354,10 @@ test("a deferred thread the new commits don't settle stays with the author, unre
   assert.equal(status(first.store.threads[0]), "deferred");
   assert.equal(first.store.threads[0].comments.length, before);
   assert.equal(outcome.deferred, 1);
+  assert.equal(first.store.statuses?.[first.store.pr.headSha].state, "failure");
+  assert.deepEqual(readMarker(first.store.comments.at(-1)?.body ?? "")?.handoff?.items, [
+    { kind: "thread", commentId: first.store.threads[0].comments[0].id },
+  ]);
 });
 
 const decision = { chose: "Clamp to MAX.", alternative: "Widen the accepted range." };
@@ -396,6 +403,8 @@ test("a judgement call is resolved, flagged, listed for review and labelled", as
     /Decided for you, to review:\n\n- `a\.ts:2`: Clamp to MAX\. Alternative: Widen the accepted range\./,
   );
   assert.doesNotMatch(summary, /For you to decide/);
+  assert.deepEqual(readMarker(summary)?.handoff, { version: 1, pr: 7, items: [] });
+  assert.equal(store.statuses?.[outcome.commits[0]].state, "success");
   assert.ok(store.pr.labels.includes("author-review"));
   assert.ok(!store.pr.labels.includes("needs-author"));
 });
@@ -487,6 +496,21 @@ test("with only autoreview, findings wait for the author until their commits set
   assert.equal(first.deferred, 1);
   assert.match(reviewOnly.store.comments.at(-1)?.body ?? "", /For you to decide:[\s\S]*a\.ts:2/);
   assert.ok(reviewOnly.store.pr.labels.includes("needs-author"));
+  assert.equal(reviewOnly.store.statuses?.[reviewOnly.store.pr.headSha].state, "failure");
+
+  // A pre-handoff summary also stays red on an idle run, without manufacturing a marker.
+  const last = reviewOnly.store.comments.at(-1);
+  assert.ok(last);
+  last.body = compose("Summary", "One issue.", {
+    role: "reviewer",
+    kind: "summary",
+    head: reviewOnly.store.pr.headSha,
+    baseRef: reviewOnly.store.pr.baseRef,
+  });
+  assert.ok((await reviewOnly.run()).skipped);
+  assert.equal(reviewOnly.store.comments.at(-1), last);
+  assert.equal(readMarker(last.body)?.handoff, undefined);
+  assert.equal(reviewOnly.store.statuses?.[reviewOnly.store.pr.headSha].state, "failure");
 
   // The author's commit settles the finding, and the reviewer resolves it
   authorCommits(reviewOnly, "Math.min(n * 2, LIMIT)");
@@ -495,6 +519,7 @@ test("with only autoreview, findings wait for the author until their commits set
   assert.equal(status(reviewOnly.store.threads[0]), "resolved");
   assert.equal(later.deferred, 0);
   assert.ok(!reviewOnly.store.pr.labels.includes("needs-author"));
+  assert.equal(reviewOnly.store.statuses?.[reviewOnly.store.pr.headSha].state, "success");
 });
 
 /** Another agent commits, replies in our thread and resolves it, as an outside fixer does. */

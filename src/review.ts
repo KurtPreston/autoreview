@@ -291,7 +291,7 @@ export async function postFindings(
   },
 ): Promise<{ notes: string[]; unshown: string[]; posted: number }> {
   // Lines our findings already sit on; GitHub numbers further threads on a line `#2`, and so on
-  const existing = await run.reviewer.threads(run.number);
+  const existing = findings.length > 0 ? await run.reviewer.threads(run.number) : [];
   const ours = existing.filter((t) => opener(t) === "ours");
   const taken = new Set(ours.map((t) => t.key.replace(/#\d+$/, "")));
 

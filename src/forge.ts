@@ -72,6 +72,14 @@ export interface FailedCheck {
 /** The name autoreview's commit status goes by. */
 export const STATUS_CONTEXT = "autoreview/deliberation";
 
+/** Never point a reply or handoff at a rounded or missing forge ID. */
+export function positiveId(id: number): number {
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new Error(`Expected a positive, safe integer forge ID, got ${id}`);
+  }
+  return id;
+}
+
 export interface Forge {
   /** The login this forge posts as. */
   login(): Promise<string>;
