@@ -39,15 +39,14 @@ export async function checkpoint(run: Run, pr: PullRequest, outcome: Outcome): P
 export async function summarise(
   run: Run,
   pr: PullRequest,
-  { outcome, threads, idle = false }: { outcome: Outcome; threads?: Thread[]; idle?: boolean },
+  { outcome, threads, idle }: { outcome: Outcome; threads: Thread[]; idle: boolean },
 ): Promise<void> {
   const head = run.progress.head;
   const handoff: Handoff = { version: 1, pr: positiveId(run.number), items: [] };
   const deferred: string[] = [];
   const decided: string[] = [];
   const waiting: string[] = [];
-  const allThreads = threads ?? (await run.reviewer.threads(run.number));
-  for (const thread of allThreads) {
+  for (const thread of threads) {
     // Threads autoreview never took part in aren't its to report
     if (!involved(thread)) {
       continue;
@@ -59,7 +58,6 @@ export async function summarise(
       outcome.resolved++;
       const decision = openDecision(thread);
       if (decision) {
-        outcome.decided++;
         decided.push(`- ${where}: ${decision.chose} Alternative: ${decision.alternative}`);
       }
     } else if (forAuthor(run, thread)) {
@@ -67,7 +65,6 @@ export async function summarise(
       deferred.push(`- ${where}: ${first}`);
     } else if (state === "waiting" || (state === "verify" && !run.roles.review)) {
       // Answered, and left for whoever opened it to settle
-      outcome.waiting++;
       waiting.push(`- ${where}: ${first}`);
     }
   }
@@ -84,14 +81,25 @@ export async function summarise(
       handoff.items.push({ kind: "ci", commentId: positiveId(comment.id) });
       deferred.push(`- CI checks: ${first}`);
     } else if (marker.decision) {
-      outcome.decided++;
       decided.push(
         `- CI checks: ${marker.decision.chose} Alternative: ${marker.decision.alternative}`,
       );
     }
   }
   outcome.deferred = handoff.items.length;
-  if (idle && summaryCurrent(comments, allThreads, { head, baseRef: pr.baseRef, handoff })) {
+  outcome.decided = decided.length;
+  outcome.waiting = waiting.length;
+
+  // A same-head resolution or acknowledgement can clear a label without any agent work.
+  const staleDefer =
+    run.accepted.size > 0 && pr.labels.includes(run.config.deferLabel) && !outcome.deferred;
+  const staleDecision = pr.labels.includes(run.config.decisionLabel) && !outcome.decided;
+  if (
+    idle &&
+    !staleDefer &&
+    !staleDecision &&
+    summaryCurrent(comments, threads, { head, baseRef: pr.baseRef, handoff })
+  ) {
     await label(run, pr, { name: run.config.deferLabel, on: outcome.deferred > 0 });
     outcome.skipped = "nothing new to review or answer";
     return;

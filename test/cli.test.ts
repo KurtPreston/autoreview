@@ -57,22 +57,23 @@ async function pullRequest(
   const baseSha = git(work, "rev-parse", "main");
   execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", head]);
 
-  // The stub answers reads from what's above, and accepts every write
+  // Reflect replies on later reads so the final thread scan sees the fixer's answers.
+  const comments: StubReviewComment[] = lines.map((line, index) => ({
+    id: 10 + index,
+    body: "Doubling overflows.",
+    user: { login: "kurt" },
+    path: "a.ts",
+    position: line,
+    original_position: line,
+    resolver: null,
+    created_at: "2026-01-01T00:00:00Z",
+  }));
   const routes: Record<string, unknown> = {
     "/user": { login: "fixer-bot" },
     "/repos/o/r/pulls": [],
     "/repos/o/r/pulls/7.diff": git(work, "diff", "main..ferns"),
     "/repos/o/r/pulls/7/reviews": [{ id: 1, state: "COMMENT" }],
-    "/repos/o/r/pulls/7/reviews/1/comments": lines.map((line, index) => ({
-      id: 10 + index,
-      body: "Doubling overflows.",
-      user: { login: "kurt" },
-      path: "a.ts",
-      position: line,
-      original_position: line,
-      resolver: null,
-      created_at: "2026-01-01T00:00:00Z",
-    })),
+    "/repos/o/r/pulls/7/reviews/1/comments": comments,
     "/repos/o/r/issues/7/comments": [],
   };
   const writes: Write[] = [];
@@ -89,6 +90,17 @@ async function pullRequest(
         body: text ? JSON.parse(text) : undefined,
       };
       writes.push(write);
+      const reply = /^\/repos\/o\/r\/pulls\/7\/comments\/(\d+)\/replies$/.exec(path);
+      if (reply) {
+        const target = comments.find((comment) => comment.id === Number(reply[1]));
+        assert.ok(target && write.body?.body);
+        comments.push({
+          ...target,
+          id: 10 + comments.length,
+          user: { login: "fixer-bot" },
+          body: write.body.body,
+        });
+      }
       onWrite?.(write, origin);
       response.writeHead(200, { "Content-Type": "application/json" }).end("{}");
     } else if (path === "/repos/o/r/pulls/7") {

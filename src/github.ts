@@ -47,14 +47,23 @@ interface RawComment {
   user: (User & { type?: string }) | null;
   created_at: string;
 }
+interface RawReview {
+  id: number;
+  body: string | null;
+  state: string;
+  user: (User & { type?: string }) | null;
+  submitted_at?: string | null;
+}
 interface RawThread {
   id: string;
   isResolved: boolean;
+  resolvedBy?: User | null;
   path: string;
   line: number | null;
   originalLine: number | null;
   diffSide: "LEFT" | "RIGHT";
   comments: {
+    pageInfo: { hasNextPage: boolean; endCursor: string | null };
     nodes: {
       fullDatabaseId: string | number | null;
       body: string;
@@ -171,6 +180,11 @@ export class GitHub implements Forge {
         cursor,
       });
       const { pageInfo, nodes } = page.repository.pullRequest.reviewThreads;
+      for (const thread of nodes) {
+        if (thread.comments.pageInfo.hasNextPage) {
+          await this.#remainingComments(thread);
+        }
+      }
       raw.push(...nodes);
       cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
     } while (cursor);
@@ -184,6 +198,20 @@ export class GitHub implements Forge {
     return threads;
   }
 
+  // The last comment on the first page isn't necessarily the author's final word.
+  async #remainingComments(thread: RawThread): Promise<void> {
+    const query = await readFile(new URL("thread-comments.graphql", QUERIES), "utf8");
+    let { pageInfo } = thread.comments;
+    while (pageInfo.hasNextPage) {
+      const { node } = await this.#graphql<{ node: Pick<RawThread, "comments"> }>(query, {
+        id: thread.id,
+        cursor: pageInfo.endCursor,
+      });
+      thread.comments.nodes.push(...node.comments.nodes);
+      pageInfo = node.comments.pageInfo;
+    }
+  }
+
   async comments(number: number): Promise<Comment[]> {
     const raw = await this.#pages<RawComment>(`${this.#repo}/issues/${number}/comments`);
     return raw.map((c) => ({
@@ -193,6 +221,20 @@ export class GitHub implements Forge {
       body: c.body,
       createdAt: c.created_at,
     }));
+  }
+
+  async reviews(number: number): Promise<Comment[]> {
+    const raw = await this.#pages<RawReview>(`${this.#repo}/pulls/${number}/reviews`);
+    return raw
+      .filter((r) => r.state.toUpperCase() !== "PENDING" && Boolean(r.body?.trim()))
+      .map((r) => ({
+        id: r.id,
+        author: r.user?.login ?? "ghost",
+        bot: r.user?.type === "Bot",
+        body: r.body ?? "",
+        createdAt: r.submitted_at ?? "",
+      }))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id - b.id);
   }
 
   async review(
@@ -466,6 +508,7 @@ function toThread(raw: RawThread, seen: Map<string, number>): Thread {
     line,
     side,
     resolved: raw.isResolved,
+    resolvedBy: raw.resolvedBy?.login,
     comments: raw.comments.nodes.map((c) => ({
       id: positiveId(Number(c.fullDatabaseId)),
       author: c.author?.login ?? "ghost",

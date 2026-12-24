@@ -100,6 +100,7 @@ export function setup(
   script: Script,
   options: {
     config?: object;
+    decisionMakers?: string[];
     seed?: (store: Store) => void;
     signal?: AbortSignal;
     fixCutoff?: AbortSignal;
@@ -131,6 +132,7 @@ export function setup(
     diff: git(work, "diff", "main..ferns"),
     threads: [],
     comments: [],
+    reviews: [],
     nextId: 1,
   };
   options.seed?.(store);
@@ -167,6 +169,7 @@ export function setup(
     return deliberate({
       number: 7,
       config,
+      decisionMakers: options.decisionMakers,
       checkout,
       reviewer: new MemoryForge(store, "reviewer-bot"),
       fixer: new MemoryForge(store, "fixer-bot"),

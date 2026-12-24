@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { AgentTimeoutError } from "./agent.ts";
 import { CONFIG_FILE, type FolderConfig } from "./config.ts";
+import { collectDecisions } from "./decisions.ts";
 import type { Comment, PullRequest, Thread } from "./forge.ts";
 import { commentFingerprint, type FixedComment, PushRejected } from "./git.ts";
 import type { Outcome, Run } from "./loop.ts";
@@ -10,15 +11,17 @@ import { compose, type Marker } from "./markers.ts";
 import { common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
 import type { Answer } from "./schemas.ts";
 import { latestPerson, status } from "./status.ts";
-import { decisionText, describe, exchanges, notice, ruled } from "./threads.ts";
+import { decisionText, describe, exchanges, notice, ruled, sameLatest } from "./threads.ts";
 
 /** Publish each answer before starting the next thread. */
 export async function fixRound(
   run: Run,
   pr: PullRequest,
-  { round, outcome }: { round: number; outcome: Outcome },
+  { round, outcome, threads: initial }: { round: number; outcome: Outcome; threads?: Thread[] },
 ): Promise<string | undefined> {
-  let threads = (await run.reviewer.threads(run.number)).filter((t) => status(t) === "fix");
+  let threads = (initial ?? (await collectDecisions(run, pr)).threads).filter(
+    (t) => status(t) === "fix",
+  );
   if (round === 1 && outcome.commits.length === 0 && threads.length > 0) {
     const recovery = await recoverMissingReply(run, pr, threads);
     if (recovery.stopped) {
@@ -35,7 +38,14 @@ export async function fixRound(
     });
   }
   let deny: string[] | undefined;
-  for (const [index, thread] of threads.entries()) {
+  for (const [index, candidate] of threads.entries()) {
+    const thread =
+      index === 0
+        ? candidate
+        : (await collectDecisions(run, pr)).threads.find((t) => t.id === candidate.id);
+    if (!thread || status(thread) !== "fix") {
+      continue;
+    }
     const latest = thread.comments.at(-1);
 
     // A thread that keeps going back and forth goes to the author, unless the reviewer ruled
@@ -98,11 +108,21 @@ export async function fixRound(
         throw new Error(`checkout still dirty after ${position} timed out`, { cause: error });
       }
       const minutes = run.config.agentTimeoutMinutes;
-      await notice(
-        run,
-        thread,
-        `The fixer timed out after ${minutes} ${minutes === 1 ? "minute" : "minutes"}. I discarded its unfinished changes and left this thread for you. Reply here to ask the fixer to try again.`,
-      );
+      const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
+      if (current && status(current) === "fix" && sameLatest(current, latest)) {
+        await notice(
+          run,
+          current,
+          `The fixer timed out after ${minutes} ${minutes === 1 ? "minute" : "minutes"}. I discarded its unfinished changes and left this thread for you. Reply here to ask the fixer to try again.`,
+        );
+      }
+      continue;
+    }
+
+    // Reconcile before publishing in case the author settled or updated this thread mid-fix
+    const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
+    if (!current || status(current) !== "fix" || !sameLatest(current, latest)) {
+      await run.checkout.discard();
       continue;
     }
 
@@ -111,12 +131,12 @@ export async function fixRound(
     if ("stopped" in result) {
       return result.stopped;
     } else if ("rejected" in result) {
-      await notice(run, thread, result.rejected);
+      await notice(run, current, result.rejected);
       continue;
     } else if (run.push && result.commit) {
       await run.progress.round(round, `pushed fix for ${position}`, result.commit);
     }
-    await answerThread(run, { thread, ...result });
+    await answerThread(run, { thread: current, ...result });
   }
   return undefined;
 }
@@ -187,7 +207,7 @@ async function recoverMissingReply(
       stopped: `${pr.headRef} moved during the run; review the new head`,
     };
   }
-  const fresh = await run.reviewer.threads(run.number);
+  const fresh = (await collectDecisions(run, pr)).threads;
   const current = fresh.find((thread) => thread.id === candidate.id);
   if (current && status(current) === "fix" && matchesFixed(current, fixed)) {
     await answerThread(run, {

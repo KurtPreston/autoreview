@@ -1,8 +1,8 @@
 /** Helpers for reading and posting in threads, shared by the deliberation's steps. */
 import type { Run } from "./loop.ts";
-import type { Forge, Thread } from "./forge.ts";
+import type { Comment, Forge, Thread } from "./forge.ts";
 import { compose, plainText, readMarker, type Marker, type Role } from "./markers.ts";
-import { deferredNow, openFinding, opener, status } from "./status.ts";
+import { deferredNow, isHuman, openFinding, opener, status } from "./status.ts";
 import type { Decision } from "./schemas.ts";
 
 /** How much diff an agent's task carries before it is cut. */
@@ -56,7 +56,12 @@ export function forAuthor(run: Run, thread: Thread): boolean {
  * someone else speaks in the thread, as in `status()`.
  */
 export function closedEarly(run: Run, thread: Thread): boolean {
-  if (run.roles.fix || !thread.resolved || opener(thread) !== "ours") {
+  if (
+    run.roles.fix ||
+    !thread.resolved ||
+    run.accepted.has(thread.id) ||
+    opener(thread) !== "ours"
+  ) {
     return false;
   }
   if (deferredNow(thread)) {
@@ -86,10 +91,16 @@ export function describe(thread: Thread): string {
       const marker = readMarker(comment.body);
       const who = marker
         ? `${marker.role === "reviewer" ? "Reviewer" : "Fixer"} (${marker.kind}${marker.value ? `, ${marker.value}` : ""})`
-        : `${comment.author} (${comment.bot ? "a bot" : "a person"})`;
+        : `${comment.author} (${isHuman(comment) ? "a person" : "a bot"})`;
       return `**${who}:**\n\n${plainText(comment.body)}`;
     })
     .join("\n\n");
+}
+
+/** Whether a thread's latest comment is still the same one an agent answered. */
+export function sameLatest(thread: Thread, previous?: Comment): boolean {
+  const latest = thread.comments.at(-1);
+  return latest?.id === previous?.id && latest?.body === previous?.body;
 }
 
 /** Throw away anything a read-only agent changed. */

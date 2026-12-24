@@ -43,6 +43,18 @@ export function deferredNow(thread: Thread): boolean {
   return since.some((marker) => marker?.deferred);
 }
 
+/** Whether a comment is from a person rather than a bot, autoreview, or marked automation. */
+export function isHuman(comment: Comment): boolean {
+  const login = comment.author.toLowerCase();
+  return (
+    !comment.bot &&
+    login !== "ghost" &&
+    !login.endsWith("[bot]") &&
+    !readMarker(comment.body) &&
+    !/^\s*(?:#{1,6}\s+)?🤖/u.test(comment.body)
+  );
+}
+
 /** Whether our reviewer posted a finding in this thread that it hasn't accepted since. */
 export function openFinding(thread: Thread): boolean {
   const markers = thread.comments.map((comment) => readMarker(comment.body));
@@ -60,12 +72,12 @@ export function opener(thread: Thread): "ours" | "bot" | "person" {
   if (readMarker(first.body)?.role === "reviewer") {
     return "ours";
   }
-  return first.bot ? "bot" : "person";
+  return isHuman(first) ? "person" : "bot";
 }
 
 /** The latest comment from a person, not a bot nor autoreview, if any. */
 export function latestPerson(thread: Thread): Comment | undefined {
-  return thread.comments.findLast((comment) => !comment.bot && !readMarker(comment.body));
+  return thread.comments.findLast(isHuman);
 }
 
 /**
@@ -75,7 +87,7 @@ export function latestPerson(thread: Thread): Comment | undefined {
 export function openDecision(thread: Thread): Decision | undefined {
   const markers = thread.comments.map((comment) => readMarker(comment.body));
   const index = markers.findLastIndex((marker) => marker?.decision);
-  if (index === -1 || markers.slice(index + 1).some((marker) => marker === undefined)) {
+  if (index === -1 || thread.comments.slice(index + 1).some(isHuman)) {
     return undefined;
   }
   return markers[index]?.decision;

@@ -10,11 +10,18 @@ query ($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         nodes {
           id
           isResolved
+          resolvedBy {
+            login
+          }
           path
           line
           originalLine
           diffSide
           comments(first: 100) {
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
             nodes {
               fullDatabaseId
               body

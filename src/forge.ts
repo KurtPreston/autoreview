@@ -37,6 +37,7 @@ export interface Thread {
   /** Which side of the diff the line is on. */
   side: "new" | "old";
   resolved: boolean;
+  resolvedBy?: string;
   /** Oldest first; the first opened the thread. */
   comments: Comment[];
 }
@@ -91,6 +92,8 @@ export interface Forge {
   threads(number: number): Promise<Thread[]>;
   /** Top-level conversation comments, oldest first. */
   comments(number: number): Promise<Comment[]>;
+  /** Submitted pull request review bodies, oldest first. */
+  reviews(number: number): Promise<Comment[]>;
   /** Post a review as one batch: a summary and inline comments. */
   review(
     number: number,

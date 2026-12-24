@@ -17,7 +17,7 @@ If the thread has gone back and forth, answer the latest comment. Your reply is 
 The thread may come from another bot or a person rather than the reviewer. Weigh it the same way:
 
 - If you agree, but the fix would materially change the pull request's structure or behaviour, such as its design, a public interface, or what it does for users, `defer`: explain the change you'd make, and the commenter is asked to decide.
-- A person's instruction in the thread takes precedence over your own preference.
+- Respect the human decisions above before weighing other suggestions. For a rejected change, `reply` instead of applying it or asking the author to decide again.
 
 ## Answer
 

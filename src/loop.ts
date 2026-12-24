@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import type { Usage } from "./agent.ts";
 import type { Config } from "./config.ts";
 import { contextFor, type Convention } from "./context.ts";
+import { collectDecisions } from "./decisions.ts";
 import type { Forge, PullRequest, Thread } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
 import { instructionsFor, type Instruction } from "./instructions.ts";
@@ -33,6 +34,8 @@ export interface Agents {
 /** Everything one run needs. */
 export interface Deliberation {
   number: number;
+  /** Additional human logins supplied by the operator, not the PR checkout. */
+  decisionMakers?: string[];
   config: Config;
   /** A checkout autoreview owns, at the pull request's head. */
   checkout: Checkout;
@@ -81,6 +84,8 @@ export interface Roles {
 
 /** A deliberation under way, with the roles its labels ask for. */
 export interface Run extends Deliberation {
+  authorComments?: string;
+  accepted: Set<string>;
   roles: Roles;
   /** Last head covered by review or a completed verification, for a checkpoint. */
   reviewedHead?: string;
@@ -180,6 +185,7 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
   const prepareEnvironment = memoizedSetup(input);
   const run = {
     ...input,
+    accepted: new Set<string>(),
     prepareEnvironment,
     reviewer: until(input.reviewer, signal),
     fixer: until(input.fixer, signal),
@@ -356,7 +362,14 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   const { number, checkout, roles } = run;
 
   // Recheck what the author's new commits settle, and review them
-  const { previous, resume, reviewUnverified } = await reviewHistory(run, pr);
+  const comments = await run.reviewer.comments(number);
+  let { settled, threads } = await collectDecisions(run, pr, { comments });
+  const refresh = async (): Promise<void> => {
+    const latest = await collectDecisions(run, pr);
+    settled ||= latest.settled;
+    threads = latest.threads;
+  };
+  const { previous, resume, reviewUnverified } = await reviewHistory(run, pr, comments);
   if (roles.review && resume) {
     run.reviewedHead = resume.reviewedHead;
     run.round = resume.round;
@@ -374,7 +387,8 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
   }
   if (changes?.recheck) {
-    await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff });
+    await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff, threads });
+    await refresh();
   }
   const unverifiedRound = reviewUnverified ? (resume?.round ?? 1) : undefined;
   const reviewed = changes
@@ -384,9 +398,12 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
         roundChanges: unverifiedRound !== undefined,
       })
     : false;
+  if (reviewed) {
+    await refresh();
+  }
   if (roles.review) {
     run.reviewedHead = reviewUnverified ? pr.headSha : (resume?.reviewedHead ?? pr.headSha);
-    if (unverifiedRound !== undefined && !(await hasRoundWork(run))) {
+    if (unverifiedRound !== undefined && !hasRoundWork(run, threads)) {
       run.round = unverifiedRound + 1;
       run.nextRound = undefined;
     }
@@ -398,10 +415,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   let rounds = 0;
   let ciActed = false;
   let beforeCi = { ...pr, headSha: run.progress.head };
-  let threads: Thread[] = [];
   for (let pass = 0; pass < 2; pass++) {
     const headBeforeRounds = run.progress.head;
-    const roundResult = await runRounds(run, pr, outcome);
+    const roundResult = await runRounds(run, pr, { outcome, threads });
     if (roundResult.stopped) {
       return { ...outcome, stopped: roundResult.stopped };
     } else if (outcome.paused) {
@@ -424,7 +440,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
       ciActed ||= ci.acted;
     }
 
-    threads = await run.reviewer.threads(number);
+    await refresh();
     if (!threads.some((t) => hasMove(run, status(t)))) {
       break;
     }
@@ -439,7 +455,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   await summarise(run, beforeCi, {
     outcome,
     threads,
-    idle: !reviewed && rounds === 0 && !ciActed && !resume,
+    idle: !reviewed && rounds === 0 && !ciActed && !resume && !settled,
   });
   return outcome;
 }
@@ -448,13 +464,12 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
 async function runRounds(
   run: Run,
   pr: PullRequest,
-  outcome: Outcome,
+  { outcome, threads }: { outcome: Outcome; threads: Thread[] },
 ): Promise<{ rounds: number; nextRound: number; stopped?: string }> {
-  const { number, config, checkout, roles } = run;
+  const { config, checkout, roles } = run;
   let rounds = 0;
   let nextRound = run.round ?? 1;
   for (let round = nextRound; round <= config.maxRounds; round++) {
-    const threads = await run.reviewer.threads(number);
     const waiting = threads.filter((t) => hasMove(run, status(t)));
     if (waiting.length === 0) {
       break;
@@ -467,13 +482,18 @@ async function runRounds(
     // The fixer answers, then the reviewer judges the answers
     const start = run.reviewedHead ?? (await checkout.head());
     if (roles.fix) {
-      const stopped = await fixRound(run, pr, { round, outcome });
+      const stopped = await fixRound(run, pr, { round, outcome, threads });
       if (stopped) {
         return { rounds, nextRound, stopped };
       }
     }
     if (roles.review) {
-      await verifyRound(run, pr, { round, start, partial: Boolean(outcome.paused) });
+      await verifyRound(run, pr, {
+        round,
+        start,
+        partial: Boolean(outcome.paused),
+        threads: roles.fix ? undefined : threads,
+      });
       run.reviewedHead = await checkout.head();
     }
     if (outcome.paused) {
@@ -482,12 +502,13 @@ async function runRounds(
     nextRound = round + 1;
     run.round = nextRound;
     run.nextRound = undefined;
+    threads = (await collectDecisions(run, pr)).threads;
   }
 
   // Threads still open at the round cap go to the author before CI repair, so pausing at CI
   // doesn't carry a capped round over to new outside reviews.
   if (nextRound > config.maxRounds) {
-    for (const thread of await run.reviewer.threads(number)) {
+    for (const thread of threads) {
       if (hasMove(run, status(thread))) {
         await notice(
           run,
@@ -531,9 +552,8 @@ function hasMove(run: Run, state: Status): boolean {
 }
 
 /** Whether the current round still has open threads outside `run.nextRound`. */
-async function hasRoundWork(run: Run): Promise<boolean> {
+function hasRoundWork(run: Run, threads: Thread[]): boolean {
   const next = new Set(run.nextRound);
-  const threads = await run.reviewer.threads(run.number);
   return threads.some((thread) => {
     const state = status(thread);
     if (!hasMove(run, state)) {
