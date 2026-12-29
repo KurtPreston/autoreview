@@ -115,23 +115,22 @@ export class FolderConfigs {
 
   /**
    * The folders moved during the run, each with the folder whose starting file it took. They're
-   * replayed from the run's commits, then the working tree: a folder without a starting file is
-   * moved from another once it has that folder's starting file word for word, that folder has
-   * lost it, and no other folder that lost an identical file could be its source. A move, once
-   * made, stays.
+   * replayed along the first-parent history from the starting commit to `HEAD`, then the working
+   * tree, so merge commits contribute only their resulting tree and never intermediate base-only
+   * commits. A folder without a starting file is moved from another once it has that folder's
+   * starting file word for word, that folder has lost it, and no other folder that lost an
+   * identical file could be its source. A move, once made, stays.
    */
   async #moves(): Promise<Map<string, string>> {
     const starting = await this.#tree(this.#sha);
     const commits = (
-      await this.#checkout.git("rev-list", "--reverse", "--topo-order", `${this.#sha}..HEAD`)
+      await this.#checkout.git("rev-list", "--reverse", "--first-parent", `${this.#sha}..HEAD`)
     )
       .split("\n")
       .filter(Boolean);
-    const states = [...commits.map((commit) => this.#tree(commit)), this.#workingTree()];
     const branch = await this.#branchFolders();
     const moves = new Map<string, string>();
-    for (const state of states) {
-      const present = await state;
+    const replay = (present: Map<string, string>) => {
       const lost = [...branch].filter((folder) => !present.has(folder));
       for (const [folder, blob] of present) {
         if (starting.has(folder) || moves.has(folder)) {
@@ -142,7 +141,11 @@ export class FolderConfigs {
           moves.set(folder, sources[0]);
         }
       }
+    };
+    for (const commit of commits) {
+      replay(await this.#tree(commit));
     }
+    replay(await this.#workingTree());
     return moves;
   }
 

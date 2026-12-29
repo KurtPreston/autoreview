@@ -1331,6 +1331,90 @@ test("keeps the starting folder config snapshot after a conflict merge changes a
   assert.match(tasks[2], /## Your fix failed the checks[\s\S]*\$ \(in pkg\) test -f ok\.txt/);
 });
 
+test("a base-side temporary folder move absent from the conflict merge does not bind later PR fixes", async () => {
+  const { store, work, calls, run } = setup({
+    fix: [
+      (dir) => {
+        writeFileSync(join(dir, "pkg/b.ts"), "export const b = 4;\n");
+        git(dir, "add", "pkg/b.ts");
+        return {
+          action: "fix",
+          body: "Resolved pkg/b.ts conflict.",
+          commit: "Merge main and resolve pkg/b.ts conflict",
+        };
+      },
+      (dir) => {
+        // Touch tmp-pkg/ without pkg/'s check marker: must not inherit pkg/'s starting check
+        mkdirSync(join(dir, "tmp-pkg"), { recursive: true });
+        writeFileSync(join(dir, "tmp-pkg/helper.ts"), "export const h = 1;\n");
+        return {
+          action: "fix",
+          body: "Added helper in tmp-pkg.",
+          commit: "Add tmp-pkg helper",
+        };
+      },
+    ],
+    review: [
+      {
+        summary: "Add helper.",
+        findings: [
+          {
+            path: "pkg/b.ts",
+            line: 1,
+            severity: "major",
+            body: "Add helper in tmp-pkg/helper.ts.",
+            forAuthor: false,
+          },
+        ],
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+
+  // main starts with a folder check in pkg/
+  git(work, "checkout", "--quiet", "main");
+  mkdirSync(join(work, "pkg"), { recursive: true });
+  writeFileSync(join(work, "pkg/.autoreview.json"), '{"checks":["test -f ok.txt"]}\n');
+  writeFileSync(join(work, "pkg/ok.txt"), "");
+  writeFileSync(join(work, "pkg/b.ts"), "export const b = 1;\n");
+  git(work, "add", "pkg");
+  git(work, "commit", "--quiet", "-m", "Add pkg with check");
+  const ancestor = git(work, "rev-parse", "HEAD");
+
+  // PR branch forks from that ancestor and edits pkg/b.ts
+  git(work, "checkout", "--quiet", "ferns");
+  git(work, "merge", "--quiet", "--no-ff", ancestor, "-m", "Sync pkg");
+  writeFileSync(join(work, "pkg/b.ts"), "export const b = 2;\n");
+  git(work, "add", "pkg/b.ts");
+  git(work, "commit", "--quiet", "-m", "PR edits pkg/b.ts");
+  const startHead = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "ferns");
+
+  // main temporarily moves pkg -> tmp-pkg, moves it back, and conflicts on pkg/b.ts
+  git(work, "checkout", "--quiet", "main");
+  git(work, "mv", "pkg", "tmp-pkg");
+  git(work, "commit", "--quiet", "-m", "Temporarily move pkg to tmp-pkg");
+  git(work, "mv", "tmp-pkg", "pkg");
+  git(work, "commit", "--quiet", "-m", "Restore pkg from tmp-pkg");
+  writeFileSync(join(work, "pkg/b.ts"), "export const b = 3;\n");
+  git(work, "add", "pkg/b.ts");
+  git(work, "commit", "--quiet", "-m", "Main edits pkg/b.ts");
+  const baseSha = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "main");
+
+  git(work, "checkout", "--quiet", "--detach", startHead);
+  store.pr.headSha = startHead;
+  store.pr.baseSha = baseSha;
+  store.diff = git(work, "diff", "--no-color", `${baseSha}...HEAD`);
+  followCheckout(store, new Checkout(work));
+
+  const outcome = await run();
+  assert.equal(calls.fix, 2);
+  assert.equal(outcome.commits.length, 2);
+  assert.equal(outcome.resolved, 1);
+  assert.equal(outcome.deferred, 0);
+});
+
 test("preserves a deferred conflict handoff across unrelated author commits and retires it once clean", async () => {
   const { store, work, calls, run } = setup({
     fix: [
