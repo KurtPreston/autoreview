@@ -180,7 +180,9 @@ export async function publishFix(
 
   if (run.push) {
     try {
-      if (!(await run.checkout.push(pr.headBranch ?? pr.headRef, { expected: published }))) {
+      if (
+        !(await run.checkout.push(pr.headBranch ?? pr.headRef, { commit, expected: published }))
+      ) {
         await restorePublished(run.checkout, published, "the remote branch moving");
         return { stopped: `${pr.headRef} moved during the run; review the new head` };
       }

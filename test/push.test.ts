@@ -5,10 +5,11 @@ import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
+import { Checkout } from "../src/git.ts";
 import { status } from "../src/loop.ts";
 import { readMarker } from "../src/markers.ts";
 import { HostExecution } from "../src/processes.ts";
-import { finding, fix, git, key, setup, verdict } from "./harness.ts";
+import { finding, fix, git, key, repository, setup, verdict } from "./harness.ts";
 
 function rejectPushes(origin: string): string {
   const hook = join(origin, "hooks", "pre-receive");
@@ -186,4 +187,70 @@ test("a transport failure is not a rejection and does not expose the remote URL"
   await assert.rejects(run(), /Git push failed without a rejection report/);
   assert.equal(store.statuses?.[store.pr.headSha].state, "error");
   assert.doesNotMatch(JSON.stringify(store), /private-diagnostic/);
+});
+
+test("publishes the validated commit SHA even if HEAD moves before push", async (t) => {
+  const originalCommitAll = Checkout.prototype.commitAll;
+  let validated = "";
+  let rogue = "";
+  const pushes = t.mock.method(Checkout.prototype, "push");
+  t.mock.method(
+    Checkout.prototype,
+    "commitAll",
+    async function (this: Checkout, ...args: Parameters<Checkout["commitAll"]>) {
+      const sha = await originalCommitAll.apply(this, args);
+      if (sha) {
+        validated = sha;
+        // Simulate a surviving process moving HEAD between validation and publication.
+        writeFileSync(join(this.dir, "rogue.txt"), "must not be pushed\n");
+        git(this.dir, "add", "rogue.txt");
+        git(this.dir, "commit", "--quiet", "-m", "Rogue commit");
+        rogue = git(this.dir, "rev-parse", "HEAD");
+      }
+      return sha;
+    },
+  );
+
+  const { origin, store, run } = setup({
+    review: [{ summary: "Problem.", findings: [finding] }],
+    fix: [fix("n * 3")],
+    verify: [verdict("resolved")],
+  });
+  const startHead = store.pr.headSha;
+  const outcome = await run();
+
+  assert.ok(validated);
+  assert.notEqual(rogue, validated);
+  assert.deepEqual(outcome.commits, [validated]);
+  assert.equal(git(origin, "rev-parse", "ferns"), validated);
+  assert.equal(git(origin, "ls-tree", "ferns", "rogue.txt"), "");
+  assert.deepEqual(pushes.mock.calls[0].arguments, [
+    "ferns",
+    { commit: validated, expected: startHead },
+  ]);
+});
+
+test("Checkout.push honors an explicit commit across isolation and refuses non-fast-forward updates", async (t) => {
+  const { work, origin } = repository();
+  const checkout = new Checkout(work);
+  t.after(() => checkout.close());
+  const start = await checkout.head();
+  const base = git(work, "rev-parse", "main");
+
+  await checkout.isolate(start);
+  writeFileSync(join(checkout.dir, "valid.txt"), "ok\n");
+  const valid = await checkout.commitAll("Valid commit");
+  assert.ok(valid);
+
+  // Move HEAD in the isolated checkout to a non-descendant commit before pushing `valid`.
+  git(checkout.dir, "checkout", "--quiet", "--detach", base);
+  assert.equal(await checkout.push("ferns", { commit: valid, expected: start }), true);
+  assert.equal(git(origin, "rev-parse", "ferns"), valid);
+
+  // Pushing a commit that does not descend from `expected` is refused even when the lease matches.
+  await assert.rejects(
+    checkout.push("ferns", { commit: base, expected: valid }),
+    /Refusing a non-fast-forward push/,
+  );
+  assert.equal(git(origin, "rev-parse", "ferns"), valid);
 });

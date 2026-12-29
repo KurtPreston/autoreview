@@ -86,17 +86,29 @@ async function hasCommit(dir: string, commit: string, signal?: AbortSignal): Pro
 /** The server refused the fix without advancing the branch. */
 export class PushRejected extends Error {}
 
+/** Resolve a commit reference once to an immutable lowercase commit SHA. */
+export async function resolveCommit(dir: string, commit: string): Promise<string> {
+  if (commit.startsWith("-")) {
+    throw new Error(`Invalid commit reference: ${commit}`);
+  }
+  return (await execGit(dir, "rev-parse", "--verify", `${commit}^{commit}`)).trim().toLowerCase();
+}
+
 async function pushFrom(
   dir: string,
   branch: string,
   { commit = "HEAD", expected }: { commit?: string; expected?: string } = {},
 ): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
-  const parent = (await execGit(dir, "rev-parse", `${commit}^`)).trim().toLowerCase();
-  const lease = expected?.toLowerCase() ?? parent;
-  if (lease !== parent) {
+  const sha = await resolveCommit(dir, commit);
+  const lease =
+    expected?.toLowerCase() ?? (await execGit(dir, "rev-parse", `${sha}^`)).trim().toLowerCase();
+  if (expected !== undefined) {
     try {
-      await execGit(dir, "merge-base", "--is-ancestor", lease, commit);
+      if (lease.startsWith("-")) {
+        throw new Error("Invalid expected commit.");
+      }
+      await execGit(dir, "merge-base", "--is-ancestor", lease, sha);
     } catch {
       throw new Error("Refusing a non-fast-forward push.");
     }
@@ -104,7 +116,7 @@ async function pushFrom(
   try {
     // `--force-with-lease=<ref>:<lease>` confirms the remote branch still exists at `lease`
     // and atomically guards the server update against intervening rewinds, advances, or deletion;
-    // because `lease` is an ancestor of `commit`, the server only ever performs a fast-forward.
+    // because `lease` is an ancestor of `sha`, the server only ever performs a fast-forward.
     await exec(
       "git",
       [
@@ -114,7 +126,7 @@ async function pushFrom(
         "--porcelain",
         `--force-with-lease=${ref}:${lease}`,
         "origin",
-        `${commit}:${ref}`,
+        `${sha}:${ref}`,
       ],
       { env: { ...process.env, LC_ALL: "C" } },
     );
@@ -579,8 +591,8 @@ export class Checkout {
   }
 
   /**
-   * Push the checkout's head to a branch, never forcing. Confirms the remote branch still
-   * exists at `expected` (defaulting to the commit's first parent) and guards the update
+   * Push `commit` (defaulting to `HEAD`) to a branch, never forcing. Confirms the remote branch
+   * still exists at `expected` (defaulting to the commit's first parent) and guards the update
    * against intervening movement. Returns false when the branch moved or was deleted.
    */
   async push(
@@ -588,7 +600,7 @@ export class Checkout {
     { commit = "HEAD", expected }: { commit?: string; expected?: string } = {},
   ): Promise<boolean> {
     if (this.#dir !== this.#sourceDir) {
-      const sha = commit === "HEAD" ? await this.head() : commit;
+      const sha = await resolveCommit(this.#dir, commit);
       await execGit(
         this.#sourceDir,
         "fetch",
