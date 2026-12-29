@@ -2,7 +2,7 @@
 # "autofix" a fixer that fixes, replies or defers to the author. Added by autoreview's add.sh.
 # It posts and pushes as github-actions[bot], with the Copilot CLI billed to the organization.
 name: Autoreview
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Autoreview (dispatch PR #{0})', inputs.pr) || 'Autoreview' }}
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('Autoreview (dispatch PR #{0})', inputs.pr) || 'Autoreview' }}"
 
 on:
   pull_request:
