@@ -27,6 +27,8 @@ const COMMIT_LOG_LIMIT = 4_000;
 export interface ConflictResult {
   /** Whether a merge conflict was handled (resolved or deferred). */
   acted: boolean;
+  /** Whether the merge conflict remains deferred to the author on `pr.headSha`. */
+  deferred?: boolean;
   /** The merge commit pushed (or committed in a dry run), when resolved. */
   commit?: string;
   /** Set when the push was rejected because the branch moved. */
@@ -65,7 +67,7 @@ export async function fixConflict(
     .map((comment) => readMarker(comment.body))
     .filter((marker): marker is Marker => marker?.kind === "conflict-fix");
   if (conflictMarkers.some((marker) => marker.head === pr.headSha && marker.deferred)) {
-    return { acted: false };
+    return { acted: false, deferred: true };
   }
   const chain = await ownChain(run.checkout, pr.headSha);
   const attempts = conflictMarkers.filter(
@@ -79,7 +81,7 @@ export async function fixConflict(
         body: `Merge conflicts against \`${pr.baseRef}\` (${names}) remain after ${attempts} consecutive autofix merge attempts, so this is yours to decide.`,
       },
     });
-    return { acted: true };
+    return { acted: true, deferred: true };
   }
 
   // Prepare prompt context and check time/container admission before touching the checkout
@@ -133,7 +135,7 @@ export async function fixConflict(
     const deferred: Answer =
       answer.action === "defer" ? answer : { action: "defer", body: answer.body };
     await postConflictComment(run, pr.headSha, { answer: deferred });
-    return { acted: true };
+    return { acted: true, deferred: true };
   }
 
   // Commit, validate the two-parent merge, and push before posting the comment
@@ -158,7 +160,7 @@ export async function fixConflict(
     await postConflictComment(run, pr.headSha, {
       answer: { action: "defer", body: result.rejected },
     });
-    return { acted: true };
+    return { acted: true, deferred: true };
   } else if (!result.commit) {
     await restoreCheckout(run.checkout, pr.headSha);
     await postConflictComment(run, pr.headSha, {
@@ -167,7 +169,7 @@ export async function fixConflict(
         body: "The merge produced no commit, so these conflicts need the author.",
       },
     });
-    return { acted: true };
+    return { acted: true, deferred: true };
   }
 
   if (run.push) {
@@ -354,7 +356,7 @@ async function handleConflictTimeout(
       body: `The fixer timed out after ${minutes} ${minutes === 1 ? "minute" : "minutes"} while resolving merge conflicts against \`${pr.baseRef}\`. I discarded its unfinished changes and left this for you.`,
     },
   });
-  return { acted: true };
+  return { acted: true, deferred: true };
 }
 
 /** Summarize commits between `base` and `tip` for the conflict-resolution prompt. */

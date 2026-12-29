@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
 import { Checkout } from "../src/git.ts";
 import { readMarker } from "../src/markers.ts";
-import { git, setup } from "./harness.ts";
+import { fix, git, seedFinding, setup, verdict } from "./harness.ts";
 
 const TARGET = "a.ts";
 
@@ -362,6 +362,78 @@ test("treats a conflict deferral or reply as needs-author and skips idle reruns 
   const second = await run();
   assert.equal(calls.fix, 1);
   assert.ok(second.skipped);
+});
+
+test("stops before thread fixes when a conflict is deferred, preserving needs-author until resolved", async () => {
+  const { store, work, calls, run } = setup(
+    {
+      fix: [
+        () => ({ action: "defer", body: "Main and this PR disagree on grow's formula." }),
+        fix("Math.min(n * 2, 100)"),
+      ],
+      review: [{ summary: "Reviewed after author resolved conflict.", findings: [] }],
+      verify: [verdict("resolved")],
+    },
+    { seed: seedFinding },
+  );
+  const startHead = store.pr.headSha;
+  createBaseConflict(work, store);
+
+  // First run: defers conflict and summarizes immediately without fixing the open thread
+  const first = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 0);
+  assert.equal(first.commits.length, 0);
+  assert.equal(first.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "failure");
+  const conflictComment = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.ok(conflictComment);
+  const summary = readMarker(store.comments.at(-1)?.body ?? "");
+  assert.equal(summary?.role, "fixer");
+  assert.deepEqual(summary?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "conflict", commentId: conflictComment.id }],
+  });
+
+  // Rerun on the same conflicted head still skips thread fixes and keeps the conflict handoff
+  const second = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 0);
+  assert.equal(second.commits.length, 0);
+  assert.equal(second.deferred, 1);
+  assert.ok(second.skipped);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "failure");
+
+  // Once the author resolves the conflict, the next run reviews and fixes the open thread
+  git(work, "checkout", "--quiet", "ferns");
+  try {
+    git(work, "merge", "--no-commit", "--no-ff", "--quiet", "main");
+  } catch {
+    // Expected merge conflict
+  }
+  writeFileSync(join(work, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+  git(work, "add", TARGET);
+  git(work, "commit", "--quiet", "-m", "Author resolves merge conflict");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(work, "checkout", "--quiet", "--detach");
+  const resolvedHead = git(work, "rev-parse", "HEAD");
+  store.pr.headSha = resolvedHead;
+  store.diff = git(work, "diff", "main...HEAD");
+
+  const third = await run();
+  assert.equal(calls.review, 1);
+  assert.equal(calls.fix, 2);
+  assert.equal(calls.verify, 1);
+  assert.equal(third.commits.length, 1);
+  assert.equal(third.deferred, 0);
+  assert.equal(third.resolved, 1);
+  assert.ok(!store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[third.commits[0]].state, "success");
 });
 
 test("resolves two successive base advances without an intervening PR commit, then defers on the third", async () => {

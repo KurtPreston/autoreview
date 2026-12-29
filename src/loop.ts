@@ -369,6 +369,15 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     return { ...outcome, stopped: conflict.stopped };
   } else if (outcome.paused) {
     return checkpoint(run, pr, outcome);
+  } else if (conflict.deferred) {
+    const { settled, threads } = await collectDecisions(run, pr);
+    await summarise(run, pr, {
+      outcome,
+      threads,
+      idle: !conflict.acted && !settled,
+      reviewed: false,
+    });
+    return outcome;
   }
   if (conflict.commit) {
     pr = { ...pr, headSha: conflict.commit };

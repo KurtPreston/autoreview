@@ -39,7 +39,12 @@ export async function checkpoint(run: Run, pr: PullRequest, outcome: Outcome): P
 export async function summarise(
   run: Run,
   pr: PullRequest,
-  { outcome, threads, idle }: { outcome: Outcome; threads: Thread[]; idle: boolean },
+  {
+    outcome,
+    threads,
+    idle,
+    reviewed = true,
+  }: { outcome: Outcome; threads: Thread[]; idle: boolean; reviewed?: boolean },
 ): Promise<void> {
   const head = run.progress.head;
   const handoff: Handoff = { version: 1, pr: positiveId(run.number), items: [] };
@@ -137,8 +142,10 @@ export async function summarise(
   const calls = Object.entries(run.usage).map(([model, count]) => `${model} × ${count}`);
   sections.push(`Agent calls: ${calls.join(", ") || "none"}`);
 
-  // Record the head reviewed, so the next run looks only at newer commits
-  const { forge, role } = voice(run);
+  // Record the head reviewed, so the next run looks only at newer commits. When the run stopped
+  // before reviewing (such as a conflict deferral), post as the fixer so later runs still review
+  // this head once the conflict is resolved.
+  const { forge, role } = reviewed ? voice(run) : { forge: run.fixer, role: "fixer" as const };
   const marker: Marker = {
     role,
     kind: "summary",
