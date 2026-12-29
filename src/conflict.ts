@@ -39,7 +39,10 @@ export interface ConflictResult {
   acted: boolean;
   /** Whether the merge conflict remains deferred to the author on `pr.headSha`. */
   deferred?: boolean;
-  /** Existing conflict-deferral comment ID when carrying forward a prior conflict handoff. */
+  /**
+   * Outstanding conflict-deferral comment ID, carried into the summary while the conflict
+   * remains or can't be checked. With `deferred` unset, the run continues past it.
+   */
   deferredCommentId?: number;
   /** The merge commit pushed (or committed in a dry run), when resolved. */
   commit?: string;
@@ -61,29 +64,26 @@ export async function fixConflict(
   pr: PullRequest,
   outcome: Outcome,
 ): Promise<ConflictResult> {
-  if (!run.roles.fix || !run.config.fixConflicts) {
+  // Check mergeability read-only; only a confirmed clean merge retires an outstanding handoff
+  const conflicts = await currentConflicts(run, pr);
+  if (conflicts?.length === 0) {
     return { acted: false };
   }
-  if (
-    !pr.baseSha ||
-    !(await run.checkout.hasCommit(pr.baseSha)) ||
-    (await run.checkout.isAncestor(pr.baseSha, pr.headSha))
-  ) {
-    return { acted: false };
-  }
-  const conflicts = await run.checkout.conflictingFiles(pr.headSha, pr.baseSha);
-  if (conflicts.length === 0) {
-    return { acted: false };
+  const comments = await run.reviewer.comments(run.number);
+  const outstanding = outstandingConflictDeferral(comments);
+
+  // When the merge can't be checked or resolution is off, carry any outstanding handoff into the
+  // summary without merging. Nothing is pushed, so the rest of the run can still go ahead.
+  if (conflicts === undefined || !run.roles.fix || !run.config.fixConflicts) {
+    return { acted: false, deferredCommentId: outstanding?.id };
   }
 
   // Skip if this head already has an active conflict deferral, preserve an outstanding conflict
   // handoff across unrelated commits while the conflict remains, or skip automatic merges when
   // the PR carries the configured defer label for an unrelated reason.
-  const comments = await run.reviewer.comments(run.number);
   const conflictMarkers = comments
     .map((comment) => readMarker(comment.body))
     .filter((marker): marker is Marker => marker?.kind === "conflict-fix");
-  const outstanding = outstandingConflictDeferral(comments);
   if (outstanding && readMarker(outstanding.body)?.head === pr.headSha) {
     return { acted: false, deferred: true, deferredCommentId: outstanding.id };
   }
@@ -437,6 +437,17 @@ async function commitLog(
   } catch {
     return "(unavailable)";
   }
+}
+
+/** Paths conflicting between head and base, or undefined when the base can't be checked. */
+async function currentConflicts(run: Run, pr: PullRequest): Promise<string[] | undefined> {
+  if (!pr.baseSha || !(await run.checkout.hasCommit(pr.baseSha))) {
+    return undefined;
+  }
+  if (await run.checkout.isAncestor(pr.baseSha, pr.headSha)) {
+    return [];
+  }
+  return run.checkout.conflictingFiles(pr.headSha, pr.baseSha);
 }
 
 /**
