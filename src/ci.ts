@@ -123,7 +123,7 @@ export async function fixCi(run: Run, pr: PullRequest, outcome: Outcome): Promis
  * A `ci-fix` comment whose `head` sits in this set counts toward the current streak
  * of consecutive autofix attempts; an author commit starts a new streak.
  */
-async function ownChain(checkout: Checkout, head: string): Promise<Set<string>> {
+export async function ownChain(checkout: Checkout, head: string): Promise<Set<string>> {
   const seen = new Set<string>([head]);
   let sha = head;
   while (await checkout.isOwn(sha)) {

@@ -69,20 +69,33 @@ export async function summarise(
     }
   }
 
-  // Deferrals expire on a push. A CI fix's decision belongs to the head it repaired.
+  // Deferrals expire on a push. A CI or conflict fix's decision belongs to the head it repaired.
   const comments = await run.reviewer.comments(run.number);
+  const runCommits = new Set(outcome.commits);
   for (const comment of comments) {
     const marker = readMarker(comment.body);
-    if (marker?.kind !== "ci-fix" || marker.head !== (marker.deferred ? head : pr.headSha)) {
+    if (marker?.kind !== "ci-fix" && marker?.kind !== "conflict-fix") {
       continue;
     }
+    const matchesHead = marker.deferred
+      ? marker.head === head
+      : marker.head === pr.headSha ||
+        marker.head === head ||
+        (marker.head !== undefined && runCommits.has(marker.head));
+    if (!matchesHead) {
+      continue;
+    }
+    const area = marker.kind === "conflict-fix" ? "Merge conflicts" : "CI checks";
     if (marker.deferred) {
       const first = plainText(comment.body).split("\n")[0];
-      handoff.items.push({ kind: "ci", commentId: positiveId(comment.id) });
-      deferred.push(`- CI checks: ${first}`);
+      handoff.items.push({
+        kind: marker.kind === "conflict-fix" ? "conflict" : "ci",
+        commentId: positiveId(comment.id),
+      });
+      deferred.push(`- ${area}: ${first}`);
     } else if (marker.decision) {
       decided.push(
-        `- CI checks: ${marker.decision.chose} Alternative: ${marker.decision.alternative}`,
+        `- ${area}: ${marker.decision.chose} Alternative: ${marker.decision.alternative}`,
       );
     }
   }
@@ -160,7 +173,7 @@ function summaryCurrent(
         (marker) =>
           marker?.kind === "review" ||
           marker?.kind === "checkpoint" ||
-          (marker?.kind === "ci-fix" && marker.head === head),
+          ((marker?.kind === "ci-fix" || marker?.kind === "conflict-fix") && marker.head === head),
       ) ||
       hasNewerThreadActivity(threads, lastComment)
     ) {
@@ -176,7 +189,9 @@ function summaryCurrent(
         ((marker?.kind === "review" || marker?.kind === "checkpoint") &&
           marker.head === head &&
           marker.baseRef === baseRef) ||
-        (marker?.kind === "ci-fix" && marker.head === head && Boolean(marker.decision)),
+        ((marker?.kind === "ci-fix" || marker?.kind === "conflict-fix") &&
+          marker.head === head &&
+          Boolean(marker.decision)),
     )
   );
 }
@@ -218,7 +233,10 @@ function handoffKey(item: unknown): string | undefined {
     return undefined;
   }
   const { kind, commentId } = item as { kind?: unknown; commentId?: unknown };
-  if ((kind !== "thread" && kind !== "ci") || typeof commentId !== "number") {
+  if (
+    (kind !== "thread" && kind !== "ci" && kind !== "conflict") ||
+    typeof commentId !== "number"
+  ) {
     return undefined;
   }
   return `${kind}:${commentId}`;

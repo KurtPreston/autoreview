@@ -130,7 +130,7 @@ test("folder files are read from the starting commit, shallowest first, for the 
 function monorepo(
   fixes: ((dir: string, task: string) => Answer)[],
   seed: (store: Store) => void = seedThread,
-  options: { trustBase?: boolean } = {},
+  options: { trustBase?: boolean; config?: object } = {},
 ): Setup {
   const nested = setup({ fix: fixes, verify: [verdict("resolved")] }, { seed, ...options });
   const { store, work } = nested;
@@ -301,7 +301,7 @@ test("with configs from the base, a folder the branch moved before the base gave
     seedThread(store);
     Object.assign(store.threads[0], { key: "lib/bar/a.ts:+1", path: "lib/bar/a.ts" });
   };
-  const nested = monorepo([fix, fix], seed, { trustBase: true });
+  const nested = monorepo([fix, fix], seed, { trustBase: true, config: { fixConflicts: false } });
   const { store, work } = nested;
 
   // pkg/bar has code but no file where the branch forks; the branch moves it to lib/bar
