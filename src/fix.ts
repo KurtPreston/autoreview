@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { AgentTimeoutError } from "./agent.ts";
 import { CONFIG_FILE, type FolderConfig } from "./config.ts";
+import { foldersOf } from "./context.ts";
 import { collectDecisions } from "./decisions.ts";
 import type { Comment, PullRequest, Thread } from "./forge.ts";
 import { commentFingerprint, type FixedComment, PushRejected } from "./git.ts";
@@ -88,14 +89,14 @@ export async function fixRound(
         expectedHead: outcome.commits.at(-1) ?? pr.headSha,
         pr,
       });
-      await refresh(run, pr, pending);
+      const stale = await refresh(run, pr, pending);
       if (attempted.length > 1) {
         retryKey = attempted.find((key) => pending.has(key));
         continue;
       }
       const thread = pending.get(attempted[0]);
       const minutes = run.config.agentTimeoutMinutes;
-      if (thread) {
+      if (thread && !stale.has(attempted[0])) {
         await notice(
           run,
           thread,
@@ -108,18 +109,22 @@ export async function fixRound(
 
     // Never publish part of a shared edit if one of its inputs has changed.
     const answers = [{ ...answer, key: answer.key ?? keys[0] }, ...(answer.related ?? [])];
-    await refresh(run, pr, pending);
-    if (answers.some((item) => !pending.has(item.key))) {
+    const stale = await refresh(run, pr, pending);
+    if (answers.some((item) => stale.has(item.key) || !pending.has(item.key))) {
       await run.checkout.discard();
       continue;
     }
-    const selected = answers.map((item) => ({ answer: item, thread: pending.get(item.key)! }));
-    const stopped = await publishTurn(run, pr, { selected, outcome, round, position });
-    if (stopped) {
-      return stopped;
+    const selected = answers.map((item) => ({
+      key: item.key,
+      answer: item,
+      thread: pending.get(item.key)!,
+    }));
+    const published = await publishTurn(run, pr, { selected, outcome, round, position });
+    if (published.stopped) {
+      return published.stopped;
     }
-    for (const item of answers) {
-      pending.delete(item.key);
+    for (const key of published.done) {
+      pending.delete(key);
     }
     if (pending.size) {
       await refresh(run, pr, pending);
@@ -128,20 +133,36 @@ export async function fixRound(
   return undefined;
 }
 
-async function refresh(run: Run, pr: PullRequest, pending: Map<string, Thread>) {
+async function refresh(
+  run: Run,
+  pr: PullRequest,
+  pending: Map<string, Thread>,
+): Promise<Set<string>> {
   const fresh = (await collectDecisions(run, pr)).threads;
+  const stale = new Set<string>();
   for (const [key, thread] of pending) {
     const current = fresh.find((t) => t.id === thread.id);
-    if (!current || status(current) !== "fix" || !sameLatest(current, thread.comments.at(-1))) {
+    if (!current || status(current) !== "fix") {
       pending.delete(key);
+      stale.add(key);
+      continue;
     }
+    if (!sameLatest(current, thread.comments.at(-1))) {
+      stale.add(key);
+    }
+    pending.set(key, current);
   }
+  return stale;
 }
 
 async function fixPrompt(run: Run, pr: PullRequest, pending: Map<string, Thread>) {
+  const allSets = await checkSets(run, [
+    ...new Set([...pending.values()].map((thread) => thread.path)),
+  ]);
   const sections = [];
   for (const [key, thread] of pending) {
-    const sets = await checkSets(run, [thread.path]);
+    const folders = new Set(foldersOf([thread.path]));
+    const sets = allSets.filter((set) => set.folder === "." || folders.has(set.folder));
     const excerpt = await run.checkout.excerpt(thread.path, thread.line);
     sections.push(
       [
@@ -200,12 +221,12 @@ async function publishTurn(
     round,
     position,
   }: {
-    selected: { answer: Answer; thread: Thread }[];
+    selected: { key: string; answer: Answer; thread: Thread }[];
     outcome: Outcome;
     round: number;
     position: string;
   },
-) {
+): Promise<{ stopped?: string; done: string[] }> {
   const result = await publishFix(run, pr, {
     answer: selected[0].answer,
     outcome,
@@ -215,26 +236,28 @@ async function publishTurn(
     onPush: (commit) => run.progress.round(round, `pushed fix for ${position}`, commit),
   });
   if ("stopped" in result) {
-    return result.stopped;
+    return { stopped: result.stopped, done: [] };
   }
-  for (const [index, { thread, answer }] of selected.entries()) {
-    if (index > 0) {
-      const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
-      if (!current || status(current) !== "fix" || !sameLatest(current, thread.comments.at(-1))) {
-        continue;
-      }
+  const targets =
+    "rejected" in result ? selected.filter(({ answer }) => answer.action === "fix") : selected;
+  const done: string[] = [];
+  for (const { key, thread, answer } of targets) {
+    const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
+    if (!current || status(current) !== "fix" || !sameLatest(current, thread.comments.at(-1))) {
+      continue;
     }
     if ("rejected" in result) {
-      await notice(run, thread, result.rejected);
+      await notice(run, current, result.rejected);
     } else {
       const reply =
         !result.commit && answer.action === "fix"
           ? { ...answer, action: "reply" as const }
           : answer;
-      await answerThread(run, { thread, answer: reply, commit: result.commit });
+      await answerThread(run, { thread: current, answer: reply, commit: result.commit });
     }
+    done.push(key);
   }
-  return undefined;
+  return { done };
 }
 
 /** Publish a checked fix, optionally validating the commit before pushing. */
@@ -455,8 +478,8 @@ export async function checked(
     return { action: "defer", body };
   }
   const failed = [
-    keys[0],
-    ...(answer.related ?? []).filter((item) => item.action === "fix").map((item) => item.key),
+    retry.key ?? keys[0],
+    ...(retry.related ?? []).filter((item) => item.action === "fix").map((item) => item.key),
   ];
   return {
     key: failed[0],
