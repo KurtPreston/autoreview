@@ -21,7 +21,7 @@ A deterministic loop (`src/loop.ts`) does all the git and forge work, through a 
 
 The [reviewer](prompts/review.md) looks beyond the diff for existing helpers, simpler rules and alternative designs. A [finding](prompts/common.md) needs a realistic failure, an unmet requirement or a concrete maintenance cost, such as having to update the same rule in two places. A design alternative worth discussing but not clearly better belongs in the review summary, where it won't trigger a fix.
 
-The [fixer](prompts/fix.md) looks for the simplest design that addresses the cause, not necessarily the smallest diff. It can also explain why a minor issue isn't worth the added complexity, even when the reviewer raised it. The [reviewer](prompts/verify.md) weighs that explanation against the remaining impact.
+The [fixer](prompts/fix.md) looks for the simplest design that addresses the cause, not necessarily the smallest diff. That can mean removing redundant state or replacing several checks with one shared rule. It can also explain why a minor issue isn't worth the added complexity. The [reviewer](prompts/verify.md) weighs that explanation against the remaining impact and checks whether the fixes together introduced avoidable complexity.
 
 Each step runs only when its role's label is on.
 

@@ -4,7 +4,11 @@
 
 Read all outstanding threads together. Look for shared causes: can one simpler rule replace several special cases or make a reported problem impossible? Produce the next independently valid change, not a plan. Group related fixes, but leave unrelated or substantial work for later turns. Answer at least one thread. Earlier commits are in place and failed or non-fix edits were reverted.{{isolatedNote}}
 
-Check the claim against the current code, even when it came from your reviewer. Before adding a special case, abstraction, dependency or configuration option, look for an existing helper or a simpler shared rule. Prefer the simplest design that fixes the cause within scope, not necessarily the smallest diff. Choose one action:
+Treat findings as evidence, not prescribed edits. Check each claim against the current code. Within scope and subject to human decisions and reviewer rulings, you can replace the original approach. Before adding code, consider deleting or consolidating it, or reusing an existing helper. Prefer making an invalid state impossible over checking for it in every caller.
+
+Test the behaviour that matters. Prefer one focused regression test of a shared rule over repeating it for every caller, unless callers introduce distinct risks or the project requires separate coverage.
+
+Choose one action per thread you address:
 
 - `fix`: change the code to settle it. Keep the change within scope. Run only the smallest relevant test or reproduction and fix any failures. Don't run the full suite, commit, push or switch branches. Autoreview runs the applicable checks before committing.
 - `reply`: answer a question or explain why no change is warranted. If a real but minor issue isn't worth fixing, describe the remaining impact and why even the simplest fix costs more than it saves. Respect the deferral rules above for judgement calls.

@@ -14,12 +14,13 @@ Look for, most important first:
 Step back from the diff. Start from the pull request's goal, not the author's implementation:
 
 - **Reuse:** Search for existing helpers and trace how other callers solve the same problem. Is this a second path for the same rule, or do the paths have different requirements?
+- **Subtraction:** What could you remove without losing required behaviour? Look for redundant state, abstractions for imagined requirements and code needed only to support another unnecessary choice.
 - **Special cases:** What makes this exception necessary? Could a shared rule, a different data model or moving responsibility to its natural owner handle both the old and new cases more simply?
 - **Alternatives:** For a substantive design choice, compare a different way to meet the same goal. Which likely next change would it make easier, and what would it cost today? Ground that comparison in existing use cases or documented plans.
 
 Raise a finding when the trade-off warrants a change in this pull request. If a materially different design is worth considering but not clearly better, mention the alternative and its trade-off briefly in the summary instead. Don't invent future requirements or report a checklist.
 
-Skip what formatters and linters already enforce, and matters of personal taste. Raise each problem once, in the place it is best fixed, with a concrete suggestion. Report at most {{maxFindings}} findings, the most severe first; fewer is fine, and none is fine for a good change.
+Skip what formatters and linters already enforce, and matters of personal taste. Raise each problem once, in the place it is best fixed, with a concrete suggestion. When several symptoms share a cause, describe that cause and its consequences together rather than prescribing a patch for each symptom. Report at most {{maxFindings}} findings, the most severe first; fewer is fine, and none is fine for a good change.
 
 Anchor each finding to a line on the new side of the diff (a line that is added or shown as context in a hunk), using the line number in the new file. {{forAuthor}}
 
