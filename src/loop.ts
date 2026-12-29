@@ -12,7 +12,7 @@ import { fixRound } from "./fix.ts";
 import { folderContext, FolderConfigs } from "./folders.ts";
 import { postNotice } from "./notice.ts";
 import { Progress } from "./progress.ts";
-import { newChanges, recheck, reviewHistory, reviewNew } from "./review.ts";
+import { newChanges, recheck, reviewHistory, reviewNew, type NewChanges } from "./review.ts";
 import type { Answer, Review, Verification } from "./schemas.ts";
 import { status, type Status } from "./status.ts";
 import { checkpoint, summarise } from "./summary.ts";
@@ -381,7 +381,12 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
   if (conflict.commit) {
     pr = { ...pr, headSha: conflict.commit };
-    const changed = changedFiles(await run.reviewer.diff(number));
+    const changed = [
+      ...new Set([
+        ...changedFiles(await run.reviewer.diff(number)),
+        ...(conflict.resolution?.paths ?? []),
+      ]),
+    ];
     const folders = new FolderConfigs(checkout, run.configSha ?? pr.headSha, pr.headSha);
     const found = await contextFor({ dir: checkout.dir, context: run.config.context, changed });
     run.folders = folders;
@@ -407,7 +412,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     run.round = resume.round;
     run.nextRound = resume.nextRound;
   }
-  let changes: { last?: string; diff: string; recheck: boolean } | undefined;
+  let changes: NewChanges | undefined;
   if (roles.review) {
     if (reviewUnverified && resume?.reviewedHead) {
       const diff = await checkout.diff(resume.reviewedHead, pr.headSha);
@@ -415,7 +420,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
         changes = { last: resume.reviewedHead, diff, recheck: false };
       }
     } else if (!resume?.reviewedHead) {
-      changes = await newChanges(run, pr, previous);
+      changes = await newChanges(run, pr, { previous, resolution: conflict.resolution });
     }
   }
   if (changes?.recheck) {

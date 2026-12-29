@@ -24,6 +24,14 @@ export const MAX_CONFLICT_ATTEMPTS = 2;
 
 const COMMIT_LOG_LIMIT = 4_000;
 
+/** Details of a resolved merge conflict, carried into the subsequent review. */
+export interface ConflictResolution {
+  /** The pull request head before the conflict-resolution merge commit. */
+  from: string;
+  /** Paths that conflicted when merging the base branch into `from`. */
+  paths: string[];
+}
+
 export interface ConflictResult {
   /** Whether a merge conflict was handled (resolved or deferred). */
   acted: boolean;
@@ -31,6 +39,8 @@ export interface ConflictResult {
   deferred?: boolean;
   /** The merge commit pushed (or committed in a dry run), when resolved. */
   commit?: string;
+  /** Conflicted paths and pre-merge head when resolved, so review inspects both sides. */
+  resolution?: ConflictResolution;
   /** Set when the push was rejected because the branch moved. */
   stopped?: string;
 }
@@ -176,7 +186,11 @@ export async function fixConflict(
     await run.progress.working("Pushed merge conflict resolution", result.commit);
   }
   await postConflictComment(run, result.commit, result);
-  return { acted: true, commit: result.commit };
+  return {
+    acted: true,
+    commit: result.commit,
+    resolution: { from: pr.headSha, paths: conflicts },
+  };
 }
 
 interface MergeProblems {

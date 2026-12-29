@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
 import { Checkout } from "../src/git.ts";
-import { readMarker } from "../src/markers.ts";
+import { compose, readMarker } from "../src/markers.ts";
+import { followCheckout } from "../src/memory.ts";
 import { fix, git, seedFinding, setup, verdict } from "./harness.ts";
 
 const TARGET = "a.ts";
@@ -684,4 +685,124 @@ test("a fixer timeout during conflict resolution aborts the merge and defers to 
   assert.equal(await checkout.merging(), false);
   assert.equal(await checkout.dirty(), false);
   assert.ok(store.pr.labels.includes("needs-author"));
+});
+
+test("reviews a conflict resolution on an already-reviewed PR when taking base drops the file from the PR diff", async () => {
+  const { store, work, calls, reviews, run } = setup({
+    fix: [
+      (dir) => {
+        git(dir, "checkout", "--theirs", TARGET);
+        git(dir, "add", TARGET);
+        return {
+          action: "fix",
+          body: "Merged main by taking main's version of grow.",
+          commit: "Merge main taking base version",
+        };
+      },
+    ],
+    review: [
+      {
+        summary: "Conflict resolution dropped the PR's change.",
+        findings: [
+          {
+            path: TARGET,
+            line: 2,
+            severity: "major",
+            body: "Taking main's version removed the PR's multiplication change.",
+            forAuthor: false,
+          },
+        ],
+      },
+    ],
+  });
+  const startHead = store.pr.headSha;
+  store.comments.push({
+    id: 1,
+    author: "reviewer-bot",
+    body: compose("**Autoreview reviewer** · model", "Looks good.", {
+      role: "reviewer",
+      kind: "review",
+      head: startHead,
+      baseRef: "main",
+    }),
+    createdAt: "",
+  });
+  const baseSha = createBaseConflict(work, store);
+  followCheckout(store, new Checkout(work));
+
+  const outcome = await run();
+  assert.equal(outcome.commits.length, 1);
+  assert.equal(await store.liveDiff?.(), "");
+  assert.equal(calls.review, 1);
+  assert.match(reviews[0], new RegExp(startHead));
+  assert.match(reviews[0], new RegExp(baseSha));
+  assert.match(reviews[0], new RegExp(`- \`${TARGET}\``));
+  assert.match(reviews[0], /- {2}return n \* 2;/);
+  assert.match(reviews[0], /\+ {2}return n \+ n;/);
+  assert.match(reviews[0], /matches the base branch/);
+
+  const reviewComment = store.comments.findLast(
+    (comment) => readMarker(comment.body)?.kind === "review",
+  );
+  assert.equal(readMarker(reviewComment?.body ?? "")?.head, outcome.commits[0]);
+  assert.match(reviewComment?.body ?? "", /Outside the diff, for the author:/);
+  assert.match(reviewComment?.body ?? "", /removed the PR's multiplication change/);
+});
+
+test("reviews a conflict resolution on an already-reviewed PR when keeping the PR side leaves the incremental diff empty", async () => {
+  const { store, work, calls, reviews, run } = setup({
+    fix: [
+      (dir) => {
+        git(dir, "checkout", "--ours", TARGET);
+        git(dir, "add", TARGET);
+        return {
+          action: "fix",
+          body: "Merged main and kept the PR's version of grow.",
+          commit: "Merge main keeping PR version",
+        };
+      },
+      fix("(n + n) * 2"),
+    ],
+    review: [
+      {
+        summary: "Conflict resolution discarded main's change.",
+        findings: [
+          {
+            path: TARGET,
+            line: 2,
+            severity: "major",
+            body: "Keeping ours discarded main's addition change.",
+            forAuthor: false,
+          },
+        ],
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+  const startHead = store.pr.headSha;
+  store.comments.push({
+    id: 1,
+    author: "reviewer-bot",
+    body: compose("**Autoreview reviewer** · model", "Looks good.", {
+      role: "reviewer",
+      kind: "review",
+      head: startHead,
+      baseRef: "main",
+    }),
+    createdAt: "",
+  });
+  const baseSha = createBaseConflict(work, store);
+  followCheckout(store, new Checkout(work));
+
+  const outcome = await run();
+  assert.equal(calls.review, 1);
+  assert.match(reviews[0], new RegExp(startHead));
+  assert.match(reviews[0], new RegExp(baseSha));
+  assert.match(reviews[0], /matches the pre-merge head/);
+  assert.match(reviews[0], /- {2}return n \+ n;/);
+  assert.match(reviews[0], /\+ {2}return n \* 2;/);
+  // Anchors came from the base-side diff so the finding posted inline and was fixed in round 1
+  assert.equal(store.threads.length, 1);
+  assert.equal(store.threads[0].resolved, true);
+  assert.equal(outcome.commits.length, 2);
 });
