@@ -155,10 +155,14 @@ export async function fixConflict(
   }
 
   // Commit, validate the two-parent merge, and push before posting the comment
-  const expectedParents = [pr.headSha.toLowerCase(), pr.baseSha.toLowerCase()];
+  const expectedParents: readonly [string, string] = [
+    pr.headSha.toLowerCase(),
+    pr.baseSha.toLowerCase(),
+  ];
   const result = await publishFix(run, pr, {
     answer,
     outcome,
+    conflictMerge: expectedParents,
     validate: async (commit) => {
       const parents = await run.checkout.parents(commit);
       if (

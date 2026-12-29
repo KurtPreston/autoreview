@@ -113,7 +113,9 @@ test("autoreview's commits carry its trailer, and only its pushes skip a run", a
 
   // A fix commit made through the checkout, by the same identity
   writeFileSync(join(dir, "a.txt"), "two\n");
-  const own = await checkout.commitAll("branch: Fix it", { id: 42, body: "Fix overflow." });
+  const own = await checkout.commitAll("branch: Fix it", {
+    comment: { id: 42, body: "Fix overflow." },
+  });
   assert.ok(own);
   assert.equal(await checkout.isOwn(own), true);
   assert.equal(await checkout.isOwn(person), false);
@@ -162,7 +164,7 @@ test("autoreview's commits carry its trailer, and only its pushes skip a run", a
   assert.equal(await ownPush(checkout, own, {}), false);
   assert.equal(await ownPush(checkout, person, { event: "synchronize" }), false);
 
-  // A merge commit carrying the trailer does not count as a single-commit fixer push
+  // A merge commit carrying only the fixer trailer does not count as an own push
   const tree = (await checkout.git("rev-parse", `${own}^{tree}`)).trim();
   const merge = (
     await checkout.git(
@@ -178,6 +180,94 @@ test("autoreview's commits carry its trailer, and only its pushes skip a run", a
   ).trim();
   assert.equal(
     await ownPush(checkout, merge, { event: "synchronize", sha: merge, before: person }),
+    false,
+  );
+
+  // A conflict-resolution merge with matching parents counts only when before is its first parent
+  const conflictMerge = (
+    await checkout.git(
+      "commit-tree",
+      tree,
+      "-p",
+      person,
+      "-p",
+      legacy,
+      "-m",
+      `Merge\n\nAutoreview: fixer\nAutoreview-Conflict: ${person} ${legacy}`,
+    )
+  ).trim();
+  assert.equal(
+    await ownPush(checkout, conflictMerge, {
+      event: "synchronize",
+      sha: conflictMerge,
+      before: person,
+    }),
+    true,
+  );
+  assert.equal(
+    await ownPush(checkout, conflictMerge, {
+      event: "synchronize",
+      sha: conflictMerge,
+      before: legacy,
+    }),
+    false,
+  );
+
+  // Replaying a conflict-merge trailer onto different parents or a single-parent commit is rejected
+  const replayedMerge = (
+    await checkout.git(
+      "commit-tree",
+      tree,
+      "-p",
+      person,
+      "-p",
+      own,
+      "-m",
+      `Merge\n\nAutoreview: fixer\nAutoreview-Conflict: ${person} ${legacy}`,
+    )
+  ).trim();
+  assert.equal(
+    await ownPush(checkout, replayedMerge, {
+      event: "synchronize",
+      sha: replayedMerge,
+      before: person,
+    }),
+    false,
+  );
+  const cherryPicked = (
+    await checkout.git(
+      "commit-tree",
+      tree,
+      "-p",
+      person,
+      "-m",
+      `Cherry-pick\n\nAutoreview: fixer\nAutoreview-Conflict: ${person} ${legacy}`,
+    )
+  ).trim();
+  assert.equal(
+    await ownPush(checkout, cherryPicked, {
+      event: "synchronize",
+      sha: cherryPicked,
+      before: person,
+    }),
+    false,
+  );
+  const malformedConflict = (
+    await checkout.git(
+      "commit-tree",
+      tree,
+      "-p",
+      person,
+      "-m",
+      "Malformed\n\nAutoreview: fixer\nAutoreview-Conflict: invalid",
+    )
+  ).trim();
+  assert.equal(
+    await ownPush(checkout, malformedConflict, {
+      event: "synchronize",
+      sha: malformedConflict,
+      before: person,
+    }),
     false,
   );
 
@@ -477,15 +567,22 @@ test("checkout detects merge conflicts, checks markers, aborts on discard, and c
   assert.deepEqual(await checkout.conflictMarkerFiles(), []);
   await assert.rejects(checkout.commitAll("feature: Merge main"), /unmerged paths: shared\.txt/);
 
-  // Explicitly staging the resolution lets commitAll create a two-parent merge commit with the trailer
+  // Explicitly staging the resolution lets commitAll create a two-parent merge commit with trailers
   await checkout.git("add", "shared.txt");
   assert.deepEqual(await checkout.unmerged(), []);
   assert.deepEqual(await checkout.conflictMarkerFiles({ staged: true }), []);
-  const merged = await checkout.commitAll("feature: Merge main");
+  const merged = await checkout.commitAll("feature: Merge main", {
+    conflictMerge: [head, conflictBase],
+  });
   assert.ok(merged);
   assert.equal(await checkout.merging(), false);
   assert.equal(await checkout.isOwn(merged), true);
   assert.deepEqual(await checkout.parents(merged), [head, conflictBase]);
+  assert.deepEqual(await checkout.conflictMerge(merged), [head, conflictBase]);
+  assert.equal(
+    await ownPush(checkout, merged, { event: "synchronize", sha: merged, before: head }),
+    true,
+  );
 
   // Staging the original HEAD version of every conflict leaves an unchanged tree, which commitAll rejects
   await checkout.git("checkout", "--quiet", "main");

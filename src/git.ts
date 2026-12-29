@@ -12,6 +12,15 @@ const exec = promisify(execFile);
 /** Marks autoreview's own commits, whichever identity pushed them. */
 export const TRAILER = { key: "Autoreview", value: "fixer" };
 const COMMENT_TRAILER = "Autoreview-Comment";
+const CONFLICT_TRAILER = "Autoreview-Conflict";
+const CONFLICT_TRAILER_RE = /^Autoreview-Conflict:\s*([0-9a-f]{40,64})\s+([0-9a-f]{40,64})$/i;
+
+/** Options for committing changes through a checkout. */
+export interface CommitOptions {
+  comment?: { id: number; body: string };
+  /** Expected `[head, base]` parents for a conflict-resolution merge commit. */
+  conflictMerge?: readonly [string, string];
+}
 
 /** The comment a fix commit answered, identified by its ID and body fingerprint. */
 export interface FixedComment {
@@ -473,7 +482,7 @@ export class Checkout {
     return [...found].sort();
   }
 
-  /** Raw parent SHAs of a commit object. */
+  /** Raw parent SHAs of a commit object, unaffected by shallow grafts. */
   async parents(commit: string): Promise<string[]> {
     const raw = await this.git("cat-file", "commit", `${commit}^{commit}`);
     const header = raw.split("\n\n", 1)[0] ?? "";
@@ -501,10 +510,7 @@ export class Checkout {
    * when nothing changed. Refuses to commit while unmerged index entries remain so
    * `git add -A` cannot silently pick a working-tree version.
    */
-  async commitAll(
-    message: string,
-    comment?: { id: number; body: string },
-  ): Promise<string | undefined> {
+  async commitAll(message: string, options: CommitOptions = {}): Promise<string | undefined> {
     if (!(await this.dirty())) {
       return undefined;
     }
@@ -514,10 +520,17 @@ export class Checkout {
     }
     await this.git("add", "-A");
     const trailers = ["--trailer", `${TRAILER.key}: ${TRAILER.value}`];
-    if (comment !== undefined) {
+    if (options.comment !== undefined) {
       trailers.push(
         "--trailer",
-        `${COMMENT_TRAILER}: ${comment.id} ${commentFingerprint(comment.body)}`,
+        `${COMMENT_TRAILER}: ${options.comment.id} ${commentFingerprint(options.comment.body)}`,
+      );
+    }
+    if (options.conflictMerge !== undefined) {
+      const [head, base] = options.conflictMerge;
+      trailers.push(
+        "--trailer",
+        `${CONFLICT_TRAILER}: ${head.toLowerCase()} ${base.toLowerCase()}`,
       );
     }
     await this.git("commit", "--quiet", "--no-verify", "-m", message, ...trailers);
@@ -533,6 +546,24 @@ export class Checkout {
     const value = (await this.git("log", "-1", format, commit)).trim();
     const match = /^(\d+)\s+([0-9a-f]{64})$/.exec(value);
     return match ? { id: Number(match[1]), fingerprint: match[2] } : undefined;
+  }
+
+  /**
+   * The `[head, base]` parents recorded in a conflict-resolution merge commit's trailer,
+   * an empty array if a conflict trailer is present but malformed, or `undefined` when the
+   * commit carries no conflict trailer or isn't autoreview's.
+   */
+  async conflictMerge(commit: string): Promise<string[] | undefined> {
+    if (!(await this.isOwn(commit))) {
+      return undefined;
+    }
+    const format = `--format=%(trailers:key=${CONFLICT_TRAILER})`;
+    const raw = (await this.git("log", "-1", format, commit)).trim();
+    if (!raw) {
+      return undefined;
+    }
+    const match = CONFLICT_TRAILER_RE.exec(raw);
+    return match ? [match[1].toLowerCase(), match[2].toLowerCase()] : [];
   }
 
   /** Whether a commit object is present in the local repository. */

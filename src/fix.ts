@@ -149,18 +149,23 @@ export async function publishFix(
     answer,
     outcome,
     latest,
+    conflictMerge,
     validate,
   }: {
     answer: Answer;
     outcome: Outcome;
     latest?: Comment;
+    conflictMerge?: readonly [string, string];
     validate?: (commit: string) => Promise<string | undefined>;
   },
 ): Promise<{ answer: Answer; commit?: string } | { rejected: string } | { stopped: string }> {
   if (answer.action !== "fix") {
     return { answer };
   }
-  const commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, latest);
+  const commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, {
+    comment: latest,
+    conflictMerge,
+  });
   if (!commit) {
     return { answer: { action: "reply", body: answer.body, decision: answer.decision } };
   }

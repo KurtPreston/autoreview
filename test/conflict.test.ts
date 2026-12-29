@@ -7,6 +7,7 @@ import { AgentTimeoutError } from "../src/agent.ts";
 import { Checkout } from "../src/git.ts";
 import { compose, readMarker } from "../src/markers.ts";
 import { followCheckout } from "../src/memory.ts";
+import { ownPush } from "../src/trigger.ts";
 import { fix, git, seedFinding, setup, verdict } from "./harness.ts";
 
 const TARGET = "a.ts";
@@ -103,6 +104,14 @@ test("resolves a merge conflict in a two-parent merge commit and reviews the res
   const checkout = new Checkout(work);
   assert.deepEqual(await checkout.parents(merged), [startHead, baseSha]);
   assert.equal(await checkout.isOwn(merged), true);
+  assert.equal(
+    await ownPush(checkout, merged, { event: "synchronize", sha: merged, before: startHead }),
+    true,
+  );
+  assert.equal(
+    await ownPush(checkout, merged, { event: "synchronize", sha: merged, before: baseSha }),
+    false,
+  );
   assert.equal(await checkout.merging(), false);
   assert.equal(store.statuses?.[merged].state, "success");
 
