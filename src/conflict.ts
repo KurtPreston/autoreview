@@ -35,8 +35,9 @@ export interface ConflictResult {
 
 /**
  * Detect merge conflicts between `pr.headSha` and `pr.baseSha` and ask the fixer to resolve
- * them in a merge commit. Already-handled heads are skipped, and more than
- * `MAX_CONFLICT_ATTEMPTS` consecutive conflict-resolution merges defer to the author.
+ * them in a merge commit. Heads with an active conflict deferral are skipped, and after
+ * `MAX_CONFLICT_ATTEMPTS` consecutive conflict-resolution merges the next conflict defers to
+ * the author.
  */
 export async function fixConflict(
   run: Run,
@@ -58,12 +59,12 @@ export async function fixConflict(
     return { acted: false };
   }
 
-  // Skip if this head was already handled; defer if consecutive attempts hit the cap
+  // Skip if this head already has a conflict deferral; defer if consecutive merges hit the cap
   const comments = await run.reviewer.comments(run.number);
   const conflictMarkers = comments
     .map((comment) => readMarker(comment.body))
     .filter((marker): marker is Marker => marker?.kind === "conflict-fix");
-  if (conflictMarkers.some((marker) => marker.head === pr.headSha)) {
+  if (conflictMarkers.some((marker) => marker.head === pr.headSha && marker.deferred)) {
     return { acted: false };
   }
   const chain = await ownChain(run.checkout, pr.headSha);

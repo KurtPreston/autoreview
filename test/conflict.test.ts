@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
 import { Checkout } from "../src/git.ts";
-import { compose, readMarker } from "../src/markers.ts";
+import { readMarker } from "../src/markers.ts";
 import { git, setup } from "./harness.ts";
 
 const TARGET = "a.ts";
@@ -14,10 +14,11 @@ const TARGET = "a.ts";
 function createBaseConflict(
   work: string,
   store: { pr: { baseSha: string; headSha: string } },
+  body = "export function grow(n) {\n  return n + n;\n}\n",
 ): string {
   const head = store.pr.headSha;
   git(work, "checkout", "--quiet", "main");
-  writeFileSync(join(work, TARGET), "export function grow(n) {\n  return n + n;\n}\n");
+  writeFileSync(join(work, TARGET), body);
   git(work, "add", TARGET);
   git(work, "commit", "--quiet", "-m", "Main changes grow");
   const baseSha = git(work, "rev-parse", "HEAD");
@@ -363,57 +364,87 @@ test("treats a conflict deferral or reply as needs-author and skips idle reruns 
   assert.ok(second.skipped);
 });
 
-test("caps consecutive conflict merges at two and defers the third without calling the fixer", async () => {
+test("resolves two successive base advances without an intervening PR commit, then defers on the third", async () => {
   const { store, work, calls, run } = setup({
-    fix: [() => ({ action: "fix", body: "Should not run.", commit: "Merge" })],
-    review: [{ summary: "Reviewed.", findings: [] }],
+    fix: [
+      (dir) => {
+        writeFileSync(
+          join(dir, TARGET),
+          "export function grow(n) {\n  return n * 2; // merge 1\n}\n",
+        );
+        git(dir, "add", TARGET);
+        return { action: "fix", body: "Resolved first conflict.", commit: "Merge main (1)" };
+      },
+      (dir) => {
+        writeFileSync(
+          join(dir, TARGET),
+          "export function grow(n) {\n  return n * 2; // merge 2\n}\n",
+        );
+        git(dir, "add", TARGET);
+        return { action: "fix", body: "Resolved second conflict.", commit: "Merge main (2)" };
+      },
+      () => ({ action: "fix", body: "Should not run.", commit: "Merge main (3)" }),
+    ],
+    review: [
+      { summary: "First merge looks good.", findings: [] },
+      { summary: "Second merge looks good.", findings: [] },
+    ],
   });
   const checkout = new Checkout(work);
-  // Two consecutive own commits recorded as previous conflict-fix merges
-  writeFileSync(join(work, TARGET), "export function grow(n) {\n  return n * 2; // 1\n}\n");
-  const firstMerge = await checkout.commitAll("ferns: First merge");
-  assert.ok(firstMerge);
-  writeFileSync(join(work, TARGET), "export function grow(n) {\n  return n * 2; // 2\n}\n");
-  const secondMerge = await checkout.commitAll("ferns: Second merge");
-  assert.ok(secondMerge);
-  git(work, "push", "--quiet", "origin", `${secondMerge}:refs/heads/ferns`);
-  store.pr.headSha = secondMerge;
-  store.comments.push(
-    {
-      id: 10,
-      author: "fixer",
-      body: compose("Fixer", "Merged 1.", {
-        role: "fixer",
-        kind: "conflict-fix",
-        value: "fix",
-        head: firstMerge,
-      }),
-      createdAt: "",
-    },
-    {
-      id: 11,
-      author: "fixer",
-      body: compose("Fixer", "Merged 2.", {
-        role: "fixer",
-        kind: "conflict-fix",
-        value: "fix",
-        head: secondMerge,
-      }),
-      createdAt: "",
-    },
-  );
-  // Add a third own commit so head doesn't match marker #11 directly, then conflict with main
-  writeFileSync(join(work, TARGET), "export function grow(n) {\n  return n * 2; // 3\n}\n");
-  const thirdHead = await checkout.commitAll("ferns: Tweak");
-  assert.ok(thirdHead);
-  git(work, "push", "--quiet", "origin", `${thirdHead}:refs/heads/ferns`);
-  store.pr.headSha = thirdHead;
-  createBaseConflict(work, store);
+  const startHead = store.pr.headSha;
 
-  const outcome = await run();
-  assert.equal(calls.fix, 0);
-  assert.equal(outcome.deferred, 1);
+  // First base advance: resolves into merge commit M1
+  const base1 = createBaseConflict(work, store, "export function grow(n) {\n  return n + n;\n}\n");
+  const first = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(first.deferred, 0);
+  assert.equal(first.commits.length, 1);
+  const merge1 = first.commits[0];
+  assert.deepEqual(await checkout.parents(merge1), [startHead, base1]);
+  assert.equal(store.statuses?.[merge1].state, "success");
+
+  // Second base advance against M1 with no intervening PR commit: must still resolve into M2
+  store.pr.headSha = merge1;
+  const base2 = createBaseConflict(
+    work,
+    store,
+    "export function grow(n) {\n  return n + n + 0;\n}\n",
+  );
+  const second = await run();
+  assert.equal(calls.fix, 2);
+  assert.equal(second.deferred, 0);
+  assert.equal(second.commits.length, 1);
+  const merge2 = second.commits[0];
+  assert.deepEqual(await checkout.parents(merge2), [merge1, base2]);
+  assert.equal(store.statuses?.[merge2].state, "success");
+
+  // Third base advance against M2 with no intervening PR commit: hits the cap and defers
+  store.pr.headSha = merge2;
+  createBaseConflict(work, store, "export function grow(n) {\n  return n << 1;\n}\n");
+  const third = await run();
+  assert.equal(calls.fix, 2);
+  assert.equal(third.commits.length, 0);
+  assert.equal(third.deferred, 1);
   assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[merge2].state, "failure");
+  const deferral = store.comments.findLast(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.ok(deferral);
+  assert.equal(readMarker(deferral.body)?.deferred, true);
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "conflict", commentId: deferral.id }],
+  });
+
+  // A subsequent rerun on the deferred head suppresses duplicate deferrals
+  const commentsBefore = store.comments.length;
+  const fourth = await run();
+  assert.equal(calls.fix, 2);
+  assert.ok(fourth.skipped);
+  assert.equal(fourth.deferred, 1);
+  assert.equal(store.comments.length, commentsBefore);
 });
 
 test("defers cleanly if the fixer aborts the merge behind the loop's back", async () => {
