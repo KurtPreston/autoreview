@@ -47,28 +47,9 @@ export async function addGitHub(remote: Remote, options: AddOptions): Promise<vo
 
   // Inspect the project's pull request workflows for workflow_run triggers and post-fix dispatch
   const { dispatch, workflows } = await inspectPrWorkflows(repo, log);
-  const workflowRun = workflows.length
-    ? `  # A GitHub Actions CI workflow failed; GitHub suppresses check_suite for its own workflows\n` +
-      `  workflow_run:\n` +
-      `    workflows: [${workflows.map((name) => JSON.stringify(name)).join(", ")}]\n` +
-      `    types: [completed]\n`
-    : "";
 
   // The workflow, with the project's setup when it uses npm
-  await writeNew(
-    join(repo, WORKFLOW),
-    fill(await template("github.yml"), {
-      runsOn: options.runsOn,
-      uses,
-      workflowRun,
-      ...(await projectSetup(options)),
-      copilotPermission: options.devcontainer ? "" : "  copilot-requests: write\n",
-      copilotToken: options.devcontainer
-        ? "${{ secrets.COPILOT_GITHUB_TOKEN }}"
-        : "${{ secrets.COPILOT_GITHUB_TOKEN || github.token }}",
-    }),
-    log,
-  );
+  await writeNew(join(repo, WORKFLOW), await renderGitHubWorkflow(options, uses, workflows), log);
 
   // The config, when there are checks to guess or workflows to start after a fix
   await writeConfig(repo, { ...(await guessConfig(repo)), ...nonEmpty({ dispatch }) }, log);
@@ -91,6 +72,30 @@ export async function addGitHub(remote: Remote, options: AddOptions): Promise<vo
   } else if (Object.values(options.secrets).some(Boolean)) {
     log("GitHub needs no secrets: the workflow's own token posts, pushes and runs Copilot");
   }
+}
+
+/** Render the GitHub Actions workflow for a repository. */
+export async function renderGitHubWorkflow(
+  options: Pick<AddOptions, "repo" | "runsOn" | "setupActions" | "devcontainer">,
+  uses: string,
+  workflows: string[],
+): Promise<string> {
+  const workflowRun = workflows.length
+    ? `  # A GitHub Actions CI workflow failed; GitHub suppresses check_suite for its own workflows\n` +
+      `  workflow_run:\n` +
+      `    workflows: [${workflows.map((name) => JSON.stringify(name)).join(", ")}]\n` +
+      `    types: [completed]\n`
+    : "";
+  return fill(await template("github.yml"), {
+    runsOn: options.runsOn,
+    uses,
+    workflowRun,
+    ...(await projectSetup(options)),
+    copilotPermission: options.devcontainer ? "" : "  copilot-requests: write\n",
+    copilotToken: options.devcontainer
+      ? "${{ secrets.COPILOT_GITHUB_TOKEN }}"
+      : "${{ secrets.COPILOT_GITHUB_TOKEN || github.token }}",
+  });
 }
 
 /**
