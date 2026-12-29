@@ -209,6 +209,9 @@ export async function publishFix(
       run.log(error.message);
       return { rejected: `${error.message} I discarded the unpublished fix.` };
     }
+    // Follow the pushed commit before any cancellable checkout call, so a cancellation that lands
+    // now still marks it stopped
+    await run.progress.moved(commit);
   }
   outcome.commits.push(commit);
   if (

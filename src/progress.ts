@@ -68,6 +68,26 @@ export class Progress {
   }
 
   /**
+   * The pull request moved to `sha`, before any step that cancellation could interrupt. A later
+   * `working` or `round` on the same commit adds the description; an ended run marks it ended.
+   */
+  async moved(sha: string): Promise<void> {
+    const previous = this.#sha;
+    if (sha === previous) {
+      return;
+    }
+    this.#sha = sha;
+    if (this.#ending) {
+      await this.#write(sha, this.#ending);
+      return;
+    }
+    await this.#finish(previous, {
+      state: "success",
+      description: `Superseded by ${sha.slice(0, 7)}`,
+    });
+  }
+
+  /**
    * The run is over: finished, or stopped by something it couldn't handle or a cancellation.
    * The first ending stands, and later updates are ignored.
    */
