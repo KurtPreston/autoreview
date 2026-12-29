@@ -1549,3 +1549,135 @@ test("preserves a deferred conflict handoff across unrelated author commits and 
     items: [],
   });
 });
+
+test("retires a deferred conflict handoff after a clean base update without a PR commit", async () => {
+  const { store, work, calls, run } = setup({
+    fix: [
+      () => ({ action: "defer", body: "First base conflict needs author." }),
+      () => ({ action: "defer", body: "Second base conflict needs author." }),
+    ],
+    review: [{ summary: "Initial review looks good.", findings: [] }],
+  });
+  const startHead = store.pr.headSha;
+
+  // Initial clean review on startHead
+  const initial = await run();
+  assert.equal(calls.review, 1);
+  assert.equal(initial.deferred, 0);
+  assert.equal(store.statuses?.[startHead].state, "success");
+
+  // Base advances with a conflicting change on a.ts; fixer defers
+  createBaseConflict(work, store);
+  const deferred = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 1);
+  assert.equal(deferred.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "failure");
+  const firstConflict = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.ok(firstConflict);
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "conflict", commentId: firstConflict.id }],
+  });
+
+  // Base updates to remove the conflicting file while the PR head stays unchanged
+  git(work, "checkout", "--quiet", "main");
+  git(work, "rm", "--quiet", TARGET);
+  git(work, "commit", "--quiet", "-m", "Revert conflicting grow on main");
+  const cleanBase = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "main");
+  git(work, "checkout", "--quiet", "--detach", startHead);
+  store.pr.baseSha = cleanBase;
+  store.diff = git(work, "diff", "--no-color", `${cleanBase}...HEAD`);
+
+  // Rerun on the unchanged PR head clears the conflict handoff and defer label
+  const cleared = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 1);
+  assert.equal(cleared.skipped, undefined);
+  assert.equal(cleared.deferred, 0);
+  assert.ok(!store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "success");
+  const clearedSummary = store.comments.at(-1);
+  assert.deepEqual(readMarker(clearedSummary?.body ?? "")?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [],
+  });
+
+  // Subsequent idle rerun skips without duplicating the summary
+  const idle = await run();
+  assert.ok(idle.skipped);
+  assert.equal(idle.deferred, 0);
+  assert.equal(store.comments.at(-1), clearedSummary);
+
+  // A new base conflict on the same head is attempted fresh and reports only the new deferral
+  createBaseConflict(work, store, "export function grow(n) {\n  return n + 3;\n}\n");
+  const secondDeferred = await run();
+  assert.equal(calls.fix, 2);
+  assert.equal(secondDeferred.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "failure");
+  const conflictComments = store.comments.filter(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.equal(conflictComments.length, 2);
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "conflict", commentId: conflictComments[1].id }],
+  });
+});
+
+test("retires a deferred conflict handoff when retargeted to a clean base without a PR commit", async () => {
+  const { store, work, calls, run } = setup(
+    {
+      fix: [() => ({ action: "defer", body: "Conflicts with main." })],
+    },
+    {
+      seed: (s) => {
+        s.pr.labels = ["autofix"];
+      },
+    },
+  );
+  const startHead = store.pr.headSha;
+  const cleanRelease = store.pr.baseSha;
+  git(work, "branch", "release", cleanRelease);
+  git(work, "push", "--quiet", "origin", "release");
+
+  // Conflict against main is deferred
+  createBaseConflict(work, store);
+  const first = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(first.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "failure");
+
+  // Retarget the PR to the clean release branch without pushing a new PR commit
+  store.pr.baseRef = "release";
+  store.pr.baseSha = cleanRelease;
+  store.diff = git(work, "diff", "--no-color", `${cleanRelease}...HEAD`);
+
+  const second = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(second.skipped, undefined);
+  assert.equal(second.deferred, 0);
+  assert.ok(!store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "success");
+  const summary = readMarker(store.comments.at(-1)?.body ?? "");
+  assert.equal(summary?.baseRef, "release");
+  assert.deepEqual(summary?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [],
+  });
+
+  // Idle rerun on the retargeted clean base skips
+  const third = await run();
+  assert.ok(third.skipped);
+  assert.equal(third.deferred, 0);
+});

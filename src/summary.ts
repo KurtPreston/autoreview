@@ -1,3 +1,4 @@
+import { outstandingConflictDeferral } from "./conflict.ts";
 import { positiveId, type Comment, type PullRequest, type Thread } from "./forge.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, plainText, readMarker, type Handoff, type Marker } from "./markers.ts";
@@ -50,7 +51,7 @@ export async function summarise(
     threads: Thread[];
     idle: boolean;
     reviewed?: boolean;
-    conflictDeferral?: number;
+    conflictDeferral?: number | boolean;
   },
 ): Promise<void> {
   const head = run.progress.head;
@@ -81,20 +82,29 @@ export async function summarise(
     }
   }
 
-  // Deferrals expire on a push. A CI or conflict fix's decision belongs to the head it repaired.
+  // CI deferrals expire on a push; conflict deferrals stay active only while fixConflict reports
+  // them. A CI or conflict fix's decision belongs to the head it repaired.
   const comments = await run.reviewer.comments(run.number);
+  const activeConflictDeferral =
+    typeof conflictDeferral === "number"
+      ? conflictDeferral
+      : conflictDeferral
+        ? outstandingConflictDeferral(comments)?.id
+        : undefined;
   const runCommits = new Set(outcome.commits);
   for (const comment of comments) {
     const marker = readMarker(comment.body);
     if (marker?.kind !== "ci-fix" && marker?.kind !== "conflict-fix") {
       continue;
     }
-    const matchesHead = marker.deferred
-      ? marker.head === head || (marker.kind === "conflict-fix" && comment.id === conflictDeferral)
+    const active = marker.deferred
+      ? marker.kind === "conflict-fix"
+        ? comment.id === activeConflictDeferral
+        : marker.head === head
       : marker.head === pr.headSha ||
         marker.head === head ||
         (marker.head !== undefined && runCommits.has(marker.head));
-    if (!matchesHead) {
+    if (!active) {
       continue;
     }
     const area = marker.kind === "conflict-fix" ? "Merge conflicts" : "CI checks";
@@ -197,6 +207,7 @@ function summaryCurrent(
   }
   return (
     handoff.items.length === 0 &&
+    !(last?.head === head && (last.handoff?.items.length ?? 0) > 0) &&
     !hasNewerThreadActivity(threads, lastComment) &&
     !after.some(
       (marker) =>

@@ -76,22 +76,18 @@ export async function fixConflict(
     return { acted: false };
   }
 
-  // Skip if this head already has a conflict deferral, preserve an outstanding conflict handoff
-  // across unrelated commits while the conflict remains, or skip automatic merges when the PR
-  // carries the configured defer label for an unrelated reason.
+  // Skip if this head already has an active conflict deferral, preserve an outstanding conflict
+  // handoff across unrelated commits while the conflict remains, or skip automatic merges when
+  // the PR carries the configured defer label for an unrelated reason.
   const comments = await run.reviewer.comments(run.number);
   const conflictMarkers = comments
     .map((comment) => readMarker(comment.body))
     .filter((marker): marker is Marker => marker?.kind === "conflict-fix");
-  const sameHead = comments.findLast((comment) => {
-    const marker = readMarker(comment.body);
-    return marker?.kind === "conflict-fix" && marker.head === pr.headSha && marker.deferred;
-  });
-  if (sameHead) {
-    return { acted: false, deferred: true, deferredCommentId: sameHead.id };
+  const outstanding = outstandingConflictDeferral(comments);
+  if (outstanding && readMarker(outstanding.body)?.head === pr.headSha) {
+    return { acted: false, deferred: true, deferredCommentId: outstanding.id };
   }
   if (pr.labels.includes(run.config.deferLabel)) {
-    const outstanding = outstandingConflictDeferral(comments);
     if (outstanding) {
       run.log(`preserving deferred merge conflict handoff while ${run.config.deferLabel} is set`);
       return { acted: false, deferred: true, deferredCommentId: outstanding.id };
@@ -447,7 +443,7 @@ async function commitLog(
  * The active conflict-deferral comment if a prior run handed off a merge conflict that hasn't
  * since been resolved by a conflict fix or retired by a summary without a conflict handoff.
  */
-function outstandingConflictDeferral(comments: Comment[]): Comment | undefined {
+export function outstandingConflictDeferral(comments: Comment[]): Comment | undefined {
   const deferrals = new Map<number, Comment>();
   let active: Comment | undefined;
   for (const comment of comments) {

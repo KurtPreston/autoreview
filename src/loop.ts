@@ -376,7 +376,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
       threads,
       idle: !conflict.acted && !settled,
       reviewed: false,
-      conflictDeferral: conflict.deferredCommentId,
+      conflictDeferral: conflict.deferredCommentId ?? true,
     });
     return outcome;
   }
