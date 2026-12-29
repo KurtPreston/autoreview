@@ -1175,3 +1175,138 @@ test("keeps the starting folder config snapshot after a conflict merge changes a
   assert.match(tasks[1], /`test -f ok\.txt` \(in `pkg`\)/);
   assert.match(tasks[2], /## Your fix failed the checks[\s\S]*\$ \(in pkg\) test -f ok\.txt/);
 });
+
+test("preserves a deferred conflict handoff across unrelated author commits and retires it once clean", async () => {
+  const { store, work, calls, run } = setup({
+    fix: [
+      () => ({ action: "defer", body: "Main and this PR disagree on grow's formula." }),
+      () => ({ action: "defer", body: "Needs author decision on naming." }),
+    ],
+    review: [
+      {
+        summary: "Reviewed after conflict was resolved.",
+        findings: [
+          {
+            path: "notes.txt",
+            line: 1,
+            severity: "major",
+            body: "Clarify this note.",
+            forAuthor: false,
+          },
+        ],
+      },
+      { summary: "Follow-up looks good.", findings: [] },
+    ],
+    verify: [verdict("resolved")],
+  });
+  const startHead = store.pr.headSha;
+  createBaseConflict(work, store);
+
+  // First run: conflict is deferred to the author
+  const first = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 0);
+  assert.equal(first.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "failure");
+  const conflictComment = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.ok(conflictComment);
+
+  // Author pushes an unrelated commit without resolving the conflict on a.ts
+  git(work, "checkout", "--quiet", "ferns");
+  writeFileSync(join(work, "notes.txt"), "unrelated note\n");
+  git(work, "add", "notes.txt");
+  git(work, "commit", "--quiet", "-m", "Author adds unrelated note");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(work, "checkout", "--quiet", "--detach");
+  const unrelatedHead = git(work, "rev-parse", "HEAD");
+  store.pr.headSha = unrelatedHead;
+  store.diff = git(work, "diff", "--no-color", `${store.pr.baseSha}...HEAD`);
+
+  // Rerun keeps the conflict handoff, defer label, and failure status without running review/fix
+  const second = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 0);
+  assert.equal(second.skipped, undefined);
+  assert.equal(second.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[unrelatedHead].state, "failure");
+  const preservedSummary = store.comments.at(-1);
+  assert.equal(readMarker(preservedSummary?.body ?? "")?.head, unrelatedHead);
+  assert.equal(readMarker(preservedSummary?.body ?? "")?.role, "fixer");
+  assert.deepEqual(readMarker(preservedSummary?.body ?? "")?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "conflict", commentId: conflictComment.id }],
+  });
+
+  // An idle rerun on the same conflicted unrelated head skips without duplicating the summary
+  const idle = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 0);
+  assert.ok(idle.skipped);
+  assert.equal(idle.deferred, 1);
+  assert.equal(store.comments.at(-1), preservedSummary);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[unrelatedHead].state, "failure");
+
+  // Author merges main to resolve the conflict: conflict handoff retires and review runs
+  git(work, "checkout", "--quiet", "ferns");
+  try {
+    git(work, "merge", "--no-commit", "--no-ff", "--quiet", "main");
+  } catch {
+    // Expected merge conflict
+  }
+  writeFileSync(join(work, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+  git(work, "add", TARGET);
+  git(work, "commit", "--quiet", "-m", "Author resolves merge conflict");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(work, "checkout", "--quiet", "--detach");
+  const resolvedHead = git(work, "rev-parse", "HEAD");
+  store.pr.headSha = resolvedHead;
+  store.diff = git(work, "diff", "--no-color", `${store.pr.baseSha}...HEAD`);
+
+  const third = await run();
+  assert.equal(calls.review, 1);
+  assert.equal(calls.fix, 2);
+  assert.equal(third.deferred, 1);
+  assert.equal(store.threads.length, 1);
+  const retiredSummary = readMarker(store.comments.at(-1)?.body ?? "");
+  assert.equal(retiredSummary?.head, resolvedHead);
+  assert.deepEqual(retiredSummary?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "thread", commentId: store.threads[0].comments[0].id }],
+  });
+  assert.ok(store.pr.labels.includes("needs-author"));
+
+  // Once retired, a later conflict while needs-author is held by the thread does not resurrect
+  // the old conflict handoff: review and recheck still run and settle the thread
+  createBaseConflict(work, store, "export function grow(n) {\n  return n + n + 1;\n}\n");
+  git(work, "checkout", "--quiet", "ferns");
+  writeFileSync(join(work, "notes.txt"), "clarified note\n");
+  git(work, "add", "notes.txt");
+  git(work, "commit", "--quiet", "-m", "Author clarifies note");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(work, "checkout", "--quiet", "--detach");
+  const followUpHead = git(work, "rev-parse", "HEAD");
+  store.pr.headSha = followUpHead;
+  store.diff = git(work, "diff", "--no-color", `${store.pr.baseSha}...HEAD`);
+
+  const fourth = await run();
+  assert.equal(calls.fix, 2);
+  assert.equal(calls.verify, 1);
+  assert.equal(calls.review, 2);
+  assert.equal(fourth.resolved, 1);
+  assert.equal(fourth.deferred, 0);
+  assert.equal(store.threads[0].resolved, true);
+  assert.ok(!store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[followUpHead].state, "success");
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [],
+  });
+});

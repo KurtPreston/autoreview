@@ -44,7 +44,14 @@ export async function summarise(
     threads,
     idle,
     reviewed = true,
-  }: { outcome: Outcome; threads: Thread[]; idle: boolean; reviewed?: boolean },
+    conflictDeferral,
+  }: {
+    outcome: Outcome;
+    threads: Thread[];
+    idle: boolean;
+    reviewed?: boolean;
+    conflictDeferral?: number;
+  },
 ): Promise<void> {
   const head = run.progress.head;
   const handoff: Handoff = { version: 1, pr: positiveId(run.number), items: [] };
@@ -83,7 +90,7 @@ export async function summarise(
       continue;
     }
     const matchesHead = marker.deferred
-      ? marker.head === head
+      ? marker.head === head || (marker.kind === "conflict-fix" && comment.id === conflictDeferral)
       : marker.head === pr.headSha ||
         marker.head === head ||
         (marker.head !== undefined && runCommits.has(marker.head));

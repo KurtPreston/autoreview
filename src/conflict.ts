@@ -2,7 +2,7 @@
 import { AgentTimeoutError } from "./agent.ts";
 import { ownChain } from "./ci.ts";
 import { collectDecisions } from "./decisions.ts";
-import type { PullRequest } from "./forge.ts";
+import type { Comment, PullRequest } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
 import {
   admitFix,
@@ -37,6 +37,8 @@ export interface ConflictResult {
   acted: boolean;
   /** Whether the merge conflict remains deferred to the author on `pr.headSha`. */
   deferred?: boolean;
+  /** Existing conflict-deferral comment ID when carrying forward a prior conflict handoff. */
+  deferredCommentId?: number;
   /** The merge commit pushed (or committed in a dry run), when resolved. */
   commit?: string;
   /** Conflicted paths and pre-merge head when resolved, so review inspects both sides. */
@@ -72,16 +74,26 @@ export async function fixConflict(
     return { acted: false };
   }
 
-  // Skip if this head already has a conflict deferral, or if the PR already carries the
-  // configured defer label (without blocking review/recheck from handling author activity)
+  // Skip if this head already has a conflict deferral, preserve an outstanding conflict handoff
+  // across unrelated commits while the conflict remains, or skip automatic merges when the PR
+  // carries the configured defer label for an unrelated reason.
   const comments = await run.reviewer.comments(run.number);
   const conflictMarkers = comments
     .map((comment) => readMarker(comment.body))
     .filter((marker): marker is Marker => marker?.kind === "conflict-fix");
-  if (conflictMarkers.some((marker) => marker.head === pr.headSha && marker.deferred)) {
-    return { acted: false, deferred: true };
+  const sameHead = comments.findLast((comment) => {
+    const marker = readMarker(comment.body);
+    return marker?.kind === "conflict-fix" && marker.head === pr.headSha && marker.deferred;
+  });
+  if (sameHead) {
+    return { acted: false, deferred: true, deferredCommentId: sameHead.id };
   }
   if (pr.labels.includes(run.config.deferLabel)) {
+    const outstanding = outstandingConflictDeferral(comments);
+    if (outstanding) {
+      run.log(`preserving deferred merge conflict handoff while ${run.config.deferLabel} is set`);
+      return { acted: false, deferred: true, deferredCommentId: outstanding.id };
+    }
     run.log(`skipping merge conflict resolution while ${run.config.deferLabel} is set`);
     return { acted: false };
   }
@@ -399,6 +411,32 @@ async function commitLog(
   } catch {
     return "(unavailable)";
   }
+}
+
+/**
+ * The active conflict-deferral comment if a prior run handed off a merge conflict that hasn't
+ * since been resolved by a conflict fix or retired by a summary without a conflict handoff.
+ */
+function outstandingConflictDeferral(comments: Comment[]): Comment | undefined {
+  const deferrals = new Map<number, Comment>();
+  let active: Comment | undefined;
+  for (const comment of comments) {
+    const marker = readMarker(comment.body);
+    if (marker?.kind === "conflict-fix") {
+      if (marker.deferred) {
+        deferrals.set(comment.id, comment);
+        active = comment;
+      } else {
+        active = undefined;
+      }
+    } else if (marker?.kind === "summary") {
+      const item = Array.isArray(marker.handoff?.items)
+        ? marker.handoff.items.find((entry) => entry?.kind === "conflict")
+        : undefined;
+      active = typeof item?.commentId === "number" ? deferrals.get(item.commentId) : undefined;
+    }
+  }
+  return active;
 }
 
 /** Post the conflict-resolution outcome as a top-level pull request comment. */
