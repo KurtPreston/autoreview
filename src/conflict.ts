@@ -135,8 +135,22 @@ export async function fixConflict(
     return { acted: true };
   }
 
-  // Commit and push the 2-parent merge commit before posting the comment
-  const result = await publishFix(run, pr, { answer, outcome });
+  // Commit, validate the two-parent merge, and push before posting the comment
+  const expectedParents = [pr.headSha.toLowerCase(), pr.baseSha.toLowerCase()];
+  const result = await publishFix(run, pr, {
+    answer,
+    outcome,
+    validate: async (commit) => {
+      const parents = await run.checkout.parents(commit);
+      if (
+        parents.length !== expectedParents.length ||
+        parents.some((parent, index) => parent !== expectedParents[index])
+      ) {
+        return `The merge commit did not have the expected parents (${pr.headSha.slice(0, 7)} and ${pr.baseSha.slice(0, 7)}), so I discarded it and left these conflicts for you.`;
+      }
+      return undefined;
+    },
+  });
   if ("stopped" in result) {
     return { acted: true, stopped: result.stopped };
   } else if ("rejected" in result) {

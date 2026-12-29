@@ -141,11 +141,21 @@ export async function fixRound(
   return undefined;
 }
 
-/** Publish a checked thread or CI fix, leaving only accepted changes for the next fix. */
+/** Publish a checked fix, optionally validating the commit before pushing. */
 export async function publishFix(
   run: Run,
   pr: PullRequest,
-  { answer, outcome, latest }: { answer: Answer; outcome: Outcome; latest?: Comment },
+  {
+    answer,
+    outcome,
+    latest,
+    validate,
+  }: {
+    answer: Answer;
+    outcome: Outcome;
+    latest?: Comment;
+    validate?: (commit: string) => Promise<string | undefined>;
+  },
 ): Promise<{ answer: Answer; commit?: string } | { rejected: string } | { stopped: string }> {
   if (answer.action !== "fix") {
     return { answer };
@@ -153,6 +163,17 @@ export async function publishFix(
   const commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, latest);
   if (!commit) {
     return { answer: { action: "reply", body: answer.body, decision: answer.decision } };
+  }
+
+  const invalid = await validate?.(commit);
+  if (invalid) {
+    await restorePublished(
+      run.checkout,
+      outcome.commits.at(-1) ?? pr.headSha,
+      "rejecting an invalid commit",
+    );
+    run.log(invalid);
+    return { rejected: invalid };
   }
 
   if (run.push) {
@@ -165,18 +186,30 @@ export async function publishFix(
         throw error;
       }
       // Restore the last published tree in the fixer's checkout, not the host's push workspace.
-      const published = outcome.commits.at(-1) ?? pr.headSha;
-      await run.checkout.git("checkout", "--quiet", "--detach", published);
-      await run.checkout.discard();
-      if ((await run.checkout.head()) !== published || (await run.checkout.dirty())) {
-        throw new Error("Could not restore the checkout after a rejected push.");
-      }
+      await restorePublished(run.checkout, outcome.commits.at(-1) ?? pr.headSha, "a rejected push");
       run.log(error.message);
       return { rejected: `${error.message} I discarded the unpublished fix.` };
     }
   }
   outcome.commits.push(commit);
   return { answer, commit };
+}
+
+/** Restore the checkout to the last published commit after discarding an unpublished commit. */
+async function restorePublished(
+  checkout: Run["checkout"],
+  published: string,
+  reason: string,
+): Promise<void> {
+  await checkout.git("checkout", "--quiet", "--detach", published);
+  await checkout.discard();
+  if (
+    (await checkout.head()) !== published ||
+    (await checkout.dirty()) ||
+    (await checkout.merging())
+  ) {
+    throw new Error(`Could not restore the checkout after ${reason}.`);
+  }
 }
 
 /**

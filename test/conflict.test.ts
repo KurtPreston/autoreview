@@ -438,6 +438,86 @@ test("defers cleanly if the fixer aborts the merge behind the loop's back", asyn
   assert.ok(store.pr.labels.includes("needs-author"));
 });
 
+test("rejects and restores checkout before pushing if the fixer merges the wrong commit", async () => {
+  let wrongSha = "";
+  const { store, work, origin, run } = setup({
+    fix: [
+      (dir) => {
+        git(dir, "merge", "--abort");
+        git(dir, "merge", "--no-commit", "--no-ff", "--quiet", wrongSha);
+        return { action: "fix", body: "Merged another branch.", commit: "Merge wrong commit" };
+      },
+    ],
+    review: [{ summary: "Clean.", findings: [] }],
+  });
+  const startHead = store.pr.headSha;
+  // Create a side commit off main before advancing main with the conflict
+  git(work, "checkout", "--quiet", "-b", "side", "main");
+  writeFileSync(join(work, "side.txt"), "side\n");
+  git(work, "add", "side.txt");
+  git(work, "commit", "--quiet", "-m", "Side commit");
+  wrongSha = git(work, "rev-parse", "HEAD");
+  git(work, "checkout", "--quiet", "--detach", startHead);
+  createBaseConflict(work, store);
+
+  const outcome = await run();
+  assert.equal(outcome.commits.length, 0);
+  assert.equal(outcome.deferred, 1);
+
+  const checkout = new Checkout(work);
+  assert.equal(await checkout.head(), startHead);
+  assert.equal(await checkout.merging(), false);
+  assert.equal(await checkout.dirty(), false);
+  assert.equal(git(origin, "rev-parse", "refs/heads/ferns"), startHead);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  const conflictComment = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.equal(readMarker(conflictComment?.body ?? "")?.deferred, true);
+  assert.match(conflictComment?.body ?? "", /expected parents/);
+});
+
+test("rejects and restores checkout before pushing if the merge commit has extra parents", async () => {
+  let extraSha = "";
+  const { store, work, origin, run } = setup({
+    fix: [
+      (dir) => {
+        writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+        git(dir, "add", TARGET);
+        const mergeHeadPath = join(dir, git(dir, "rev-parse", "--git-path", "MERGE_HEAD"));
+        const current = readFileSync(mergeHeadPath, "utf8").trim();
+        writeFileSync(mergeHeadPath, `${current}\n${extraSha}\n`);
+        return { action: "fix", body: "Octopus merge.", commit: "Merge main and extra" };
+      },
+    ],
+    review: [{ summary: "Clean.", findings: [] }],
+  });
+  const startHead = store.pr.headSha;
+  git(work, "checkout", "--quiet", "-b", "extra", "main");
+  writeFileSync(join(work, "extra.txt"), "extra\n");
+  git(work, "add", "extra.txt");
+  git(work, "commit", "--quiet", "-m", "Extra commit");
+  extraSha = git(work, "rev-parse", "HEAD");
+  git(work, "checkout", "--quiet", "--detach", startHead);
+  createBaseConflict(work, store);
+
+  const outcome = await run();
+  assert.equal(outcome.commits.length, 0);
+  assert.equal(outcome.deferred, 1);
+
+  const checkout = new Checkout(work);
+  assert.equal(await checkout.head(), startHead);
+  assert.equal(await checkout.merging(), false);
+  assert.equal(await checkout.dirty(), false);
+  assert.equal(git(origin, "rev-parse", "refs/heads/ferns"), startHead);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  const conflictComment = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.equal(readMarker(conflictComment?.body ?? "")?.deferred, true);
+  assert.match(conflictComment?.body ?? "", /expected parents/);
+});
+
 test("fixConflicts: false skips conflict resolution", async () => {
   const { store, work, calls, run } = setup(
     {
