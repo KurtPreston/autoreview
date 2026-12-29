@@ -27,15 +27,7 @@ export async function addGitea(remote: Remote, options: AddOptions): Promise<voi
   }
 
   // The workflow, with the project's setup when it uses npm
-  await writeNew(
-    join(repo, WORKFLOW),
-    fill(await template("gitea.yml"), {
-      runsOn: options.runsOn,
-      uses,
-      ...(await projectSetup(options)),
-    }),
-    log,
-  );
+  await writeNew(join(repo, WORKFLOW), await renderGiteaWorkflow(options, uses), log);
 
   // The config, when there are checks to guess from the project's scripts
   await writeConfig(repo, await guessConfig(repo), log);
@@ -82,4 +74,16 @@ export async function addGitea(remote: Remote, options: AddOptions): Promise<voi
       return;
     }
   }
+}
+
+/** Render the Gitea Actions workflow for a repository. */
+export async function renderGiteaWorkflow(
+  options: Pick<AddOptions, "repo" | "runsOn" | "setupActions" | "devcontainer">,
+  uses: string,
+): Promise<string> {
+  return fill(await template("gitea.yml"), {
+    runsOn: options.runsOn,
+    uses,
+    ...(await projectSetup(options)),
+  });
 }

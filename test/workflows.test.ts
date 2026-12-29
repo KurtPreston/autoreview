@@ -1,9 +1,13 @@
+import "./scratch.ts";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseDocument } from "yaml";
-import { fill, template } from "../src/add/files.ts";
+import { template } from "../src/add/files.ts";
+import { renderGiteaWorkflow } from "../src/add/gitea.ts";
+import { renderGitHubWorkflow } from "../src/add/github.ts";
 
 const HERE = new URL("..", import.meta.url).pathname;
 
@@ -143,81 +147,83 @@ test("workflow templates render to valid YAML across option combinations", async
   const npmSetup = await template("npm-setup.yml");
   assert.deepEqual(validateYaml(npmSetup, "steps"), [], "templates/npm-setup.yml");
 
-  const setupActions =
-    "\n      # The agents' standing instructions and settings\n" +
-    "      - uses: example/instructions@main\n";
-  const workflowRun =
-    "  # A GitHub Actions CI workflow failed\n" +
-    "  workflow_run:\n" +
-    '    workflows: ["Checks"]\n' +
-    "    types: [completed]\n";
+  const nonNpmRepo = mkdtempSync(join(tmpdir(), "autoreview-workflows-"));
+  const npmRepo = mkdtempSync(join(tmpdir(), "autoreview-workflows-"));
+  writeFileSync(join(npmRepo, "package-lock.json"), "{}\n");
 
-  // GitHub template variants: minimal, full npm + workflow_run + setupActions, and devcontainer
-  const githubTemplate = await template("github.yml");
-  const githubVariants: Record<string, Record<string, string>> = {
-    minimal: {
-      runsOn: "ubuntu-latest",
-      uses: "KurtPreston/autoreview@main",
-      workflowRun: "",
-      setup: "",
-      setupActions: "",
-      devcontainer: "",
-      copilotPermission: "  copilot-requests: write\n",
-      copilotToken: "${{ secrets.COPILOT_GITHUB_TOKEN || github.token }}",
-    },
-    full: {
-      runsOn: "ubuntu-latest",
-      uses: "KurtPreston/autoreview@main",
-      workflowRun,
-      setup: npmSetup,
-      setupActions,
-      devcontainer: "",
-      copilotPermission: "  copilot-requests: write\n",
-      copilotToken: "${{ secrets.COPILOT_GITHUB_TOKEN || github.token }}",
-    },
-    devcontainer: {
-      runsOn: "self-hosted",
-      uses: "./.github/actions/autoreview",
-      workflowRun,
-      setup: "",
-      setupActions,
-      devcontainer: '          devcontainer: "true"\n',
-      copilotPermission: "",
-      copilotToken: "${{ secrets.COPILOT_GITHUB_TOKEN }}",
-    },
-  };
-  for (const [name, vars] of Object.entries(githubVariants)) {
-    assert.deepEqual(
-      validateYaml(fill(githubTemplate, vars), "workflow"),
-      [],
-      `templates/github.yml (${name})`,
-    );
+  const githubVariants = [
+    [
+      "minimal",
+      await renderGitHubWorkflow(
+        { repo: nonNpmRepo, runsOn: "ubuntu-latest" },
+        "KurtPreston/autoreview@main",
+        [],
+      ),
+    ],
+    [
+      "full",
+      await renderGitHubWorkflow(
+        {
+          repo: npmRepo,
+          runsOn: "ubuntu-latest",
+          setupActions: ["example/instructions@main", "example/tools@v2"],
+        },
+        "KurtPreston/autoreview@main",
+        ["Checks", ".github/workflows/lint.yml"],
+      ),
+    ],
+    [
+      "devcontainer",
+      await renderGitHubWorkflow(
+        {
+          repo: npmRepo,
+          runsOn: "self-hosted",
+          setupActions: ["example/instructions@main"],
+          devcontainer: true,
+        },
+        "./.github/actions/autoreview",
+        ["Checks"],
+      ),
+    ],
+  ] as const;
+  for (const [name, rendered] of githubVariants) {
+    assert.deepEqual(validateYaml(rendered, "workflow"), [], `templates/github.yml (${name})`);
   }
 
-  // Gitea template variants: minimal and full with npm, setupActions, and devcontainer
-  const giteaTemplate = await template("gitea.yml");
-  const giteaVariants: Record<string, Record<string, string>> = {
-    minimal: {
-      runsOn: "ubuntu-latest",
-      uses: "https://github.com/KurtPreston/autoreview@main",
-      setup: "",
-      setupActions: "",
-      devcontainer: "",
-    },
-    full: {
-      runsOn: "self-hosted",
-      uses: "./.gitea/actions/autoreview",
-      setup: npmSetup,
-      setupActions,
-      devcontainer: '          devcontainer: "true"\n',
-    },
-  };
-  for (const [name, vars] of Object.entries(giteaVariants)) {
-    assert.deepEqual(
-      validateYaml(fill(giteaTemplate, vars), "workflow"),
-      [],
-      `templates/gitea.yml (${name})`,
-    );
+  const giteaVariants = [
+    [
+      "minimal",
+      await renderGiteaWorkflow(
+        { repo: nonNpmRepo, runsOn: "ubuntu-latest" },
+        "https://github.com/KurtPreston/autoreview@main",
+      ),
+    ],
+    [
+      "npm",
+      await renderGiteaWorkflow(
+        {
+          repo: npmRepo,
+          runsOn: "ubuntu-latest",
+          setupActions: ["example/instructions@main", "example/tools@v2"],
+        },
+        "https://github.com/KurtPreston/autoreview@main",
+      ),
+    ],
+    [
+      "devcontainer",
+      await renderGiteaWorkflow(
+        {
+          repo: npmRepo,
+          runsOn: "self-hosted",
+          setupActions: ["example/instructions@main"],
+          devcontainer: true,
+        },
+        "./.gitea/actions/autoreview",
+      ),
+    ],
+  ] as const;
+  for (const [name, rendered] of giteaVariants) {
+    assert.deepEqual(validateYaml(rendered, "workflow"), [], `templates/gitea.yml (${name})`);
   }
 });
 

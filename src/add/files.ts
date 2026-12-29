@@ -48,7 +48,9 @@ export async function writeConfig(
 }
 
 /** A container installs project dependencies during lifecycle setup instead. */
-export async function projectSetup(options: AddOptions) {
+export async function projectSetup(
+  options: Pick<AddOptions, "repo" | "setupActions" | "devcontainer">,
+) {
   const npm = !options.devcontainer && existsSync(join(options.repo, "package-lock.json"));
   return {
     setup: npm ? await template("npm-setup.yml") : "",
