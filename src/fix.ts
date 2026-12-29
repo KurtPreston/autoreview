@@ -162,6 +162,14 @@ export async function publishFix(
   if (answer.action !== "fix") {
     return { answer };
   }
+  const published = outcome.commits.at(-1) ?? pr.headSha;
+  if ((await run.checkout.head()) !== published) {
+    await restorePublished(run.checkout, published, "HEAD moving before commit");
+    const message =
+      "The checkout HEAD moved before Autoreview could commit this fix, so I discarded it.";
+    run.log(message);
+    return { rejected: message };
+  }
   const commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, {
     comment: latest,
     conflictMerge,
@@ -170,8 +178,14 @@ export async function publishFix(
     return { answer: { action: "reply", body: answer.body, decision: answer.decision } };
   }
 
-  const published = outcome.commits.at(-1) ?? pr.headSha;
-  const invalid = await validate?.(commit);
+  let invalid = await validate?.(commit);
+  if (!invalid && !conflictMerge) {
+    const parents = await run.checkout.parents(commit);
+    if (parents.length !== 1 || parents[0] !== published.toLowerCase()) {
+      invalid =
+        "The fix commit did not descend directly from the published head, so I discarded it.";
+    }
+  }
   if (invalid) {
     await restorePublished(run.checkout, published, "rejecting an invalid commit");
     run.log(invalid);
@@ -197,17 +211,28 @@ export async function publishFix(
     }
   }
   outcome.commits.push(commit);
+  if (
+    (await run.checkout.head()) !== commit ||
+    (await run.checkout.dirty()) ||
+    (await run.checkout.merging())
+  ) {
+    run.log("checkout diverged during publication; restoring to the published commit");
+    await restorePublished(run.checkout, commit, "HEAD moving during publication");
+  }
   return { answer, commit };
 }
 
-/** Restore the checkout to the last published commit after discarding an unpublished commit. */
+/** Restore the checkout to `published` with any in-progress merge aborted and working tree clean. */
 async function restorePublished(
   checkout: Run["checkout"],
   published: string,
   reason: string,
 ): Promise<void> {
-  await checkout.git("checkout", "--quiet", "--detach", published);
   await checkout.discard();
+  if ((await checkout.head()) !== published) {
+    await checkout.git("checkout", "--quiet", "--detach", published);
+    await checkout.discard();
+  }
   if (
     (await checkout.head()) !== published ||
     (await checkout.dirty()) ||

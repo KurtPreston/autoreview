@@ -189,9 +189,9 @@ test("a transport failure is not a rejection and does not expose the remote URL"
   assert.doesNotMatch(JSON.stringify(store), /private-diagnostic/);
 });
 
-test("publishes the validated commit SHA even if HEAD moves before push", async (t) => {
+test("publishes the validated commit SHA and restores HEAD before later fixes and verification", async (t) => {
   const originalCommitAll = Checkout.prototype.commitAll;
-  let validated = "";
+  let first = "";
   let rogue = "";
   const pushes = t.mock.method(Checkout.prototype, "push");
   t.mock.method(
@@ -199,8 +199,8 @@ test("publishes the validated commit SHA even if HEAD moves before push", async 
     "commitAll",
     async function (this: Checkout, ...args: Parameters<Checkout["commitAll"]>) {
       const sha = await originalCommitAll.apply(this, args);
-      if (sha) {
-        validated = sha;
+      if (sha && !first) {
+        first = sha;
         // Simulate a surviving process moving HEAD between validation and publication.
         writeFileSync(join(this.dir, "rogue.txt"), "must not be pushed\n");
         git(this.dir, "add", "rogue.txt");
@@ -211,23 +211,51 @@ test("publishes the validated commit SHA even if HEAD moves before push", async 
     },
   );
 
-  const { origin, store, run } = setup({
-    review: [{ summary: "Problem.", findings: [finding] }],
-    fix: [fix("n * 3")],
-    verify: [verdict("resolved")],
+  const { origin, store, work, run } = setup({
+    review: [
+      {
+        summary: "Two problems.",
+        findings: [finding, { ...finding, line: 1, body: "Document the limit." }],
+      },
+    ],
+    fix: [
+      fix("n * 3"),
+      (dir) => {
+        assert.equal(git(dir, "rev-parse", "HEAD"), first);
+        assert.equal(existsSync(join(dir, "rogue.txt")), false);
+        assert.equal(git(dir, "status", "--porcelain"), "");
+        writeFileSync(join(dir, "README.md"), "Growth is tripled.\n");
+        return { action: "fix", body: "Documented it.", commit: "Document the limit" };
+      },
+    ],
+    verify: [
+      (keys, task) => {
+        assert.match(task, /\+  return n \* 3;/);
+        assert.match(task, /\+Growth is tripled\./);
+        assert.doesNotMatch(task, /rogue\.txt|must not be pushed/);
+        return verdict("resolved")(keys);
+      },
+    ],
   });
   const startHead = store.pr.headSha;
   const outcome = await run();
+  const second = git(origin, "rev-parse", "ferns");
 
-  assert.ok(validated);
-  assert.notEqual(rogue, validated);
-  assert.deepEqual(outcome.commits, [validated]);
-  assert.equal(git(origin, "rev-parse", "ferns"), validated);
+  assert.ok(first);
+  assert.notEqual(rogue, first);
+  assert.notEqual(second, first);
+  assert.deepEqual(outcome.commits, [first, second]);
+  assert.equal(git(origin, "rev-parse", "ferns^"), first);
+  assert.equal(git(origin, "rev-parse", "ferns~2"), startHead);
   assert.equal(git(origin, "ls-tree", "ferns", "rogue.txt"), "");
+  assert.ok(!git(origin, "rev-list", "ferns").split("\n").includes(rogue));
+  assert.equal(git(work, "rev-parse", "HEAD"), second);
+  assert.deepEqual(store.threads.map(status), ["resolved", "resolved"]);
   assert.deepEqual(pushes.mock.calls[0].arguments, [
     "ferns",
-    { commit: validated, expected: startHead },
+    { commit: first, expected: startHead },
   ]);
+  assert.deepEqual(pushes.mock.calls[1].arguments, ["ferns", { commit: second, expected: first }]);
 });
 
 test("Checkout.push honors an explicit commit across isolation and refuses non-fast-forward updates", async (t) => {
