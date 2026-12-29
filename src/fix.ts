@@ -165,20 +165,18 @@ export async function publishFix(
     return { answer: { action: "reply", body: answer.body, decision: answer.decision } };
   }
 
+  const published = outcome.commits.at(-1) ?? pr.headSha;
   const invalid = await validate?.(commit);
   if (invalid) {
-    await restorePublished(
-      run.checkout,
-      outcome.commits.at(-1) ?? pr.headSha,
-      "rejecting an invalid commit",
-    );
+    await restorePublished(run.checkout, published, "rejecting an invalid commit");
     run.log(invalid);
     return { rejected: invalid };
   }
 
   if (run.push) {
     try {
-      if (!(await run.checkout.push(pr.headBranch ?? pr.headRef))) {
+      if (!(await run.checkout.push(pr.headBranch ?? pr.headRef, { expected: published }))) {
+        await restorePublished(run.checkout, published, "the remote branch moving");
         return { stopped: `${pr.headRef} moved during the run; review the new head` };
       }
     } catch (error) {
@@ -186,7 +184,7 @@ export async function publishFix(
         throw error;
       }
       // Restore the last published tree in the fixer's checkout, not the host's push workspace.
-      await restorePublished(run.checkout, outcome.commits.at(-1) ?? pr.headSha, "a rejected push");
+      await restorePublished(run.checkout, published, "a rejected push");
       run.log(error.message);
       return { rejected: `${error.message} I discarded the unpublished fix.` };
     }

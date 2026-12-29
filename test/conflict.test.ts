@@ -859,3 +859,79 @@ test("rejects unchanged-tree conflict resolutions before publishing even when a 
   assert.equal(readMarker(conflictComment?.body ?? "")?.deferred, true);
   assert.match(conflictComment?.body ?? "", /left the tree unchanged/);
 });
+
+test("stops without publishing if the remote branch is rewound to an earlier ancestor during conflict resolution", async () => {
+  let rewoundTo = "";
+  const { store, work, origin, calls, run } = setup({
+    fix: [
+      (dir) => {
+        // Author resets the remote PR branch to an earlier ancestor while the fixer works
+        git(origin, "update-ref", "refs/heads/ferns", rewoundTo);
+        writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return (n + n) * 2;\n}\n");
+        git(dir, "add", TARGET);
+        return {
+          action: "fix",
+          body: "Resolved grow conflict.",
+          commit: "Merge main and resolve grow conflict",
+        };
+      },
+    ],
+    review: [{ summary: "Should not run.", findings: [] }],
+  });
+  const startHead = store.pr.headSha;
+  rewoundTo = git(origin, "rev-parse", "main");
+  createBaseConflict(work, store);
+
+  const outcome = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 0);
+  assert.match(outcome.stopped ?? "", /ferns moved/);
+  assert.deepEqual(outcome.commits, []);
+  assert.equal(outcome.deferred, 0);
+  assert.equal(git(origin, "rev-parse", "refs/heads/ferns"), rewoundTo);
+  assert.equal(store.comments.length, 0);
+  assert.ok(!store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "error");
+
+  const checkout = new Checkout(work);
+  assert.equal(await checkout.head(), startHead);
+  assert.equal(await checkout.merging(), false);
+  assert.equal(await checkout.dirty(), false);
+});
+
+test("stops without recreating the remote branch if it is deleted during conflict resolution", async () => {
+  const { store, work, origin, calls, run } = setup({
+    fix: [
+      (dir) => {
+        // Author deletes the remote PR branch while the fixer works
+        git(origin, "update-ref", "-d", "refs/heads/ferns");
+        writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return (n + n) * 2;\n}\n");
+        git(dir, "add", TARGET);
+        return {
+          action: "fix",
+          body: "Resolved grow conflict.",
+          commit: "Merge main and resolve grow conflict",
+        };
+      },
+    ],
+    review: [{ summary: "Should not run.", findings: [] }],
+  });
+  const startHead = store.pr.headSha;
+  createBaseConflict(work, store);
+
+  const outcome = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 0);
+  assert.match(outcome.stopped ?? "", /ferns moved/);
+  assert.deepEqual(outcome.commits, []);
+  assert.equal(outcome.deferred, 0);
+  assert.equal(git(origin, "for-each-ref", "refs/heads/ferns"), "");
+  assert.equal(store.comments.length, 0);
+  assert.ok(!store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "error");
+
+  const checkout = new Checkout(work);
+  assert.equal(await checkout.head(), startHead);
+  assert.equal(await checkout.merging(), false);
+  assert.equal(await checkout.dirty(), false);
+});

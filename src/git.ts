@@ -77,12 +77,38 @@ async function hasCommit(dir: string, commit: string, signal?: AbortSignal): Pro
 /** The server refused the fix without advancing the branch. */
 export class PushRejected extends Error {}
 
-async function pushFrom(dir: string, branch: string, commit: string): Promise<boolean> {
+async function pushFrom(
+  dir: string,
+  branch: string,
+  { commit = "HEAD", expected }: { commit?: string; expected?: string } = {},
+): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
+  const parent = (await execGit(dir, "rev-parse", `${commit}^`)).trim().toLowerCase();
+  const lease = expected?.toLowerCase() ?? parent;
+  if (lease !== parent) {
+    try {
+      await execGit(dir, "merge-base", "--is-ancestor", lease, commit);
+    } catch {
+      throw new Error("Refusing a non-fast-forward push.");
+    }
+  }
   try {
-    await exec("git", ["-C", dir, "push", "--porcelain", "origin", `${commit}:${ref}`], {
-      env: { ...process.env, LC_ALL: "C" },
-    });
+    // `--force-with-lease=<ref>:<lease>` confirms the remote branch still exists at `lease`
+    // and atomically guards the server update against intervening rewinds, advances, or deletion;
+    // because `lease` is an ancestor of `commit`, the server only ever performs a fast-forward.
+    await exec(
+      "git",
+      [
+        "-C",
+        dir,
+        "push",
+        "--porcelain",
+        `--force-with-lease=${ref}:${lease}`,
+        "origin",
+        `${commit}:${ref}`,
+      ],
+      { env: { ...process.env, LC_ALL: "C" } },
+    );
     return true;
   } catch (error) {
     // Only trust per-ref reports. Raw diagnostics can contain the authenticated origin URL.
@@ -95,13 +121,15 @@ async function pushFrom(dir: string, branch: string, commit: string): Promise<bo
     }
 
     // A server-side hook can refuse a fast-forward, or lose a race with another writer.
-    const parent = (await execGit(dir, "rev-parse", `${commit}^`)).trim();
-    const remote = await execGit(dir, "ls-remote", "--exit-code", "--refs", "origin", ref).catch(
-      () => {
-        throw new Error("Could not verify the remote branch after a rejected push.");
-      },
-    );
-    if (remote.trim() !== `${parent}\t${ref}`) {
+    const remote = await execGit(dir, "ls-remote", "--refs", "origin", ref).catch(() => {
+      throw new Error("Could not verify the remote branch after a rejected push.");
+    });
+    const exact = remote
+      .split("\n")
+      .find((line) => line.endsWith(`\t${ref}`))
+      ?.split("\t", 1)[0]
+      ?.toLowerCase();
+    if (exact !== lease) {
       return false;
     } else if (rejection[1] === "remote rejected") {
       throw new PushRejected(
@@ -519,8 +547,15 @@ export class Checkout {
     return values.split("\n").some((value) => value.trim() === TRAILER.value);
   }
 
-  /** Push the checkout's head to a branch, never forcing. Returns false when the branch moved. */
-  async push(branch: string, commit = "HEAD"): Promise<boolean> {
+  /**
+   * Push the checkout's head to a branch, never forcing. Confirms the remote branch still
+   * exists at `expected` (defaulting to the commit's first parent) and guards the update
+   * against intervening movement. Returns false when the branch moved or was deleted.
+   */
+  async push(
+    branch: string,
+    { commit = "HEAD", expected }: { commit?: string; expected?: string } = {},
+  ): Promise<boolean> {
     if (this.#dir !== this.#sourceDir) {
       const sha = commit === "HEAD" ? await this.head() : commit;
       await execGit(
@@ -531,9 +566,9 @@ export class Checkout {
         resolve(this.#dir),
         sha,
       );
-      return pushFrom(this.#sourceDir, branch, sha);
+      return pushFrom(this.#sourceDir, branch, { commit: sha, expected });
     }
-    return pushFrom(this.#dir, branch, commit);
+    return pushFrom(this.#dir, branch, { commit, expected });
   }
 
   /** The diff between two commits, optionally only in some paths. */

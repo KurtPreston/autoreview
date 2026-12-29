@@ -13,11 +13,14 @@ class ProjectCheckout extends Checkout {
     this.#source = source;
   }
 
-  override async push(branch: string): Promise<boolean> {
+  override async push(
+    branch: string,
+    { expected }: { commit?: string; expected?: string } = {},
+  ): Promise<boolean> {
     // Transfer objects, not credentials. Only the original checkout knows how to push.
     const sha = await this.head();
     await this.#source.git("fetch", "--quiet", "--no-write-fetch-head", this.dir, sha);
-    return this.#source.push(branch, sha);
+    return this.#source.push(branch, { commit: sha, expected });
   }
 }
 
