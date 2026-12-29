@@ -185,6 +185,7 @@ test("each deferral mode fills the prompts with its own criteria", () => {
       diff: "",
       threads: "",
       changes: "",
+      conflict: "",
     };
     return ["fix", "review", "verify"].map((name) => render(name, vars)).join("\n");
   };
@@ -212,10 +213,9 @@ test("each prompt's example answer passes the check its real answer must pass", 
     baseSha: "b",
     maxFindings: 3,
     ...Object.fromEntries(
-      ["checks", "thread", "excerpt", "isolatedNote", "diff", "threads", "changes"].map((k) => [
-        k,
-        "",
-      ]),
+      ["checks", "thread", "excerpt", "isolatedNote", "diff", "threads", "changes", "conflict"].map(
+        (k) => [k, ""],
+      ),
     ),
   };
   const example = (name: string) => extractJson(render(name, vars).split("## Answer")[1] ?? "");

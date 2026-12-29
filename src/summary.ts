@@ -1,3 +1,4 @@
+import { outstandingConflictDeferral } from "./conflict.ts";
 import { positiveId, type Comment, type PullRequest, type Thread } from "./forge.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, plainText, readMarker, type Handoff, type Marker } from "./markers.ts";
@@ -39,7 +40,19 @@ export async function checkpoint(run: Run, pr: PullRequest, outcome: Outcome): P
 export async function summarise(
   run: Run,
   pr: PullRequest,
-  { outcome, threads, idle }: { outcome: Outcome; threads: Thread[]; idle: boolean },
+  {
+    outcome,
+    threads,
+    idle,
+    reviewed = true,
+    conflictDeferral,
+  }: {
+    outcome: Outcome;
+    threads: Thread[];
+    idle: boolean;
+    reviewed?: boolean;
+    conflictDeferral?: number | boolean;
+  },
 ): Promise<void> {
   const head = run.progress.head;
   const handoff: Handoff = { version: 1, pr: positiveId(run.number), items: [] };
@@ -69,20 +82,42 @@ export async function summarise(
     }
   }
 
-  // Deferrals expire on a push. A CI fix's decision belongs to the head it repaired.
+  // CI deferrals expire on a push; conflict deferrals stay active only while fixConflict reports
+  // them. A CI or conflict fix's decision belongs to the head it repaired.
   const comments = await run.reviewer.comments(run.number);
+  const activeConflictDeferral =
+    typeof conflictDeferral === "number"
+      ? conflictDeferral
+      : conflictDeferral
+        ? outstandingConflictDeferral(comments)?.id
+        : undefined;
+  const runCommits = new Set(outcome.commits);
   for (const comment of comments) {
     const marker = readMarker(comment.body);
-    if (marker?.kind !== "ci-fix" || marker.head !== (marker.deferred ? head : pr.headSha)) {
+    if (marker?.kind !== "ci-fix" && marker?.kind !== "conflict-fix") {
       continue;
     }
+    const active = marker.deferred
+      ? marker.kind === "conflict-fix"
+        ? comment.id === activeConflictDeferral
+        : marker.head === head
+      : marker.head === pr.headSha ||
+        marker.head === head ||
+        (marker.head !== undefined && runCommits.has(marker.head));
+    if (!active) {
+      continue;
+    }
+    const area = marker.kind === "conflict-fix" ? "Merge conflicts" : "CI checks";
     if (marker.deferred) {
       const first = plainText(comment.body).split("\n")[0];
-      handoff.items.push({ kind: "ci", commentId: positiveId(comment.id) });
-      deferred.push(`- CI checks: ${first}`);
+      handoff.items.push({
+        kind: marker.kind === "conflict-fix" ? "conflict" : "ci",
+        commentId: positiveId(comment.id),
+      });
+      deferred.push(`- ${area}: ${first}`);
     } else if (marker.decision) {
       decided.push(
-        `- CI checks: ${marker.decision.chose} Alternative: ${marker.decision.alternative}`,
+        `- ${area}: ${marker.decision.chose} Alternative: ${marker.decision.alternative}`,
       );
     }
   }
@@ -124,8 +159,10 @@ export async function summarise(
   const calls = Object.entries(run.usage).map(([model, count]) => `${model} × ${count}`);
   sections.push(`Agent calls: ${calls.join(", ") || "none"}`);
 
-  // Record the head reviewed, so the next run looks only at newer commits
-  const { forge, role } = voice(run);
+  // Record the head reviewed, so the next run looks only at newer commits. When the run stopped
+  // before reviewing (such as a conflict deferral), post as the fixer so later runs still review
+  // this head once the conflict is resolved.
+  const { forge, role } = reviewed ? voice(run) : { forge: run.fixer, role: "fixer" as const };
   const marker: Marker = {
     role,
     kind: "summary",
@@ -160,7 +197,7 @@ function summaryCurrent(
         (marker) =>
           marker?.kind === "review" ||
           marker?.kind === "checkpoint" ||
-          (marker?.kind === "ci-fix" && marker.head === head),
+          ((marker?.kind === "ci-fix" || marker?.kind === "conflict-fix") && marker.head === head),
       ) ||
       hasNewerThreadActivity(threads, lastComment)
     ) {
@@ -170,13 +207,16 @@ function summaryCurrent(
   }
   return (
     handoff.items.length === 0 &&
+    !(last?.head === head && (last.handoff?.items.length ?? 0) > 0) &&
     !hasNewerThreadActivity(threads, lastComment) &&
     !after.some(
       (marker) =>
         ((marker?.kind === "review" || marker?.kind === "checkpoint") &&
           marker.head === head &&
           marker.baseRef === baseRef) ||
-        (marker?.kind === "ci-fix" && marker.head === head && Boolean(marker.decision)),
+        ((marker?.kind === "ci-fix" || marker?.kind === "conflict-fix") &&
+          marker.head === head &&
+          Boolean(marker.decision)),
     )
   );
 }
@@ -218,7 +258,10 @@ function handoffKey(item: unknown): string | undefined {
     return undefined;
   }
   const { kind, commentId } = item as { kind?: unknown; commentId?: unknown };
-  if ((kind !== "thread" && kind !== "ci") || typeof commentId !== "number") {
+  if (
+    (kind !== "thread" && kind !== "ci" && kind !== "conflict") ||
+    typeof commentId !== "number"
+  ) {
     return undefined;
   }
   return `${kind}:${commentId}`;

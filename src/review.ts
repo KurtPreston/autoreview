@@ -1,4 +1,5 @@
 /** The reviewer's passes: rechecking deferrals against new commits, and reviewing them. */
+import type { ConflictResolution } from "./conflict.ts";
 import { collectDecisions } from "./decisions.ts";
 import type { Comment, NewComment, PullRequest, Thread } from "./forge.ts";
 import { changedFiles, diffLines } from "./git.ts";
@@ -10,6 +11,28 @@ import { opener, status } from "./status.ts";
 import { closedEarly, describe, DIFF_LIMIT, forAuthor, sameLatest, tidy } from "./threads.ts";
 
 const MAX_FINDINGS = 10;
+const CONFLICT_DIFF_LIMIT = DIFF_LIMIT / 2;
+
+/** Conflict-resolution diffs against both merge parents so review inspects both sides. */
+export interface ConflictDiff {
+  /** The pull request head before the merge commit. */
+  from: string;
+  /** The base branch commit merged into `from`. */
+  base: string;
+  /** Paths that conflicted when merging `base` into `from`. */
+  paths: string[];
+  /** Conflicted paths relative to `from` (catches dropped PR changes when taking base). */
+  againstHead: string;
+  /** Conflicted paths relative to `base` (catches dropped base changes when taking PR). */
+  againstBase: string;
+}
+
+export interface NewChanges {
+  last?: string;
+  diff: string;
+  recheck: boolean;
+  conflict?: ConflictDiff;
+}
 
 /** Resume the same round only on the exact branch and head we paused on. */
 export async function reviewHistory(
@@ -66,8 +89,14 @@ export async function reviewHistory(
 export async function newChanges(
   run: Run,
   pr: PullRequest,
-  previous?: Marker,
-): Promise<{ last?: string; diff: string; recheck: boolean } | undefined> {
+  {
+    previous,
+    resolution,
+  }: {
+    previous?: Marker;
+    resolution?: ConflictResolution;
+  } = {},
+): Promise<NewChanges | undefined> {
   const last = previous?.kind === "checkpoint" ? previous.reviewedHead : previous?.head;
   const sameBase = previous?.baseRef === pr.baseRef;
   if (sameBase && last === pr.headSha) {
@@ -75,24 +104,54 @@ export async function newChanges(
     return undefined;
   }
 
+  const conflict: ConflictDiff | undefined = resolution
+    ? {
+        from: resolution.from,
+        base: resolution.base,
+        paths: resolution.paths,
+        againstHead: await run.checkout.diff(resolution.from, pr.headSha, resolution.paths),
+        againstBase: await run.checkout.diff(resolution.base, pr.headSha, resolution.paths),
+      }
+    : undefined;
+  const conflictFallback = conflict
+    ? conflict.againstHead.trim() !== ""
+      ? conflict.againstHead
+      : conflict.againstBase
+    : "";
+
   // Since the last run, only the new commits, in files the pull request changes (so a merge
-  // from the base isn't reviewed as its own); everything if history was rewritten
+  // from the base isn't reviewed as its own), plus any paths resolved in a merge conflict;
+  // everything if history was rewritten
   const whole = await run.reviewer.diff(run.number);
   // A restack can leave the old head readable but no longer in the branch's history.
   if (sameBase && last && /^[0-9a-f]{40,64}$/.test(last)) {
-    const files = changedFiles(whole);
+    const files = [...new Set([...changedFiles(whole), ...(resolution?.paths ?? [])])];
     if (files.length === 0) {
       return undefined;
     }
     try {
       await run.checkout.git("merge-base", "--is-ancestor", last, pr.headSha);
       const diff = await run.checkout.diff(last, pr.headSha, files);
-      return diff.trim() === "" ? undefined : { last, diff, recheck: true };
+      if (diff.trim() !== "") {
+        return { last, diff, recheck: true, conflict };
+      }
+      // A conflict resolution that kept the PR side verbatim has an empty diff from `last`,
+      // so fall back to its diff against the base to ensure the resolution is still reviewed.
+      if (conflict && conflictFallback.trim() !== "") {
+        return { last, diff: conflictFallback, recheck: false, conflict };
+      }
+      return undefined;
     } catch {
       run.log("couldn't diff from the previous review; reviewing the whole pull request");
     }
   }
-  return whole.trim() === "" ? undefined : { diff: whole, recheck: !!last && last !== pr.headSha };
+  if (whole.trim() !== "") {
+    return { diff: whole, recheck: !!last && last !== pr.headSha, conflict };
+  }
+  if (conflict && conflictFallback.trim() !== "") {
+    return { diff: conflictFallback, recheck: !!last && last !== pr.headSha, conflict };
+  }
+  return undefined;
 }
 
 /**
@@ -213,6 +272,7 @@ export async function reviewNew(
   {
     last,
     diff,
+    conflict,
     head = pr.headSha,
     round = 1,
     roundChanges = false,
@@ -220,6 +280,7 @@ export async function reviewNew(
   }: {
     last?: string;
     diff: string;
+    conflict?: ConflictDiff;
     head?: string;
     round?: number;
     roundChanges?: boolean;
@@ -234,6 +295,7 @@ export async function reviewNew(
     common: common(pr, run.config, guidanceFor(run, "reviewer")),
     baseSha: last ?? pr.baseSha,
     maxFindings: MAX_FINDINGS,
+    conflict: conflictSection(pr, conflict),
     diff: clip(
       diff,
       DIFF_LIMIT,
@@ -244,9 +306,16 @@ export async function reviewNew(
   await tidy(run);
 
   // Post findings as threads, then the summary that records what was reviewed
+  const anchors = conflict
+    ? mergeAnchors(
+        diffLines(diff, !roundChanges),
+        diffLines(conflict.againstHead, !roundChanges),
+        diffLines(conflict.againstBase, !roundChanges),
+      )
+    : diffLines(diff, !roundChanges);
   const { notes, unshown } = await postFindings(run, head, {
     findings: review.findings.slice(0, MAX_FINDINGS),
-    anchors: diffLines(diff, !roundChanges),
+    anchors,
     round,
     holdForNextRound,
   });
@@ -372,6 +441,57 @@ export async function holdNextRound(run: Run, before: ReadonlySet<number>): Prom
   if (added.length > 0) {
     run.nextRound = [...new Set([...(run.nextRound ?? []), ...added])];
   }
+}
+
+/** Render the conflict-resolution section for the review prompt, or empty when none. */
+function conflictSection(pr: PullRequest, conflict?: ConflictDiff): string {
+  if (!conflict) {
+    return "";
+  }
+  const paths = conflict.paths.map((path) => `- \`${path}\``).join("\n");
+  const againstHead = conflict.againstHead.trim()
+    ? `\`\`\`diff\n${clip(
+        conflict.againstHead,
+        CONFLICT_DIFF_LIMIT,
+        `run git diff ${conflict.from}..HEAD for the rest`,
+      )}\n\`\`\``
+    : "No differences (matches the pre-merge head on these paths).";
+  const againstBase = conflict.againstBase.trim()
+    ? `\`\`\`diff\n${clip(
+        conflict.againstBase,
+        CONFLICT_DIFF_LIMIT,
+        `run git diff ${conflict.base}..HEAD for the rest`,
+      )}\n\`\`\``
+    : "No differences (matches the base branch on these paths).";
+  return [
+    "## Conflict resolution",
+    `Autofix merged \`${pr.baseRef}\` (\`${conflict.base}\`) into the pull request's pre-merge head \`${conflict.from}\` to resolve merge conflicts in:`,
+    paths,
+    `Inspect the resolution against both parents (\`git diff ${conflict.from}..HEAD\` and \`git diff ${conflict.base}..HEAD\` on those paths) so neither the pull request's intended changes nor the base branch's changes were dropped or broken.`,
+    `### Against pre-merge head (\`${conflict.from}..HEAD\`)`,
+    againstHead,
+    `### Against base (\`${conflict.base}..HEAD\`)`,
+    againstBase,
+    "",
+  ].join("\n\n");
+}
+
+/** Union line-number anchor maps across one or more unified diffs. */
+function mergeAnchors(...maps: Map<string, Set<number>>[]): Map<string, Set<number>> {
+  const merged = new Map<string, Set<number>>();
+  for (const map of maps) {
+    for (const [path, lines] of map) {
+      let set = merged.get(path);
+      if (!set) {
+        set = new Set();
+        merged.set(path, set);
+      }
+      for (const line of lines) {
+        set.add(line);
+      }
+    }
+  }
+  return merged;
 }
 
 /** Whether a reviewer comment opens or reopens work for the next round. */

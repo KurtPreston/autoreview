@@ -7,11 +7,12 @@ import type { Forge, PullRequest, Thread } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
 import { instructionsFor, type Instruction } from "./instructions.ts";
 import { fixCi } from "./ci.ts";
+import { conflictResolution, fixConflict } from "./conflict.ts";
 import { fixRound } from "./fix.ts";
 import { folderContext, FolderConfigs } from "./folders.ts";
 import { postNotice } from "./notice.ts";
 import { Progress } from "./progress.ts";
-import { newChanges, recheck, reviewHistory, reviewNew } from "./review.ts";
+import { newChanges, recheck, reviewHistory, reviewNew, type NewChanges } from "./review.ts";
 import type { Answer, Review, Verification } from "./schemas.ts";
 import { status, type Status } from "./status.ts";
 import { checkpoint, summarise } from "./summary.ts";
@@ -357,9 +358,32 @@ function until<T extends object>(target: T, signal: AbortSignal | undefined): T 
   });
 }
 
-/** Review, then fix and verify in rounds, then summarise. */
+/** Resolve merge conflicts if present, then review, fix and verify in rounds, then summarise. */
 async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Promise<Outcome> {
   const { number, checkout, roles } = run;
+
+  // Resolve merge conflicts against the base branch first so the merge commit is reviewed
+  // in the same run rather than leaving the pull request unmergeable.
+  const conflict = await fixConflict(run, pr, outcome);
+  if (conflict.stopped) {
+    return { ...outcome, stopped: conflict.stopped };
+  } else if (outcome.paused) {
+    return checkpoint(run, pr, outcome);
+  } else if (conflict.deferred) {
+    const { settled, threads } = await collectDecisions(run, pr);
+    await summarise(run, pr, {
+      outcome,
+      threads,
+      idle: !conflict.acted && !settled,
+      reviewed: false,
+      conflictDeferral: conflict.deferredCommentId ?? true,
+    });
+    return outcome;
+  }
+  if (conflict.commit) {
+    pr = { ...pr, headSha: conflict.commit };
+    await refreshGuidance(run, conflict.resolution?.paths);
+  }
 
   // Recheck what the author's new commits settle, and review them
   const comments = await run.reviewer.comments(number);
@@ -375,7 +399,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     run.round = resume.round;
     run.nextRound = resume.nextRound;
   }
-  let changes: { last?: string; diff: string; recheck: boolean } | undefined;
+  let changes: NewChanges | undefined;
   if (roles.review) {
     if (reviewUnverified && resume?.reviewedHead) {
       const diff = await checkout.diff(resume.reviewedHead, pr.headSha);
@@ -383,7 +407,15 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
         changes = { last: resume.reviewedHead, diff, recheck: false };
       }
     } else if (!resume?.reviewedHead) {
-      changes = await newChanges(run, pr, previous);
+      let resolution = conflict.resolution;
+      const lastReviewed = previous?.kind === "checkpoint" ? previous.reviewedHead : previous?.head;
+      if (!resolution && !(previous?.baseRef === pr.baseRef && lastReviewed === pr.headSha)) {
+        resolution = await conflictResolution(checkout, pr.headSha);
+        if (resolution) {
+          await refreshGuidance(run, resolution.paths);
+        }
+      }
+      changes = await newChanges(run, pr, { previous, resolution });
     }
   }
   if (changes?.recheck) {
@@ -455,7 +487,8 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   await summarise(run, beforeCi, {
     outcome,
     threads,
-    idle: !reviewed && rounds === 0 && !ciActed && !resume && !settled,
+    idle: !conflict.acted && !reviewed && rounds === 0 && !ciActed && !resume && !settled,
+    conflictDeferral: conflict.deferredCommentId,
   });
   return outcome;
 }
@@ -521,6 +554,24 @@ async function runRounds(
   run.round = undefined;
   run.nextRound = undefined;
   return { rounds, nextRound };
+}
+
+/** Reload folder context and instructions after the checkout moves or recovers conflict paths. */
+async function refreshGuidance(run: Run, extraPaths: string[] = []): Promise<void> {
+  const changed = [
+    ...new Set([...changedFiles(await run.reviewer.diff(run.number)), ...extraPaths]),
+  ];
+  const found = await contextFor({
+    dir: run.checkout.dir,
+    context: run.config.context,
+    changed,
+  });
+  run.conventions = folderContext(
+    await run.folders.for(changed),
+    run.config.context,
+    found.map((path) => ({ path, folder: posix.dirname(path) })),
+  );
+  run.instructions = await instructionsFor({ dir: run.checkout.dir, changed });
 }
 
 /** One line on how a run ended, for its commit status. */

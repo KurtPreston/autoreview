@@ -127,37 +127,82 @@ export async function fixRound(
     }
 
     // Only cite a commit after its push succeeds. Dry runs keep both sides local.
-    const result = await publishFix(run, pr, { answer, outcome, latest });
+    const result = await publishFix(run, pr, {
+      answer,
+      outcome,
+      latest,
+      onPush: (commit) => run.progress.round(round, `pushed fix for ${position}`, commit),
+    });
     if ("stopped" in result) {
       return result.stopped;
     } else if ("rejected" in result) {
       await notice(run, current, result.rejected);
       continue;
-    } else if (run.push && result.commit) {
-      await run.progress.round(round, `pushed fix for ${position}`, result.commit);
     }
     await answerThread(run, { thread: current, ...result });
   }
   return undefined;
 }
 
-/** Publish a checked thread or CI fix, leaving only accepted changes for the next fix. */
+/** Publish a checked fix, optionally validating the commit before pushing. */
 export async function publishFix(
   run: Run,
   pr: PullRequest,
-  { answer, outcome, latest }: { answer: Answer; outcome: Outcome; latest?: Comment },
+  {
+    answer,
+    outcome,
+    latest,
+    conflictMerge,
+    validate,
+    onPush,
+  }: {
+    answer: Answer;
+    outcome: Outcome;
+    latest?: Comment;
+    conflictMerge?: readonly [string, string];
+    validate?: (commit: string) => Promise<string | undefined>;
+    onPush: (commit: string) => Promise<void>;
+  },
 ): Promise<{ answer: Answer; commit?: string } | { rejected: string } | { stopped: string }> {
   if (answer.action !== "fix") {
     return { answer };
   }
-  const commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, latest);
+  const published = outcome.commits.at(-1) ?? pr.headSha;
+  if ((await run.checkout.head()) !== published) {
+    await restorePublished(run.checkout, published, "HEAD moving before commit");
+    const message =
+      "The checkout HEAD moved before Autoreview could commit this fix, so I discarded it.";
+    run.log(message);
+    return { rejected: message };
+  }
+  const commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, {
+    comment: latest,
+    conflictMerge,
+  });
   if (!commit) {
     return { answer: { action: "reply", body: answer.body, decision: answer.decision } };
   }
 
+  let invalid = await validate?.(commit);
+  if (!invalid && !conflictMerge) {
+    const parents = await run.checkout.parents(commit);
+    if (parents.length !== 1 || parents[0] !== published.toLowerCase()) {
+      invalid =
+        "The fix commit did not descend directly from the published head, so I discarded it.";
+    }
+  }
+  if (invalid) {
+    await restorePublished(run.checkout, published, "rejecting an invalid commit");
+    run.log(invalid);
+    return { rejected: invalid };
+  }
+
   if (run.push) {
     try {
-      if (!(await run.checkout.push(pr.headBranch ?? pr.headRef))) {
+      if (
+        !(await run.checkout.push(pr.headBranch ?? pr.headRef, { commit, expected: published }))
+      ) {
+        await restorePublished(run.checkout, published, "the remote branch moving");
         return { stopped: `${pr.headRef} moved during the run; review the new head` };
       }
     } catch (error) {
@@ -165,18 +210,44 @@ export async function publishFix(
         throw error;
       }
       // Restore the last published tree in the fixer's checkout, not the host's push workspace.
-      const published = outcome.commits.at(-1) ?? pr.headSha;
-      await run.checkout.git("checkout", "--quiet", "--detach", published);
-      await run.checkout.discard();
-      if ((await run.checkout.head()) !== published || (await run.checkout.dirty())) {
-        throw new Error("Could not restore the checkout after a rejected push.");
-      }
+      await restorePublished(run.checkout, published, "a rejected push");
       run.log(error.message);
       return { rejected: `${error.message} I discarded the unpublished fix.` };
     }
+    // Follow the pushed commit before any cancellable checkout call, so a cancellation that lands
+    // now still marks it stopped
+    await onPush(commit);
   }
   outcome.commits.push(commit);
+  if (
+    (await run.checkout.head()) !== commit ||
+    (await run.checkout.dirty()) ||
+    (await run.checkout.merging())
+  ) {
+    run.log("checkout diverged during publication; restoring to the published commit");
+    await restorePublished(run.checkout, commit, "HEAD moving during publication");
+  }
   return { answer, commit };
+}
+
+/** Restore the checkout to `published` with any in-progress merge aborted and working tree clean. */
+async function restorePublished(
+  checkout: Run["checkout"],
+  published: string,
+  reason: string,
+): Promise<void> {
+  await checkout.discard();
+  if ((await checkout.head()) !== published) {
+    await checkout.git("checkout", "--quiet", "--detach", published);
+    await checkout.discard();
+  }
+  if (
+    (await checkout.head()) !== published ||
+    (await checkout.dirty()) ||
+    (await checkout.merging())
+  ) {
+    throw new Error(`Could not restore the checkout after ${reason}.`);
+  }
 }
 
 /**
@@ -249,9 +320,9 @@ export async function admitFix(run: Run): Promise<boolean> {
  */
 export async function checked(
   run: Run,
-  { answer, deny }: { answer: Answer; deny: string[] },
+  { answer, deny, paths = [] }: { answer: Answer; deny: string[]; paths?: string[] },
 ): Promise<Answer> {
-  let failure = await failingCheck(run);
+  let failure = await failingCheck(run, paths);
   if (!failure) {
     return answer;
   }
@@ -269,7 +340,7 @@ export async function checked(
     deny,
   );
   if (retry.action === "fix") {
-    failure = await failingCheck(run);
+    failure = await failingCheck(run, paths);
     if (!failure) {
       return retry;
     }
@@ -334,13 +405,14 @@ export function runnable(run: Run, sets: CheckSet[]): Check[] {
  * fix moved is checked where it went; one whose new place can't be found fails, as does any
  * fix while a folder is gone without its file landing whole elsewhere.
  */
-export async function failingCheck(run: Run): Promise<string | undefined> {
+export async function failingCheck(run: Run, extra: string[] = []): Promise<string | undefined> {
   const changed = await run.checkout.changed();
   if (changed.length === 0) {
     return undefined;
   }
-  const own = await checkSets(run, changed);
-  const stranded = (await run.folders.stranded(changed)).filter(
+  const paths = extra.length > 0 ? [...new Set([...changed, ...extra])] : changed;
+  const own = await checkSets(run, paths);
+  const stranded = (await run.folders.stranded(paths)).filter(
     ({ folder }) => !own.some((set) => set.folder === folder),
   );
   const sets = [...own, ...stranded];

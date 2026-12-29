@@ -130,7 +130,7 @@ test("folder files are read from the starting commit, shallowest first, for the 
 function monorepo(
   fixes: ((dir: string, task: string) => Answer)[],
   seed: (store: Store) => void = seedThread,
-  options: { trustBase?: boolean } = {},
+  options: { trustBase?: boolean; config?: object } = {},
 ): Setup {
   const nested = setup({ fix: fixes, verify: [verdict("resolved")] }, { seed, ...options });
   const { store, work } = nested;
@@ -153,6 +153,7 @@ function monorepo(
   write(work, { "pkg/foo/b.ts": "export const b = 1;\n" });
   git(work, "add", "-A");
   git(work, "commit", "--quiet", "-m", "Add b");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
   git(work, "checkout", "--quiet", "--detach");
   store.pr.headSha = git(work, "rev-parse", "HEAD");
   store.diff = git(work, "diff", "main...HEAD");
@@ -251,6 +252,7 @@ async function loosenedByPullRequest(trustBase: boolean) {
   const { store, work } = nested;
   write(work, { "pkg/foo/.autoreview.json": "{}" });
   git(work, "commit", "--quiet", "-am", "Drop the checks");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
   store.pr.headSha = git(work, "rev-parse", "HEAD");
   store.pr.baseSha = git(work, "rev-parse", "main");
   store.diff = git(work, "diff", "main...HEAD");
@@ -301,7 +303,7 @@ test("with configs from the base, a folder the branch moved before the base gave
     seedThread(store);
     Object.assign(store.threads[0], { key: "lib/bar/a.ts:+1", path: "lib/bar/a.ts" });
   };
-  const nested = monorepo([fix, fix], seed, { trustBase: true });
+  const nested = monorepo([fix, fix], seed, { trustBase: true, config: { fixConflicts: false } });
   const { store, work } = nested;
 
   // pkg/bar has code but no file where the branch forks; the branch moves it to lib/bar
@@ -314,6 +316,7 @@ test("with configs from the base, a folder the branch moved before the base gave
   mkdirSync(join(work, "lib"));
   git(work, "mv", "pkg/bar", "lib/bar");
   git(work, "commit", "--quiet", "-m", "Move bar");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
   const head = git(work, "rev-parse", "HEAD");
 
   // Then main gives pkg/bar checks of its own
@@ -382,6 +385,7 @@ async function movedByPullRequest(
     git(work, "rm", "--quiet", "-f", "lib/foo/.autoreview.json");
   }
   git(work, "commit", "--quiet", "-m", "Move foo and drop its checks");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
   git(work, "checkout", "--quiet", "--detach");
   store.pr.headSha = git(work, "rev-parse", "HEAD");
   store.pr.baseSha = git(work, "rev-parse", "main");
@@ -531,4 +535,109 @@ test("a moved folder keeps its checks after a later fix edits its file", async (
   assert.match(tasks[3], /\$ \(in lib\/foo\) test -f ok\.txt/);
   assert.equal(outcome.commits.length, 2);
   assert.equal(outcome.deferred, 1);
+});
+
+test("merging a base with a temporary folder move ignores intermediate base commits", async (t) => {
+  const { work } = repository();
+  git(work, "checkout", "--quiet", "main");
+  write(work, {
+    "pkg/.autoreview.json": '{"checks":["test -f ok.txt"]}\n',
+    "pkg/b.ts": "export const b = 1;\n",
+  });
+  git(work, "add", "-A");
+  git(work, "commit", "--quiet", "-m", "Add pkg");
+  const ancestor = git(work, "rev-parse", "HEAD");
+
+  // PR branch forks after pkg exists
+  git(work, "checkout", "--quiet", "ferns");
+  git(work, "merge", "--quiet", "--no-ff", ancestor, "-m", "Sync pkg");
+  write(work, { "pkg/b.ts": "export const b = 2;\n" });
+  git(work, "add", "pkg/b.ts");
+  git(work, "commit", "--quiet", "-m", "PR edits b");
+  const startHead = git(work, "rev-parse", "HEAD");
+
+  // Base temporarily moves pkg -> tmp-pkg, then moves it back before the merged tip
+  git(work, "checkout", "--quiet", "main");
+  git(work, "mv", "pkg", "tmp-pkg");
+  git(work, "commit", "--quiet", "-m", "Temporarily move pkg to tmp-pkg");
+  const tempMove = git(work, "rev-parse", "HEAD");
+  git(work, "mv", "tmp-pkg", "pkg");
+  git(work, "commit", "--quiet", "-m", "Move tmp-pkg back to pkg");
+  const moveBack = git(work, "rev-parse", "HEAD");
+  write(work, { "notes.txt": "base update\n" });
+  git(work, "add", "notes.txt");
+  git(work, "commit", "--quiet", "-m", "Advance base");
+  const baseTip = git(work, "rev-parse", "HEAD");
+
+  // Merge base into the PR starting head while retaining the starting snapshot
+  git(work, "checkout", "--quiet", "--detach", startHead);
+  const checkout = new Checkout(work);
+  const folders = new FolderConfigs(checkout, startHead);
+  git(work, "merge", "--quiet", "--no-ff", baseTip, "-m", "Merge main");
+  const mergeCommit = git(work, "rev-parse", "HEAD");
+
+  const lsTrees: string[] = [];
+  const originalGit = checkout.git.bind(checkout);
+  t.mock.method(checkout, "git", (...args: string[]) => {
+    if (args[0] === "ls-tree") {
+      lsTrees.push(args.at(-1) ?? "");
+    }
+    return originalGit(...args);
+  });
+
+  // tmp-pkg was never moved in the final merge, and intermediate base commits are not replayed
+  assert.deepEqual(await folders.for(["tmp-pkg/c.ts"]), []);
+  assert.deepEqual(
+    (await folders.for(["pkg/b.ts"])).map((config) => [config.folder, config.checks]),
+    [["pkg", ["test -f ok.txt"]]],
+  );
+  assert.deepEqual(lsTrees, [startHead, mergeCommit]);
+  assert.ok(!lsTrees.includes(tempMove));
+  assert.ok(!lsTrees.includes(moveBack));
+  assert.ok(!lsTrees.includes(baseTip));
+});
+
+test("with configs from the base, a folder moved and then edited on a merged PR branch keeps its checks", async () => {
+  const tasks: string[] = [];
+  const fix = (files: Record<string, string> = {}) => {
+    return (dir: string, task: string): Answer => {
+      tasks.push(task);
+      write(dir, { "lib/foo/b.ts": "export const bee = 1;\n", ...files });
+      return { action: "fix", body: "Renamed it.", commit: "Rename b" };
+    };
+  };
+  const seed = (store: Store) => {
+    seedThread(store);
+    Object.assign(store.threads[0], { key: "lib/foo/b.ts:+1", path: "lib/foo/b.ts" });
+  };
+  const nested = monorepo([fix(), fix({ "lib/foo/ok.txt": "" })], seed, { trustBase: true });
+  const { store, work } = nested;
+
+  // A feature branch forks from the PR, moves pkg/foo -> lib/foo with its config intact,
+  // then edits that config before being merged into the PR as a non-first-parent branch
+  git(work, "checkout", "--quiet", "-b", "move-foo", "ferns");
+  mkdirSync(join(work, "lib"));
+  git(work, "mv", "pkg/foo", "lib/foo");
+  git(work, "commit", "--quiet", "-m", "Move foo with config intact");
+  write(work, { "lib/foo/.autoreview.json": "{}" });
+  git(work, "commit", "--quiet", "-am", "Edit moved foo config");
+
+  git(work, "checkout", "--quiet", "ferns");
+  write(work, { "notes.txt": "PR-side work before merging feature branch\n" });
+  git(work, "add", "notes.txt");
+  git(work, "commit", "--quiet", "-m", "Advance PR branch");
+  git(work, "merge", "--quiet", "--no-ff", "move-foo", "-m", "Merge move-foo");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(work, "checkout", "--quiet", "--detach");
+  store.pr.headSha = git(work, "rev-parse", "HEAD");
+  store.pr.baseSha = git(work, "rev-parse", "main");
+  store.diff = git(work, "diff", "main...HEAD");
+
+  const outcome = await nested.run();
+  // First attempt fails pkg/foo's original check in lib/foo (not stranded), and retry passes
+  assert.match(tasks[1], /\$ \(in lib\/foo\) test -f ok\.txt/);
+  assert.doesNotMatch(tasks[1], /pkg\/foo is gone/);
+  assert.equal(outcome.commits.length, 1);
+  assert.equal(outcome.resolved, 1);
+  assert.equal(outcome.deferred, 0);
 });

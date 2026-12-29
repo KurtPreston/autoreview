@@ -91,6 +91,36 @@ test("a disposable checkout pushes via the host without sharing its origin or mo
   assert.ok(!existsSync(checkout.dir));
 });
 
+test("a disposable checkout pushes the supplied commit SHA even if HEAD moves before push", async (t) => {
+  const { work, origin } = repository();
+  const source = new Checkout(work);
+  const start = await source.head();
+  const base = git(work, "rev-parse", "main");
+  const { checkout, cleanup } = await projectWorkspace(source, start, base);
+  t.after(cleanup);
+
+  writeFileSync(join(checkout.dir, "valid.txt"), "fix\n");
+  const valid = await checkout.commitAll("Validated fix");
+  assert.ok(valid);
+
+  // Move HEAD in the disposable checkout to an extra commit, then push the validated SHA.
+  writeFileSync(join(checkout.dir, "rogue.txt"), "later\n");
+  git(checkout.dir, "add", "rogue.txt");
+  git(checkout.dir, "commit", "--quiet", "-m", "Unvalidated move");
+  assert.notEqual(await checkout.head(), valid);
+
+  assert.equal(await checkout.push("ferns", { commit: valid, expected: start }), true);
+  assert.equal(git(origin, "rev-parse", "ferns"), valid);
+  assert.equal(git(origin, "ls-tree", "ferns", "rogue.txt"), "");
+
+  // Non-fast-forward push with matching lease is still refused.
+  await assert.rejects(
+    checkout.push("ferns", { commit: base, expected: valid }),
+    /Refusing a non-fast-forward push/,
+  );
+  assert.equal(git(origin, "rev-parse", "ferns"), valid);
+});
+
 test("a disposable checkout transfers diverged base history for diffs and dry-run updates", async (t) => {
   const { work, store } = setup({});
   const head = store.pr.headSha;

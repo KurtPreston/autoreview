@@ -12,6 +12,15 @@ const exec = promisify(execFile);
 /** Marks autoreview's own commits, whichever identity pushed them. */
 export const TRAILER = { key: "Autoreview", value: "fixer" };
 const COMMENT_TRAILER = "Autoreview-Comment";
+const CONFLICT_TRAILER = "Autoreview-Conflict";
+const CONFLICT_TRAILER_RE = /^Autoreview-Conflict:\s*([0-9a-f]{40,64})\s+([0-9a-f]{40,64})$/i;
+
+/** Options for committing changes through a checkout. */
+export interface CommitOptions {
+  comment?: { id: number; body: string };
+  /** Expected `[head, base]` parents for a conflict-resolution merge commit. */
+  conflictMerge?: readonly [string, string];
+}
 
 /** The comment a fix commit answered, identified by its ID and body fingerprint. */
 export interface FixedComment {
@@ -77,12 +86,50 @@ async function hasCommit(dir: string, commit: string, signal?: AbortSignal): Pro
 /** The server refused the fix without advancing the branch. */
 export class PushRejected extends Error {}
 
-async function pushFrom(dir: string, branch: string, commit: string): Promise<boolean> {
+/** Resolve a commit reference once to an immutable lowercase commit SHA. */
+export async function resolveCommit(dir: string, commit: string): Promise<string> {
+  if (commit.startsWith("-")) {
+    throw new Error(`Invalid commit reference: ${commit}`);
+  }
+  return (await execGit(dir, "rev-parse", "--verify", `${commit}^{commit}`)).trim().toLowerCase();
+}
+
+async function pushFrom(
+  dir: string,
+  branch: string,
+  { commit = "HEAD", expected }: { commit?: string; expected?: string } = {},
+): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
+  const sha = await resolveCommit(dir, commit);
+  const lease =
+    expected?.toLowerCase() ?? (await execGit(dir, "rev-parse", `${sha}^`)).trim().toLowerCase();
+  if (expected !== undefined) {
+    try {
+      if (lease.startsWith("-")) {
+        throw new Error("Invalid expected commit.");
+      }
+      await execGit(dir, "merge-base", "--is-ancestor", lease, sha);
+    } catch {
+      throw new Error("Refusing a non-fast-forward push.");
+    }
+  }
   try {
-    await exec("git", ["-C", dir, "push", "--porcelain", "origin", `${commit}:${ref}`], {
-      env: { ...process.env, LC_ALL: "C" },
-    });
+    // `--force-with-lease=<ref>:<lease>` confirms the remote branch still exists at `lease`
+    // and atomically guards the server update against intervening rewinds, advances, or deletion;
+    // because `lease` is an ancestor of `sha`, the server only ever performs a fast-forward.
+    await exec(
+      "git",
+      [
+        "-C",
+        dir,
+        "push",
+        "--porcelain",
+        `--force-with-lease=${ref}:${lease}`,
+        "origin",
+        `${sha}:${ref}`,
+      ],
+      { env: { ...process.env, LC_ALL: "C" } },
+    );
     return true;
   } catch (error) {
     // Only trust per-ref reports. Raw diagnostics can contain the authenticated origin URL.
@@ -95,13 +142,15 @@ async function pushFrom(dir: string, branch: string, commit: string): Promise<bo
     }
 
     // A server-side hook can refuse a fast-forward, or lose a race with another writer.
-    const parent = (await execGit(dir, "rev-parse", `${commit}^`)).trim();
-    const remote = await execGit(dir, "ls-remote", "--exit-code", "--refs", "origin", ref).catch(
-      () => {
-        throw new Error("Could not verify the remote branch after a rejected push.");
-      },
-    );
-    if (remote.trim() !== `${parent}\t${ref}`) {
+    const remote = await execGit(dir, "ls-remote", "--refs", "origin", ref).catch(() => {
+      throw new Error("Could not verify the remote branch after a rejected push.");
+    });
+    const exact = remote
+      .split("\n")
+      .find((line) => line.endsWith(`\t${ref}`))
+      ?.split("\t", 1)[0]
+      ?.toLowerCase();
+    if (exact !== lease) {
       return false;
     } else if (rejection[1] === "remote rejected") {
       throw new PushRejected(
@@ -320,29 +369,181 @@ export class Checkout {
     return (await this.git("status", "--porcelain")).trim() !== "";
   }
 
-  /** Throw away uncommitted changes and untracked files. Only for checkouts autoreview owns. */
+  /** Whether a merge is currently in progress in this checkout. */
+  async merging(): Promise<boolean> {
+    try {
+      await this.git("rev-parse", "-q", "--verify", "MERGE_HEAD");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether `ancestor` is already an ancestor of `descendant`. */
+  async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
+    try {
+      await this.git("merge-base", "--is-ancestor", ancestor, descendant);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The common merge base of two commits, or undefined for unrelated histories. */
+  async mergeBase(a: string, b: string): Promise<string | undefined> {
+    try {
+      return (await this.git("merge-base", a, b)).trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Paths that conflict if `base` is merged into `head`, computed in memory without touching
+   * the working tree. Returns an empty list when the merge is clean, or undefined when no
+   * common merge base is available (such as in a shallow checkout or unrelated histories).
+   */
+  async conflictingFiles(head: string, base: string): Promise<string[] | undefined> {
+    if (!(await this.mergeBase(head, base))) {
+      return undefined;
+    }
+    try {
+      await exec("git", [
+        "-C",
+        this.#dir,
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        head,
+        base,
+      ]);
+      return [];
+    } catch (error) {
+      const code =
+        error instanceof Error && "code" in error ? (error as { code?: unknown }).code : undefined;
+      if (code !== 1) {
+        throw error;
+      }
+      const stdout = error instanceof Error && "stdout" in error ? String(error.stdout) : "";
+      // Format with -z: `<tree-oid>\0<path1>\0<path2>\0...\0`
+      const fields = stdout.split("\0").slice(1).filter(Boolean);
+      return [...new Set(fields)].sort();
+    }
+  }
+
+  /**
+   * Start merging `base` into the current HEAD without committing. Returns true when a merge
+   * is in progress (with or without conflicts).
+   */
+  async startMerge(base: string): Promise<void> {
+    try {
+      await exec("git", ["-C", this.#dir, "merge", "--no-commit", "--no-ff", "--quiet", base], {
+        maxBuffer: 64 * 1024 * 1024,
+      });
+    } catch (error) {
+      const code =
+        error instanceof Error && "code" in error ? (error as { code?: unknown }).code : undefined;
+      if (code !== 1 || !(await this.merging())) {
+        throw error;
+      }
+    }
+  }
+
+  /** Paths still marked unmerged in the index during a merge. */
+  async unmerged(): Promise<string[]> {
+    const raw = await this.git("diff", "--name-only", "--diff-filter=U", "-z");
+    return [...new Set(raw.split("\0").filter(Boolean))].sort();
+  }
+
+  /**
+   * Files with leftover Git conflict markers relative to `HEAD`. Checks both the index and the
+   * working tree by default, or only the staged index when `staged` is true.
+   */
+  async conflictMarkerFiles({ staged = false }: { staged?: boolean } = {}): Promise<string[]> {
+    const found = new Set<string>();
+    const checks = staged
+      ? [["diff", "--cached", "--check", "--no-color", "HEAD"]]
+      : [
+          ["diff", "--cached", "--check", "--no-color", "HEAD"],
+          ["diff", "--check", "--no-color", "HEAD"],
+        ];
+    for (const args of checks) {
+      try {
+        await exec("git", ["-C", this.#dir, ...args], {
+          maxBuffer: 64 * 1024 * 1024,
+          env: { ...process.env, LC_ALL: "C" },
+        });
+      } catch (error) {
+        const code =
+          error instanceof Error && "code" in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (code !== 2) {
+          throw error;
+        }
+        const stdout = error instanceof Error && "stdout" in error ? String(error.stdout) : "";
+        for (const line of stdout.split("\n")) {
+          const match = /^(.+):\d+: leftover conflict marker$/.exec(line);
+          if (match) {
+            found.add(match[1]);
+          }
+        }
+      }
+    }
+    return [...found].sort();
+  }
+
+  /** Raw parent SHAs of a commit object, unaffected by shallow grafts. */
+  async parents(commit: string): Promise<string[]> {
+    const raw = await this.git("cat-file", "commit", `${commit}^{commit}`);
+    const header = raw.split("\n\n", 1)[0] ?? "";
+    const list: string[] = [];
+    for (const line of header.split("\n")) {
+      const match = /^parent ([0-9a-f]+)$/i.exec(line);
+      if (match) {
+        list.push(match[1].toLowerCase());
+      }
+    }
+    return list;
+  }
+
+  /** Throw away uncommitted changes, any in-progress merge, and untracked files. */
   async discard(): Promise<void> {
+    if (await this.merging()) {
+      await this.git("merge", "--abort").catch(() => {});
+    }
     await this.git("reset", "--hard", "--quiet");
     await this.git("clean", "-fd", "--quiet");
   }
 
   /**
    * Commit everything with autoreview's trailer, returning the new commit, or undefined
-   * when nothing changed.
+   * when nothing changed. Refuses to commit while unmerged index entries remain so
+   * `git add -A` cannot silently pick a working-tree version.
    */
-  async commitAll(
-    message: string,
-    comment?: { id: number; body: string },
-  ): Promise<string | undefined> {
+  async commitAll(message: string, options: CommitOptions = {}): Promise<string | undefined> {
     if (!(await this.dirty())) {
       return undefined;
     }
+    const unresolved = await this.unmerged();
+    if (unresolved.length > 0) {
+      throw new Error(`cannot commit with unmerged paths: ${unresolved.join(", ")}`);
+    }
     await this.git("add", "-A");
     const trailers = ["--trailer", `${TRAILER.key}: ${TRAILER.value}`];
-    if (comment !== undefined) {
+    if (options.comment !== undefined) {
       trailers.push(
         "--trailer",
-        `${COMMENT_TRAILER}: ${comment.id} ${commentFingerprint(comment.body)}`,
+        `${COMMENT_TRAILER}: ${options.comment.id} ${commentFingerprint(options.comment.body)}`,
+      );
+    }
+    if (options.conflictMerge !== undefined) {
+      const [head, base] = options.conflictMerge;
+      trailers.push(
+        "--trailer",
+        `${CONFLICT_TRAILER}: ${head.toLowerCase()} ${base.toLowerCase()}`,
       );
     }
     await this.git("commit", "--quiet", "--no-verify", "-m", message, ...trailers);
@@ -360,6 +561,24 @@ export class Checkout {
     return match ? { id: Number(match[1]), fingerprint: match[2] } : undefined;
   }
 
+  /**
+   * The `[head, base]` parents recorded in a conflict-resolution merge commit's trailer,
+   * an empty array if a conflict trailer is present but malformed, or `undefined` when the
+   * commit carries no conflict trailer or isn't autoreview's.
+   */
+  async conflictMerge(commit: string): Promise<string[] | undefined> {
+    if (!(await this.isOwn(commit))) {
+      return undefined;
+    }
+    const format = `--format=%(trailers:key=${CONFLICT_TRAILER})`;
+    const raw = (await this.git("log", "-1", format, commit)).trim();
+    if (!raw) {
+      return undefined;
+    }
+    const match = CONFLICT_TRAILER_RE.exec(raw);
+    return match ? [match[1].toLowerCase(), match[2].toLowerCase()] : [];
+  }
+
   /** Whether a commit object is present in the local repository. */
   async hasCommit(commit: string): Promise<boolean> {
     return hasCommit(this.#dir, commit);
@@ -372,10 +591,17 @@ export class Checkout {
     return values.split("\n").some((value) => value.trim() === TRAILER.value);
   }
 
-  /** Push the checkout's head to a branch, never forcing. Returns false when the branch moved. */
-  async push(branch: string, commit = "HEAD"): Promise<boolean> {
+  /**
+   * Push `commit` (defaulting to `HEAD`) to a branch, never forcing. Confirms the remote branch
+   * still exists at `expected` (defaulting to the commit's first parent) and guards the update
+   * against intervening movement. Returns false when the branch moved or was deleted.
+   */
+  async push(
+    branch: string,
+    { commit = "HEAD", expected }: { commit?: string; expected?: string } = {},
+  ): Promise<boolean> {
     if (this.#dir !== this.#sourceDir) {
-      const sha = commit === "HEAD" ? await this.head() : commit;
+      const sha = await resolveCommit(this.#dir, commit);
       await execGit(
         this.#sourceDir,
         "fetch",
@@ -384,9 +610,9 @@ export class Checkout {
         resolve(this.#dir),
         sha,
       );
-      return pushFrom(this.#sourceDir, branch, sha);
+      return pushFrom(this.#sourceDir, branch, { commit: sha, expected });
     }
-    return pushFrom(this.#dir, branch, commit);
+    return pushFrom(this.#dir, branch, { commit, expected });
   }
 
   /** The diff between two commits, optionally only in some paths. */

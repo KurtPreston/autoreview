@@ -2,7 +2,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { Checkout, seedCheckout } from "./git.ts";
+import { Checkout, resolveCommit, seedCheckout } from "./git.ts";
 import { DevContainer } from "./devcontainer.ts";
 
 class ProjectCheckout extends Checkout {
@@ -13,11 +13,14 @@ class ProjectCheckout extends Checkout {
     this.#source = source;
   }
 
-  override async push(branch: string): Promise<boolean> {
+  override async push(
+    branch: string,
+    { commit = "HEAD", expected }: { commit?: string; expected?: string } = {},
+  ): Promise<boolean> {
     // Transfer objects, not credentials. Only the original checkout knows how to push.
-    const sha = await this.head();
+    const sha = await resolveCommit(this.dir, commit);
     await this.#source.git("fetch", "--quiet", "--no-write-fetch-head", this.dir, sha);
-    return this.#source.push(branch, sha);
+    return this.#source.push(branch, { commit: sha, expected });
   }
 }
 

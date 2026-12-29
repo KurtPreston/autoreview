@@ -13,8 +13,9 @@ export interface Trigger {
  * triggered the event when known, rather than the current pull request head, so rerunning
  * a person's synchronize workflow after an earlier fix moved the branch still resumes.
  * When the event's `before` commit is also known, requires the triggering commit to have
- * `before` as its sole parent so a rebase or amend that replays a fixer-authored tip still
- * runs a review.
+ * `before` as its sole parent — or, for a conflict-resolution merge carrying a matching
+ * `Autoreview-Conflict` trailer, as its first parent — so a rebase or amend that replays
+ * a fixer-authored tip still runs a review.
  */
 export async function ownPush(
   checkout: Checkout,
@@ -49,22 +50,18 @@ export async function ownPush(
   if (!before) {
     return true;
   }
-  const parents = await parentsOf(checkout, commit);
-  return parents.length === 1 && parents[0] === before;
-}
-
-/** Raw parent SHAs of a commit object, unaffected by shallow grafts. */
-async function parentsOf(checkout: Checkout, commit: string): Promise<string[]> {
-  const raw = await checkout.git("cat-file", "commit", `${commit}^{commit}`);
-  const header = raw.split("\n\n", 1)[0] ?? "";
-  const parents: string[] = [];
-  for (const line of header.split("\n")) {
-    const match = /^parent ([0-9a-f]+)$/i.exec(line);
-    if (match) {
-      parents.push(match[1].toLowerCase());
-    }
+  const parents = await checkout.parents(commit);
+  const conflict = await checkout.conflictMerge(commit);
+  if (conflict !== undefined) {
+    return (
+      parents.length === 2 &&
+      conflict.length === 2 &&
+      parents[0] === before &&
+      parents[0] === conflict[0] &&
+      parents[1] === conflict[1]
+    );
   }
-  return parents;
+  return parents.length === 1 && parents[0] === before;
 }
 
 /**

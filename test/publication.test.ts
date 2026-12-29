@@ -219,6 +219,73 @@ test("a stalled supersession on the previous head doesn't block cancellation on 
   assert.equal(store.statuses?.[next].description, "Stopped");
 });
 
+test("publishing a fix writes pending status on the pushed commit even while superseding the previous head stalls", async (t) => {
+  const { store, origin, work } = setup({});
+  const first = store.pr.headSha;
+  const reviewer = new MemoryForge(store, "reviewer-bot");
+  const fixer = new MemoryForge(store, "fixer-bot");
+
+  let releaseSupersession!: () => void;
+  const stalledSupersession = new Promise<void>((resolve) => {
+    releaseSupersession = resolve;
+  });
+  let markSupersededStarted!: () => void;
+  const supersededStarted = new Promise<void>((resolve) => {
+    markSupersededStarted = resolve;
+  });
+  let markNewPendingWritten!: () => void;
+  const newPendingWritten = new Promise<void>((resolve) => {
+    markNewPendingWritten = resolve;
+  });
+
+  const setStatus = reviewer.setStatus.bind(reviewer);
+  reviewer.setStatus = async (sha, status) => {
+    if (sha === first && status.description.startsWith("Superseded by ")) {
+      markSupersededStarted();
+      await stalledSupersession;
+    }
+    await setStatus(sha, status);
+    if (sha !== first && status.state === "pending") {
+      markNewPendingWritten();
+    }
+  };
+
+  const checkout = new Checkout(work);
+  t.after(() => checkout.close());
+  const runPromise = deliberate({
+    number: 7,
+    config: { ...DEFAULTS, checks: ["true"] },
+    checkout,
+    reviewer,
+    fixer,
+    agents: {
+      review: async () => ({ summary: "One problem.", findings: [finding] }),
+      fix: async () => guard(checkout.dir),
+      verify: async (_task, keys) => verdict("resolved")(keys),
+    },
+    usage: {},
+    push: true,
+    heavy: false,
+    force: false,
+    log: () => {},
+  });
+
+  // Both the supersession start and the new commit's pending write happen while supersession stalls.
+  await Promise.all([supersededStarted, newPendingWritten]);
+  const pushed = git(origin, "rev-parse", "ferns");
+  assert.notEqual(pushed, first);
+  assert.equal(store.statuses?.[first].state, "pending");
+  assert.equal(store.statuses?.[pushed].state, "pending");
+  assert.equal(store.statuses?.[pushed].description, "Round 1: pushed fix for thread 1 of 1");
+
+  releaseSupersession();
+  const outcome = await runPromise;
+  assert.deepEqual(outcome.commits, [pushed]);
+  assert.equal(store.statuses?.[first].state, "success");
+  assert.equal(store.statuses?.[first].description, `Superseded by ${pushed.slice(0, 7)}`);
+  assert.equal(store.statuses?.[pushed].state, "success");
+});
+
 test("replies, deferrals and empty fixes are immediate and need no pushes", async (t) => {
   const pushes = t.mock.method(Checkout.prototype, "push");
   const { store, run } = setup({
