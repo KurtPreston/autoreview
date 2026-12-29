@@ -114,17 +114,23 @@ test("autoreview's commits carry its trailer, and only its pushes skip a run", a
   // A fix commit made through the checkout, by the same identity
   writeFileSync(join(dir, "a.txt"), "two\n");
   const own = await checkout.commitAll("branch: Fix it", {
-    comment: { id: 42, body: "Fix overflow." },
+    comments: [
+      { id: 42, body: "Fix overflow." },
+      { id: 43, body: "Guard negatives." },
+    ],
   });
   assert.ok(own);
   assert.equal(await checkout.isOwn(own), true);
   assert.equal(await checkout.isOwn(person), false);
   assert.equal(await checkout.git("log", "-1", "--format=%s"), "branch: Fix it\n");
-  assert.deepEqual(await checkout.fixedComment(own), {
-    id: 42,
-    fingerprint: commentFingerprint("Fix overflow."),
-  });
-  assert.equal(await checkout.fixedComment(person), undefined);
+  assert.deepEqual(await checkout.fixedComments(own), [
+    {
+      id: 42,
+      fingerprint: commentFingerprint("Fix overflow."),
+    },
+    { id: 43, fingerprint: commentFingerprint("Guard negatives.") },
+  ]);
+  assert.deepEqual(await checkout.fixedComments(person), []);
 
   // An older or malformed ID-only trailer without a fingerprint does not qualify for recovery
   writeFileSync(join(dir, "a.txt"), "three\n");
@@ -140,7 +146,7 @@ test("autoreview's commits carry its trailer, and only its pushes skip a run", a
     "Autoreview-Comment: 42",
   );
   const legacy = await checkout.head();
-  assert.equal(await checkout.fixedComment(legacy), undefined);
+  assert.deepEqual(await checkout.fixedComments(legacy), []);
 
   // Only a push of autoreview's own commit is skipped, judged by the triggering commit when known
   assert.equal(await ownPush(checkout, own, { event: "synchronize" }), true);

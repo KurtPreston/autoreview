@@ -1179,10 +1179,10 @@ test("recovery falls back to fresh thread state when a comment arrives before po
   store.pr.headSha = head;
 
   // Simulate a new comment landing between the initial snapshot and the pre-post confirmation
-  const originalFixedComment = Checkout.prototype.fixedComment;
+  const originalFixedComment = Checkout.prototype.fixedComments;
   t.mock.method(
     Checkout.prototype,
-    "fixedComment",
+    "fixedComments",
     async function (this: Checkout, commit: string) {
       const id = await originalFixedComment.call(this, commit);
       await new MemoryForge(store, "person").reply(
@@ -1222,10 +1222,10 @@ test("recovery stops the run when the pull request head moved before posting", a
   store.pr.headSha = head;
 
   // Simulate another push advancing the PR head between run start and recovery confirmation
-  const originalFixedComment = Checkout.prototype.fixedComment;
+  const originalFixedComment = Checkout.prototype.fixedComments;
   t.mock.method(
     Checkout.prototype,
-    "fixedComment",
+    "fixedComments",
     async function (this: Checkout, commit: string) {
       const id = await originalFixedComment.call(this, commit);
       const other = git(work, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Theirs");

@@ -176,7 +176,7 @@ export async function publishFix(
     return { rejected: message };
   }
   const commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, {
-    comment: latest,
+    comments: latest ? [latest] : [],
     conflictMerge,
   });
   if (!commit) {
@@ -260,40 +260,39 @@ async function recoverMissingReply(
   pr: PullRequest,
   threads: Thread[],
 ): Promise<{ threads: Thread[]; stopped?: string }> {
-  const fixed = await run.checkout.fixedComment(pr.headSha);
-  if (fixed === undefined) {
-    return { threads };
-  }
-  const candidate = threads.find((thread) => matchesFixed(thread, fixed));
-  if (!candidate) {
-    return { threads };
-  }
+  const comments = await run.checkout.fixedComments(pr.headSha);
+  for (const fixed of comments) {
+    const candidate = threads.find((thread) => matchesFixed(thread, fixed));
+    if (!candidate) {
+      continue;
+    }
 
-  // Confirm the head and latest comment still match immediately before posting.
-  const checkoutHead = await run.checkout.head();
-  const currentHead = (await run.reviewer.pullRequest(run.number)).headSha;
-  if (checkoutHead !== pr.headSha || currentHead !== pr.headSha) {
-    return {
-      threads: [],
-      stopped: `${pr.headRef} moved during the run; review the new head`,
-    };
+    // Confirm the head and latest comment still match immediately before posting.
+    const checkoutHead = await run.checkout.head();
+    const currentHead = (await run.reviewer.pullRequest(run.number)).headSha;
+    if (checkoutHead !== pr.headSha || currentHead !== pr.headSha) {
+      return {
+        threads: [],
+        stopped: `${pr.headRef} moved during the run; review the new head`,
+      };
+    }
+    const fresh = (await collectDecisions(run, pr)).threads;
+    const current = fresh.find((thread) => thread.id === candidate.id);
+    if (current && status(current) === "fix" && matchesFixed(current, fixed)) {
+      await answerThread(run, {
+        thread: current,
+        commit: pr.headSha,
+        answer: {
+          action: "fix",
+          body: `An earlier run pushed ${pr.headSha.slice(0, 7)} for this thread but stopped before posting its explanation.`,
+        },
+      });
+      threads = fresh.filter((thread) => thread.id !== current.id && status(thread) === "fix");
+    } else {
+      threads = fresh.filter((thread) => status(thread) === "fix");
+    }
   }
-  const fresh = (await collectDecisions(run, pr)).threads;
-  const current = fresh.find((thread) => thread.id === candidate.id);
-  if (current && status(current) === "fix" && matchesFixed(current, fixed)) {
-    await answerThread(run, {
-      thread: current,
-      commit: pr.headSha,
-      answer: {
-        action: "fix",
-        body: `An earlier run pushed ${pr.headSha.slice(0, 7)} for this thread but stopped before posting its explanation.`,
-      },
-    });
-    return {
-      threads: fresh.filter((thread) => thread.id !== current.id && status(thread) === "fix"),
-    };
-  }
-  return { threads: fresh.filter((thread) => status(thread) === "fix") };
+  return { threads };
 }
 
 function matchesFixed(thread: Thread, fixed: FixedComment): boolean {
