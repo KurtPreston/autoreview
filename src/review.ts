@@ -17,11 +17,13 @@ const CONFLICT_DIFF_LIMIT = DIFF_LIMIT / 2;
 export interface ConflictDiff {
   /** The pull request head before the merge commit. */
   from: string;
-  /** Paths that conflicted when merging the base branch into `from`. */
+  /** The base branch commit merged into `from`. */
+  base: string;
+  /** Paths that conflicted when merging `base` into `from`. */
   paths: string[];
   /** Conflicted paths relative to `from` (catches dropped PR changes when taking base). */
   againstHead: string;
-  /** Conflicted paths relative to `pr.baseSha` (catches dropped base changes when taking PR). */
+  /** Conflicted paths relative to `base` (catches dropped base changes when taking PR). */
   againstBase: string;
 }
 
@@ -105,9 +107,10 @@ export async function newChanges(
   const conflict: ConflictDiff | undefined = resolution
     ? {
         from: resolution.from,
+        base: resolution.base,
         paths: resolution.paths,
         againstHead: await run.checkout.diff(resolution.from, pr.headSha, resolution.paths),
-        againstBase: await run.checkout.diff(pr.baseSha, pr.headSha, resolution.paths),
+        againstBase: await run.checkout.diff(resolution.base, pr.headSha, resolution.paths),
       }
     : undefined;
   const conflictFallback = conflict
@@ -457,17 +460,17 @@ function conflictSection(pr: PullRequest, conflict?: ConflictDiff): string {
     ? `\`\`\`diff\n${clip(
         conflict.againstBase,
         CONFLICT_DIFF_LIMIT,
-        `run git diff ${pr.baseSha}..HEAD for the rest`,
+        `run git diff ${conflict.base}..HEAD for the rest`,
       )}\n\`\`\``
     : "No differences (matches the base branch on these paths).";
   return [
     "## Conflict resolution",
-    `Autofix merged \`${pr.baseRef}\` (\`${pr.baseSha}\`) into the pull request's pre-merge head \`${conflict.from}\` to resolve merge conflicts in:`,
+    `Autofix merged \`${pr.baseRef}\` (\`${conflict.base}\`) into the pull request's pre-merge head \`${conflict.from}\` to resolve merge conflicts in:`,
     paths,
-    `Inspect the resolution against both parents (\`git diff ${conflict.from}..HEAD\` and \`git diff ${pr.baseSha}..HEAD\` on those paths) so neither the pull request's intended changes nor the base branch's changes were dropped or broken.`,
+    `Inspect the resolution against both parents (\`git diff ${conflict.from}..HEAD\` and \`git diff ${conflict.base}..HEAD\` on those paths) so neither the pull request's intended changes nor the base branch's changes were dropped or broken.`,
     `### Against pre-merge head (\`${conflict.from}..HEAD\`)`,
     againstHead,
-    `### Against base (\`${pr.baseSha}..HEAD\`)`,
+    `### Against base (\`${conflict.base}..HEAD\`)`,
     againstBase,
     "",
   ].join("\n\n");

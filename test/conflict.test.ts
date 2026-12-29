@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
+import { conflictResolution } from "../src/conflict.ts";
 import { Checkout } from "../src/git.ts";
 import { compose, readMarker } from "../src/markers.ts";
 import { followCheckout } from "../src/memory.ts";
@@ -826,6 +827,160 @@ test("reviews a conflict resolution on an already-reviewed PR when keeping the P
   assert.equal(store.threads.length, 1);
   assert.equal(store.threads[0].resolved, true);
   assert.equal(outcome.commits.length, 2);
+});
+
+test("recovers conflict-resolution review context on same-head resume after a work deadline leaves the PR diff empty", async () => {
+  const deadline = new AbortController();
+  const options: { workSignal: AbortSignal } = { workSignal: deadline.signal };
+  const env = setup(
+    {
+      fix: [
+        (dir) => {
+          git(dir, "checkout", "--theirs", TARGET);
+          git(dir, "add", TARGET);
+          return {
+            action: "fix",
+            body: "Merged main and took main's version of grow.",
+            commit: "Merge main taking base version",
+          };
+        },
+      ],
+      review: [
+        {
+          summary: "Conflict resolution dropped the PR's change.",
+          findings: [
+            {
+              path: TARGET,
+              line: 2,
+              severity: "major",
+              body: "Taking main's version removed the PR's multiplication change.",
+              forAuthor: true,
+            },
+          ],
+        },
+      ],
+    },
+    options,
+  );
+  const { store, work, calls, reviews, run } = env;
+  const startHead = store.pr.headSha;
+  const baseSha = createBaseConflict(work, store);
+  followCheckout(store, new Checkout(work));
+
+  // Interrupt review right after the conflict-resolution merge commit is pushed
+  const scriptedReview = env.agents.review;
+  let interrupted = false;
+  env.agents.review = async (task) => {
+    if (!interrupted) {
+      interrupted = true;
+      deadline.abort(new Error("work deadline"));
+      throw deadline.signal.reason;
+    }
+    return scriptedReview(task);
+  };
+
+  const first = await run();
+  assert.ok(first.paused);
+  assert.equal(first.commits.length, 1);
+  assert.equal(calls.review, 0);
+  assert.equal(await store.liveDiff?.(), "");
+  const merged = first.commits[0];
+  const checkpoint = store.comments
+    .map((comment) => readMarker(comment.body))
+    .findLast((marker) => marker?.kind === "checkpoint");
+  assert.equal(checkpoint?.head, merged);
+  assert.equal(checkpoint?.reviewedHead, undefined);
+
+  // Resume on the same merge head: PR diff is empty, yet review recovers both merge parents
+  store.pr.headSha = merged;
+  options.workSignal = new AbortController().signal;
+  const second = await run();
+  assert.equal(second.paused, undefined);
+  assert.equal(second.commits.length, 0);
+  assert.equal(calls.review, 1);
+  assert.match(reviews[0], /## Conflict resolution/);
+  assert.match(reviews[0], new RegExp(startHead));
+  assert.match(reviews[0], new RegExp(baseSha));
+  assert.match(reviews[0], new RegExp(`- \`${TARGET}\``));
+  assert.match(reviews[0], /- {2}return n \* 2;/);
+  assert.match(reviews[0], /\+ {2}return n \+ n;/);
+  assert.match(reviews[0], /matches the base branch/);
+
+  const reviewComment = store.comments.findLast(
+    (comment) => readMarker(comment.body)?.kind === "review",
+  );
+  assert.equal(readMarker(reviewComment?.body ?? "")?.head, merged);
+  assert.match(reviewComment?.body ?? "", /removed the PR's multiplication change/);
+
+  // A subsequent run on the already-reviewed merge head does not re-review it
+  const third = await run();
+  assert.equal(third.paused, undefined);
+  assert.equal(calls.review, 1);
+});
+
+test("conflictResolution ignores forged or replayed Autoreview-Conflict trailers", async () => {
+  const { store, work } = setup({});
+  const startHead = store.pr.headSha;
+  const baseSha = createBaseConflict(work, store);
+  const checkout = new Checkout(work);
+  try {
+    // Replayed trailer on a single-parent commit is rejected
+    writeFileSync(join(work, "extra.ts"), "export const extra = 1;\n");
+    git(work, "add", "extra.ts");
+    git(
+      work,
+      "commit",
+      "--quiet",
+      "-m",
+      `Replay trailer\n\nAutoreview: fixer\nAutoreview-Conflict: ${startHead} ${baseSha}`,
+    );
+    const replayed = git(work, "rev-parse", "HEAD");
+    assert.equal(await conflictResolution(checkout, replayed), undefined);
+
+    // Real two-parent merge with mismatched trailer parents is rejected
+    git(work, "checkout", "--quiet", "--detach", startHead);
+    try {
+      git(work, "merge", "--no-commit", "--no-ff", baseSha);
+    } catch {
+      // expected conflict
+    }
+    git(work, "checkout", "--theirs", TARGET);
+    git(work, "add", TARGET);
+    git(
+      work,
+      "commit",
+      "--quiet",
+      "-m",
+      `Mismatched trailer\n\nAutoreview: fixer\nAutoreview-Conflict: ${replayed} ${baseSha}`,
+    );
+    const mismatched = git(work, "rev-parse", "HEAD");
+    assert.equal(await conflictResolution(checkout, mismatched), undefined);
+
+    // Matching two-parent conflict merge recovers parents and conflicting path
+    git(work, "checkout", "--quiet", "--detach", startHead);
+    try {
+      git(work, "merge", "--no-commit", "--no-ff", baseSha);
+    } catch {
+      // expected conflict
+    }
+    git(work, "checkout", "--theirs", TARGET);
+    git(work, "add", TARGET);
+    git(
+      work,
+      "commit",
+      "--quiet",
+      "-m",
+      `Valid merge\n\nAutoreview: fixer\nAutoreview-Conflict: ${startHead} ${baseSha}`,
+    );
+    const valid = git(work, "rev-parse", "HEAD");
+    assert.deepEqual(await conflictResolution(checkout, valid), {
+      from: startHead,
+      base: baseSha,
+      paths: [TARGET],
+    });
+  } finally {
+    checkout.close();
+  }
 });
 
 test("rejects unchanged-tree conflict resolutions before publishing even when a configured check would fail", async () => {

@@ -28,7 +28,9 @@ const COMMIT_LOG_LIMIT = 4_000;
 export interface ConflictResolution {
   /** The pull request head before the conflict-resolution merge commit. */
   from: string;
-  /** Paths that conflicted when merging the base branch into `from`. */
+  /** The base branch commit merged into `from`. */
+  base: string;
+  /** Paths that conflicted when merging `base` into `from`. */
   paths: string[];
 }
 
@@ -211,8 +213,36 @@ export async function fixConflict(
   return {
     acted: true,
     commit: result.commit,
-    resolution: { from: pr.headSha, paths: conflicts },
+    resolution: { from: pr.headSha, base: pr.baseSha, paths: conflicts },
   };
+}
+
+/**
+ * Recover an unreviewed conflict-resolution merge's parents and conflicting paths from its
+ * validated `Autoreview-Conflict` trailer and Git history, so a resumed or follow-up run still
+ * reviews both sides of the resolution even when the pull request diff is empty.
+ */
+export async function conflictResolution(
+  checkout: Checkout,
+  commit: string,
+): Promise<ConflictResolution | undefined> {
+  const recorded = await checkout.conflictMerge(commit);
+  if (!recorded || recorded.length !== 2) {
+    return undefined;
+  }
+  const parents = await checkout.parents(commit);
+  if (parents.length !== 2 || parents[0] !== recorded[0] || parents[1] !== recorded[1]) {
+    return undefined;
+  }
+  const [from, base] = parents;
+  if (!(await checkout.hasCommit(from)) || !(await checkout.hasCommit(base))) {
+    return undefined;
+  }
+  const paths = await checkout.conflictingFiles(from, base);
+  if (paths.length === 0) {
+    return undefined;
+  }
+  return { from, base, paths };
 }
 
 interface MergeProblems {

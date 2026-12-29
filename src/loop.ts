@@ -7,7 +7,7 @@ import type { Forge, PullRequest, Thread } from "./forge.ts";
 import { changedFiles, type Checkout } from "./git.ts";
 import { instructionsFor, type Instruction } from "./instructions.ts";
 import { fixCi } from "./ci.ts";
-import { fixConflict } from "./conflict.ts";
+import { conflictResolution, fixConflict } from "./conflict.ts";
 import { fixRound } from "./fix.ts";
 import { folderContext, FolderConfigs } from "./folders.ts";
 import { postNotice } from "./notice.ts";
@@ -382,19 +382,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
   if (conflict.commit) {
     pr = { ...pr, headSha: conflict.commit };
-    const changed = [
-      ...new Set([
-        ...changedFiles(await run.reviewer.diff(number)),
-        ...(conflict.resolution?.paths ?? []),
-      ]),
-    ];
-    const found = await contextFor({ dir: checkout.dir, context: run.config.context, changed });
-    run.conventions = folderContext(
-      await run.folders.for(changed),
-      run.config.context,
-      found.map((path) => ({ path, folder: posix.dirname(path) })),
-    );
-    run.instructions = await instructionsFor({ dir: checkout.dir, changed });
+    await refreshGuidance(run, conflict.resolution?.paths);
   }
 
   // Recheck what the author's new commits settle, and review them
@@ -419,7 +407,15 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
         changes = { last: resume.reviewedHead, diff, recheck: false };
       }
     } else if (!resume?.reviewedHead) {
-      changes = await newChanges(run, pr, { previous, resolution: conflict.resolution });
+      let resolution = conflict.resolution;
+      const lastReviewed = previous?.kind === "checkpoint" ? previous.reviewedHead : previous?.head;
+      if (!resolution && !(previous?.baseRef === pr.baseRef && lastReviewed === pr.headSha)) {
+        resolution = await conflictResolution(checkout, pr.headSha);
+        if (resolution) {
+          await refreshGuidance(run, resolution.paths);
+        }
+      }
+      changes = await newChanges(run, pr, { previous, resolution });
     }
   }
   if (changes?.recheck) {
@@ -557,6 +553,24 @@ async function runRounds(
   run.round = undefined;
   run.nextRound = undefined;
   return { rounds, nextRound };
+}
+
+/** Reload folder context and instructions after the checkout moves or recovers conflict paths. */
+async function refreshGuidance(run: Run, extraPaths: string[] = []): Promise<void> {
+  const changed = [
+    ...new Set([...changedFiles(await run.reviewer.diff(run.number)), ...extraPaths]),
+  ];
+  const found = await contextFor({
+    dir: run.checkout.dir,
+    context: run.config.context,
+    changed,
+  });
+  run.conventions = folderContext(
+    await run.folders.for(changed),
+    run.config.context,
+    found.map((path) => ({ path, folder: posix.dirname(path) })),
+  );
+  run.instructions = await instructionsFor({ dir: run.checkout.dir, changed });
 }
 
 /** One line on how a run ended, for its commit status. */
