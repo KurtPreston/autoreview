@@ -64,6 +64,19 @@ export async function fixConflict(
   pr: PullRequest,
   outcome: Outcome,
 ): Promise<ConflictResult> {
+  // When resolution is off, check mergeability only if there is an outstanding conflict handoff
+  // to reconcile, so ordinary reviewer-only or fixConflicts: false runs avoid merge-tree.
+  if (!run.roles.fix || !run.config.fixConflicts) {
+    const outstanding = outstandingConflictDeferral(await run.reviewer.comments(run.number));
+    if (!outstanding) {
+      return { acted: false };
+    }
+    const conflicts = await currentConflicts(run, pr);
+    return conflicts?.length === 0
+      ? { acted: false }
+      : { acted: false, deferredCommentId: outstanding.id };
+  }
+
   // Check mergeability read-only; only a confirmed clean merge retires an outstanding handoff
   const conflicts = await currentConflicts(run, pr);
   if (conflicts?.length === 0) {
@@ -72,9 +85,9 @@ export async function fixConflict(
   const comments = await run.reviewer.comments(run.number);
   const outstanding = outstandingConflictDeferral(comments);
 
-  // When the merge can't be checked or resolution is off, carry any outstanding handoff into the
-  // summary without merging. Nothing is pushed, so the rest of the run can still go ahead.
-  if (conflicts === undefined || !run.roles.fix || !run.config.fixConflicts) {
+  // When the merge can't be checked, carry any outstanding handoff into the summary without
+  // merging. Nothing is pushed, so the rest of the run can still go ahead.
+  if (conflicts === undefined) {
     return { acted: false, deferredCommentId: outstanding?.id };
   }
 

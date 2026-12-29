@@ -93,7 +93,7 @@ export interface Setup {
   denied: string[][];
   /** The scripted agents, which a test may replace. */
   agents: Agents;
-  run: (dir?: string) => Promise<Outcome>;
+  run: (target?: string | Checkout) => Promise<Outcome>;
 }
 
 export function setup(
@@ -161,8 +161,8 @@ export function setup(
   };
 
   const config: Config = parseConfig({ checks: ["true"], ...options.config });
-  const run = (dir = work) => {
-    checkout = new Checkout(dir);
+  const run = (target: string | Checkout = work) => {
+    checkout = typeof target === "string" ? new Checkout(target) : target;
     if (options.dryRun) {
       followCheckout(store, checkout);
     }

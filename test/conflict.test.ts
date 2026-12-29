@@ -633,20 +633,39 @@ test("rejects and restores checkout before pushing if the merge commit has extra
   assert.match(conflictComment?.body ?? "", /expected parents/);
 });
 
-test("fixConflicts: false skips conflict resolution", async () => {
-  const { store, work, calls, run } = setup(
+test("fixConflicts: false and reviewer-only runs skip mergeability checks without an outstanding handoff", async () => {
+  class NoMergeTreeCheckout extends Checkout {
+    override async conflictingFiles(): Promise<string[] | undefined> {
+      throw new Error("git merge-tree --write-tree is not supported");
+    }
+  }
+
+  const disabled = setup(
     {
       fix: [() => ({ action: "fix", body: "Should not run.", commit: "Merge" })],
       review: [{ summary: "Clean.", findings: [] }],
     },
     { config: { fixConflicts: false } },
   );
-  createBaseConflict(work, store);
+  createBaseConflict(disabled.work, disabled.store);
 
-  const outcome = await run();
-  assert.equal(calls.fix, 0);
-  assert.equal(outcome.commits.length, 0);
-  assert.equal(outcome.deferred, 0);
+  const disabledOutcome = await disabled.run(new NoMergeTreeCheckout(disabled.work));
+  assert.equal(disabled.calls.fix, 0);
+  assert.equal(disabled.calls.review, 1);
+  assert.equal(disabledOutcome.commits.length, 0);
+  assert.equal(disabledOutcome.deferred, 0);
+
+  const reviewOnly = setup({
+    review: [{ summary: "Clean.", findings: [] }],
+  });
+  reviewOnly.store.pr.labels = reviewOnly.store.pr.labels.filter((name) => name !== "autofix");
+  createBaseConflict(reviewOnly.work, reviewOnly.store);
+
+  const reviewOnlyOutcome = await reviewOnly.run(new NoMergeTreeCheckout(reviewOnly.work));
+  assert.equal(reviewOnly.calls.fix, 0);
+  assert.equal(reviewOnly.calls.review, 1);
+  assert.equal(reviewOnlyOutcome.commits.length, 0);
+  assert.equal(reviewOnlyOutcome.deferred, 0);
 });
 
 test("a reviewer-only rerun keeps a deferred conflict handoff while the conflict remains", async () => {
