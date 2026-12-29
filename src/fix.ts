@@ -282,9 +282,9 @@ export async function admitFix(run: Run): Promise<boolean> {
  */
 export async function checked(
   run: Run,
-  { answer, deny }: { answer: Answer; deny: string[] },
+  { answer, deny, paths = [] }: { answer: Answer; deny: string[]; paths?: string[] },
 ): Promise<Answer> {
-  let failure = await failingCheck(run);
+  let failure = await failingCheck(run, paths);
   if (!failure) {
     return answer;
   }
@@ -302,7 +302,7 @@ export async function checked(
     deny,
   );
   if (retry.action === "fix") {
-    failure = await failingCheck(run);
+    failure = await failingCheck(run, paths);
     if (!failure) {
       return retry;
     }
@@ -367,13 +367,14 @@ export function runnable(run: Run, sets: CheckSet[]): Check[] {
  * fix moved is checked where it went; one whose new place can't be found fails, as does any
  * fix while a folder is gone without its file landing whole elsewhere.
  */
-export async function failingCheck(run: Run): Promise<string | undefined> {
+export async function failingCheck(run: Run, extra: string[] = []): Promise<string | undefined> {
   const changed = await run.checkout.changed();
   if (changed.length === 0) {
     return undefined;
   }
-  const own = await checkSets(run, changed);
-  const stranded = (await run.folders.stranded(changed)).filter(
+  const paths = extra.length > 0 ? [...new Set([...changed, ...extra])] : changed;
+  const own = await checkSets(run, paths);
+  const stranded = (await run.folders.stranded(paths)).filter(
     ({ folder }) => !own.some((set) => set.folder === folder),
   );
   const sets = [...own, ...stranded];

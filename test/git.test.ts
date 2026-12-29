@@ -486,4 +486,20 @@ test("checkout detects merge conflicts, checks markers, aborts on discard, and c
   assert.equal(await checkout.merging(), false);
   assert.equal(await checkout.isOwn(merged), true);
   assert.deepEqual(await checkout.parents(merged), [head, conflictBase]);
+
+  // Staging the original HEAD version of every conflict leaves an unchanged tree, which commitAll rejects
+  await checkout.git("checkout", "--quiet", "main");
+  writeFileSync(join(dir, "shared.txt"), "main2\nline2\n");
+  await checkout.git("add", "shared.txt");
+  await checkout.git("commit", "--quiet", "-m", "Second conflict on main");
+  const secondConflictBase = await checkout.head();
+  await checkout.git("checkout", "--quiet", "--detach", merged);
+  await checkout.startMerge(secondConflictBase);
+  await checkout.git("checkout", "--ours", "shared.txt");
+  await checkout.git("add", "shared.txt");
+  assert.equal(await checkout.dirty(), false);
+  assert.equal(await checkout.commitAll("feature: Merge main without changes"), undefined);
+  assert.equal(await checkout.head(), merged);
+  await checkout.discard();
+  assert.equal(await checkout.merging(), false);
 });

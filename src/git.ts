@@ -470,14 +470,14 @@ export class Checkout {
 
   /**
    * Commit everything with autoreview's trailer, returning the new commit, or undefined
-   * when nothing changed and no merge is in progress. Refuses to commit while unmerged
-   * index entries remain so `git add -A` cannot silently pick a working-tree version.
+   * when nothing changed. Refuses to commit while unmerged index entries remain so
+   * `git add -A` cannot silently pick a working-tree version.
    */
   async commitAll(
     message: string,
     comment?: { id: number; body: string },
   ): Promise<string | undefined> {
-    if (!(await this.dirty()) && !(await this.merging())) {
+    if (!(await this.dirty())) {
       return undefined;
     }
     const unresolved = await this.unmerged();

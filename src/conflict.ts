@@ -130,7 +130,7 @@ export async function fixConflict(
   let answer: Answer;
   try {
     answer = await run.agents.fix(task, deny);
-    answer = await verifyAndCheckMerge(run, pr, { answer, deny });
+    answer = await verifyAndCheckMerge(run, pr, { answer, deny, conflicts });
   } catch (error) {
     if (!(error instanceof AgentTimeoutError)) {
       await restoreCheckout(run.checkout, pr.headSha);
@@ -176,7 +176,7 @@ export async function fixConflict(
     await postConflictComment(run, pr.headSha, {
       answer: {
         action: "defer",
-        body: "The merge produced no commit, so these conflicts need the author.",
+        body: "The merge left the tree unchanged and produced no commit, so these conflicts need the author.",
       },
     });
     return { acted: true, deferred: true };
@@ -202,7 +202,7 @@ interface MergeProblems {
 async function verifyAndCheckMerge(
   run: Run,
   pr: PullRequest,
-  { answer, deny }: { answer: Answer; deny: string[] },
+  { answer, deny, conflicts }: { answer: Answer; deny: string[]; conflicts: string[] },
 ): Promise<Answer> {
   if (answer.action !== "fix") {
     await restoreCheckout(run.checkout, pr.headSha);
@@ -238,7 +238,7 @@ async function verifyAndCheckMerge(
 
   // Run configured checks (which may retry once in the same session), then stage and validate
   // the final index against HEAD before publication
-  answer = await checked(run, { answer, deny });
+  answer = await checked(run, { answer, deny, paths: conflicts });
   if (answer.action !== "fix") {
     return answer;
   }

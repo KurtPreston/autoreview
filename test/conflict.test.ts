@@ -77,18 +77,18 @@ test("resolves a merge conflict in a two-parent merge commit and reviews the res
           // Confirm Git left real conflict markers in the working tree
           const text = readFileSync(join(dir, TARGET), "utf8");
           assert.match(text, /^<{7} /m);
-          writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+          writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return (n + n) * 2;\n}\n");
           git(dir, "add", TARGET);
           return {
             action: "fix",
-            body: "Merged main and kept the multiplication implementation.",
+            body: "Merged main and combined both implementations.",
             commit: "Merge main and resolve grow conflict",
           };
         },
       ],
       review: [{ summary: "Conflict resolution looks clean.", findings: [] }],
     },
-    { config: { checks: ["grep -q 'return n \\* 2' a.ts"] } },
+    { config: { checks: ["grep -q 'return (n + n) \\* 2' a.ts"] } },
   );
   const startHead = store.pr.headSha;
   const baseSha = createBaseConflict(work, store);
@@ -135,7 +135,7 @@ test("retries once when conflict markers remain, then commits cleanly", async ()
       (dir, task) => {
         assert.match(task, /Merge resolution is incomplete/);
         assert.match(task, /conflict markers/i);
-        writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+        writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return (n + n) * 2;\n}\n");
         git(dir, "add", TARGET);
         return {
           action: "fix",
@@ -586,7 +586,7 @@ test("rejects and restores checkout before pushing if the merge commit has extra
   const { store, work, origin, run } = setup({
     fix: [
       (dir) => {
-        writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+        writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return (n + n) * 2;\n}\n");
         git(dir, "add", TARGET);
         const mergeHeadPath = join(dir, git(dir, "rev-parse", "--git-path", "MERGE_HEAD"));
         const current = readFileSync(mergeHeadPath, "utf8").trim();
@@ -642,7 +642,10 @@ test("a judgement call during conflict resolution labels author-review", async (
   const { store, work, run } = setup({
     fix: [
       (dir) => {
-        writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+        writeFileSync(
+          join(dir, TARGET),
+          "export function grow(n) {\n  return n * 2; // kept PR formula\n}\n",
+        );
         git(dir, "add", TARGET);
         return {
           action: "fix",
@@ -791,7 +794,16 @@ test("reviews a conflict resolution on an already-reviewed PR when keeping the P
     }),
     createdAt: "",
   });
-  const baseSha = createBaseConflict(work, store);
+  // Main changes both a non-conflicting file (so the merge tree is non-empty) and TARGET
+  git(work, "checkout", "--quiet", "main");
+  writeFileSync(join(work, "README.md"), "hi from main\n");
+  writeFileSync(join(work, TARGET), "export function grow(n) {\n  return n + n;\n}\n");
+  git(work, "add", "README.md", TARGET);
+  git(work, "commit", "--quiet", "-m", "Main updates README and grow");
+  const baseSha = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "main");
+  git(work, "checkout", "--quiet", "--detach", startHead);
+  store.pr.baseSha = baseSha;
   followCheckout(store, new Checkout(work));
 
   const outcome = await run();
@@ -805,4 +817,45 @@ test("reviews a conflict resolution on an already-reviewed PR when keeping the P
   assert.equal(store.threads.length, 1);
   assert.equal(store.threads[0].resolved, true);
   assert.equal(outcome.commits.length, 2);
+});
+
+test("rejects unchanged-tree conflict resolutions before publishing even when a configured check would fail", async () => {
+  const { store, work, origin, calls, run } = setup(
+    {
+      fix: [
+        (dir) => {
+          git(dir, "checkout", "--ours", TARGET);
+          git(dir, "add", TARGET);
+          return {
+            action: "fix",
+            body: "Staged the original PR version of grow.",
+            commit: "Merge main without changing tree",
+          };
+        },
+      ],
+      review: [{ summary: "Should not run.", findings: [] }],
+    },
+    { config: { checks: ["grep -q 'return n \\+ n' a.ts"] } },
+  );
+  const startHead = store.pr.headSha;
+  createBaseConflict(work, store);
+
+  const outcome = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 0);
+  assert.equal(outcome.commits.length, 0);
+  assert.equal(outcome.deferred, 1);
+
+  const checkout = new Checkout(work);
+  assert.equal(await checkout.head(), startHead);
+  assert.equal(await checkout.merging(), false);
+  assert.equal(await checkout.dirty(), false);
+  assert.equal(git(origin, "rev-parse", "refs/heads/ferns"), startHead);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "failure");
+  const conflictComment = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.equal(readMarker(conflictComment?.body ?? "")?.deferred, true);
+  assert.match(conflictComment?.body ?? "", /left the tree unchanged/);
 });
