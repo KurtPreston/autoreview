@@ -320,21 +320,157 @@ export class Checkout {
     return (await this.git("status", "--porcelain")).trim() !== "";
   }
 
-  /** Throw away uncommitted changes and untracked files. Only for checkouts autoreview owns. */
+  /** Whether a merge is currently in progress in this checkout. */
+  async merging(): Promise<boolean> {
+    try {
+      await this.git("rev-parse", "-q", "--verify", "MERGE_HEAD");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether `ancestor` is already an ancestor of `descendant`. */
+  async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
+    try {
+      await this.git("merge-base", "--is-ancestor", ancestor, descendant);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The common merge base of two commits, or undefined for unrelated histories. */
+  async mergeBase(a: string, b: string): Promise<string | undefined> {
+    try {
+      return (await this.git("merge-base", a, b)).trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Paths that conflict if `base` is merged into `head`, computed in memory without touching
+   * the working tree. Returns an empty list when the merge is clean or histories are unrelated.
+   */
+  async conflictingFiles(head: string, base: string): Promise<string[]> {
+    if (!(await this.mergeBase(head, base))) {
+      return [];
+    }
+    try {
+      await exec("git", [
+        "-C",
+        this.#dir,
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        head,
+        base,
+      ]);
+      return [];
+    } catch (error) {
+      const code =
+        error instanceof Error && "code" in error ? (error as { code?: unknown }).code : undefined;
+      if (code !== 1) {
+        throw error;
+      }
+      const stdout = error instanceof Error && "stdout" in error ? String(error.stdout) : "";
+      // Format with -z: `<tree-oid>\0<path1>\0<path2>\0...\0`
+      const fields = stdout.split("\0").slice(1).filter(Boolean);
+      return [...new Set(fields)].sort();
+    }
+  }
+
+  /**
+   * Start merging `base` into the current HEAD without committing. Returns true when a merge
+   * is in progress (with or without conflicts).
+   */
+  async startMerge(base: string): Promise<void> {
+    try {
+      await exec("git", ["-C", this.#dir, "merge", "--no-commit", "--no-ff", "--quiet", base], {
+        maxBuffer: 64 * 1024 * 1024,
+      });
+    } catch (error) {
+      const code =
+        error instanceof Error && "code" in error ? (error as { code?: unknown }).code : undefined;
+      if (code !== 1 || !(await this.merging())) {
+        throw error;
+      }
+    }
+  }
+
+  /** Paths still marked unmerged in the index during a merge. */
+  async unmerged(): Promise<string[]> {
+    const raw = await this.git("diff", "--name-only", "--diff-filter=U", "-z");
+    return [...new Set(raw.split("\0").filter(Boolean))].sort();
+  }
+
+  /**
+   * Tracked or unmerged files that still contain Git conflict markers. Uses `git diff --check`
+   * across the working tree and also scans any unmerged files directly.
+   */
+  async conflictMarkerFiles(): Promise<string[]> {
+    const found = new Set<string>();
+    try {
+      await exec("git", ["-C", this.#dir, "diff", "--check"], {
+        maxBuffer: 64 * 1024 * 1024,
+      });
+    } catch (error) {
+      const stdout = error instanceof Error && "stdout" in error ? String(error.stdout) : "";
+      for (const line of stdout.split("\n")) {
+        const match = /^(.+?):\d+: leftover conflict marker/.exec(line);
+        if (match) {
+          found.add(match[1]);
+        }
+      }
+    }
+    for (const path of await this.unmerged()) {
+      try {
+        const text = await readFile(join(this.#dir, path), "utf8");
+        if (/^(?:<{7} |={7}$|>{7} )/m.test(text)) {
+          found.add(path);
+        }
+      } catch {
+        // Deleted in the working tree as part of resolving a modify/delete conflict
+      }
+    }
+    return [...found].sort();
+  }
+
+  /** Raw parent SHAs of a commit object. */
+  async parents(commit: string): Promise<string[]> {
+    const raw = await this.git("cat-file", "commit", `${commit}^{commit}`);
+    const header = raw.split("\n\n", 1)[0] ?? "";
+    const list: string[] = [];
+    for (const line of header.split("\n")) {
+      const match = /^parent ([0-9a-f]+)$/i.exec(line);
+      if (match) {
+        list.push(match[1].toLowerCase());
+      }
+    }
+    return list;
+  }
+
+  /** Throw away uncommitted changes, any in-progress merge, and untracked files. */
   async discard(): Promise<void> {
+    if (await this.merging()) {
+      await this.git("merge", "--abort").catch(() => {});
+    }
     await this.git("reset", "--hard", "--quiet");
     await this.git("clean", "-fd", "--quiet");
   }
 
   /**
    * Commit everything with autoreview's trailer, returning the new commit, or undefined
-   * when nothing changed.
+   * when nothing changed and no merge is in progress.
    */
   async commitAll(
     message: string,
     comment?: { id: number; body: string },
   ): Promise<string | undefined> {
-    if (!(await this.dirty())) {
+    if (!(await this.dirty()) && !(await this.merging())) {
       return undefined;
     }
     await this.git("add", "-A");

@@ -293,10 +293,10 @@ async function prepare(options: {
   devcontainer: boolean;
 }): Promise<{ checkout: Checkout; cleanup: () => Promise<void>; container?: DevContainer }> {
   const { source, detachInPlace, sha, baseSha } = options;
+  if (baseSha && baseSha !== sha && !(await source.hasCommit(baseSha))) {
+    await source.git("fetch", "--quiet", "origin", baseSha);
+  }
   if (options.devcontainer) {
-    if (baseSha !== sha && !(await source.hasCommit(baseSha))) {
-      await source.git("fetch", "--quiet", "origin", baseSha);
-    }
     return projectWorkspace(source, sha, baseSha);
   } else if (detachInPlace) {
     await source.git("checkout", "--quiet", "--detach", sha);

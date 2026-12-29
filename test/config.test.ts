@@ -102,3 +102,9 @@ test("fixChecks defaults to true and can be disabled", () => {
   assert.equal(parseConfig({ fixChecks: false }).fixChecks, false);
   assert.throws(() => parseConfig({ fixChecks: "yes" }), ConfigError);
 });
+
+test("fixConflicts defaults to true and can be disabled", () => {
+  assert.equal(DEFAULTS.fixConflicts, true);
+  assert.equal(parseConfig({ fixConflicts: false }).fixConflicts, false);
+  assert.throws(() => parseConfig({ fixConflicts: "yes" }), ConfigError);
+});

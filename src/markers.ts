@@ -10,7 +10,7 @@ export type Role = "reviewer" | "fixer";
 export interface Handoff {
   version: 1;
   pr: number;
-  items: { kind: "thread" | "ci"; commentId: number }[];
+  items: { kind: "thread" | "ci" | "conflict"; commentId: number }[];
 }
 
 export interface Marker {
@@ -25,6 +25,7 @@ export interface Marker {
     | "notes"
     | "notice"
     | "ci-fix"
+    | "conflict-fix"
     | "checkpoint";
   /** A finding's severity, an answer's action, or a verdict. */
   value?: string;
