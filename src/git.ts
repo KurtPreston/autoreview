@@ -17,7 +17,7 @@ const CONFLICT_TRAILER_RE = /^Autoreview-Conflict:\s*([0-9a-f]{40,64})\s+([0-9a-
 
 /** Options for committing changes through a checkout. */
 export interface CommitOptions {
-  comment?: { id: number; body: string };
+  comments?: { id: number; body: string }[];
   /** Expected `[head, base]` parents for a conflict-resolution merge commit. */
   conflictMerge?: readonly [string, string];
 }
@@ -533,10 +533,10 @@ export class Checkout {
     }
     await this.git("add", "-A");
     const trailers = ["--trailer", `${TRAILER.key}: ${TRAILER.value}`];
-    if (options.comment !== undefined) {
+    for (const comment of options.comments ?? []) {
       trailers.push(
         "--trailer",
-        `${COMMENT_TRAILER}: ${options.comment.id} ${commentFingerprint(options.comment.body)}`,
+        `${COMMENT_TRAILER}: ${comment.id} ${commentFingerprint(comment.body)}`,
       );
     }
     if (options.conflictMerge !== undefined) {
@@ -550,15 +550,17 @@ export class Checkout {
     return this.head();
   }
 
-  /** The review comment this fix answered, even if the run stopped before replying. */
-  async fixedComment(commit: string): Promise<FixedComment | undefined> {
+  /** The review comments this fix answered, even if posting stopped midway. */
+  async fixedComments(commit: string): Promise<FixedComment[]> {
     if (!(await this.isOwn(commit))) {
-      return undefined;
+      return [];
     }
     const format = `--format=%(trailers:key=${COMMENT_TRAILER},valueonly)`;
     const value = (await this.git("log", "-1", format, commit)).trim();
-    const match = /^(\d+)\s+([0-9a-f]{64})$/.exec(value);
-    return match ? { id: Number(match[1]), fingerprint: match[2] } : undefined;
+    return Array.from(value.matchAll(/^(\d+) +([0-9a-f]{64})$/gm), ([, id, fingerprint]) => ({
+      id: Number(id),
+      fingerprint,
+    }));
   }
 
   /**

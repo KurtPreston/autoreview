@@ -369,6 +369,7 @@ test("timeout recovery stops the guest fixer and leaves the next call usable", a
     script,
     JSON.stringify([
       { sleepMs: 60_000, write: { partial: "unfinished" } },
+      { stdout: JSON.stringify({ action: "defer", body: "Needs input." }) },
       { stdout: JSON.stringify(answer) },
     ]),
   );
@@ -498,7 +499,7 @@ test("a work deadline cleans up a nested root-owned directory and checkpoints ea
     summary: "Two problems.",
     findings: [finding, { ...finding, line: 1, body: "Check the signature." }],
   };
-  const firstFix = { action: "fix", body: "Guarded.", commit: "Guard" };
+  const firstFix = { key: "T1", action: "fix", body: "Guarded.", commit: "Guard" };
   const script = join(container.tasks.host, "steps.json");
   const steps = [
     { stdout: JSON.stringify(review) },

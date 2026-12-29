@@ -20,7 +20,9 @@ design rules when changing the code.
   `src/forges.ts` (which picks one), `src/add/` and the templates.
 - **Agents answer, the loop acts.** An agent returns a JSON verdict checked against
   `src/schemas.ts`. Only the loop posts, pushes or resolves. Ask fixers for targeted tests;
-  the loop runs the full applicable checks so each fix needn't run them twice. Apply the
+  the loop runs the full applicable checks so each fix needn't run them twice. Show the fixer
+  all eligible threads together so it can fix a shared cause once. Publish one
+  coherent change at a time so a timeout can't erase earlier progress. Apply the
   [round thresholds](README.md#how-it-works) only to new findings so low-impact observations
   don't prolong review or silently close existing discussions. Keep the [review prompt](prompts/review.md)
   focused on the goal as well as the diff so reviewers can challenge the approach. Look for
