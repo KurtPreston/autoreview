@@ -186,6 +186,7 @@ export async function fixConflict(
     answer,
     outcome,
     conflictMerge: expectedParents,
+    onPush: (commit) => run.progress.working("Pushed merge conflict resolution", commit),
     validate: async (commit) => {
       const parents = await run.checkout.parents(commit);
       if (
@@ -215,9 +216,6 @@ export async function fixConflict(
     return { acted: true, deferred: true };
   }
 
-  if (run.push) {
-    await run.progress.working("Pushed merge conflict resolution", result.commit);
-  }
   await postConflictComment(run, result.commit, result);
   return {
     acted: true,

@@ -127,14 +127,17 @@ export async function fixRound(
     }
 
     // Only cite a commit after its push succeeds. Dry runs keep both sides local.
-    const result = await publishFix(run, pr, { answer, outcome, latest });
+    const result = await publishFix(run, pr, {
+      answer,
+      outcome,
+      latest,
+      onPush: (commit) => run.progress.round(round, `pushed fix for ${position}`, commit),
+    });
     if ("stopped" in result) {
       return result.stopped;
     } else if ("rejected" in result) {
       await notice(run, current, result.rejected);
       continue;
-    } else if (run.push && result.commit) {
-      await run.progress.round(round, `pushed fix for ${position}`, result.commit);
     }
     await answerThread(run, { thread: current, ...result });
   }
@@ -151,12 +154,14 @@ export async function publishFix(
     latest,
     conflictMerge,
     validate,
+    onPush,
   }: {
     answer: Answer;
     outcome: Outcome;
     latest?: Comment;
     conflictMerge?: readonly [string, string];
     validate?: (commit: string) => Promise<string | undefined>;
+    onPush: (commit: string) => Promise<void>;
   },
 ): Promise<{ answer: Answer; commit?: string } | { rejected: string } | { stopped: string }> {
   if (answer.action !== "fix") {
@@ -211,7 +216,7 @@ export async function publishFix(
     }
     // Follow the pushed commit before any cancellable checkout call, so a cancellation that lands
     // now still marks it stopped
-    await run.progress.moved(commit);
+    await onPush(commit);
   }
   outcome.commits.push(commit);
   if (
