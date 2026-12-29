@@ -310,7 +310,7 @@ test("replies, deferrals and empty fixes are immediate and need no pushes", asyn
   assert.equal(pushes.mock.callCount(), 0);
 });
 
-test("a timeout defers only that thread and keeps partial edits out of the next push", async () => {
+test("a second timeout defers only the designated thread and keeps partial edits out of the next push", async () => {
   const { store, origin, run } = setup({
     review: [{ ...review, findings: [...review.findings, { ...finding, line: 3 }] }],
     fix: [
@@ -318,6 +318,12 @@ test("a timeout defers only that thread and keeps partial edits out of the next 
       (dir) => {
         writeFileSync(join(dir, "a.ts"), "partial");
         writeFileSync(join(dir, "unfinished"), "partial");
+        throw new AgentTimeoutError("fixer: timed out after 1800s");
+      },
+      (dir, task) => {
+        assert.match(task, /Answer only T2/);
+        assert.match(task, /### T3/);
+        assert.equal(git(dir, "status", "--porcelain"), "");
         throw new AgentTimeoutError("fixer: timed out after 1800s");
       },
       (dir) => {
@@ -472,6 +478,9 @@ test("host timeout recovery stops a detached child before the next thread commit
         },
       },
       {
+        stdout: JSON.stringify({ action: "defer", body: "Needs input." }),
+      },
+      {
         sleepMs: 600,
         write: { "README.md": "Growth is capped at 100.\n" },
         stdout: JSON.stringify({
@@ -576,6 +585,9 @@ test("without OS containment, timeout recovery isolates the checkout so an escap
         },
       },
       {
+        stdout: JSON.stringify({ action: "defer", body: "Needs input." }),
+      },
+      {
         sleepMs: 800,
         write: { "README.md": "Growth is capped at 100.\n" },
         stdout: JSON.stringify({
@@ -620,7 +632,7 @@ test("without OS containment, timeout recovery isolates the checkout so an escap
     .map((line) => JSON.parse(line) as { cwd: string; workspace?: string; task: string });
   assert.deepEqual(
     calls.map((entry) => entry.workspace),
-    [work, work, isolatedDir, isolatedDir],
+    [work, work, isolatedDir, isolatedDir, isolatedDir],
   );
   assert.doesNotMatch(calls[1].task, /fresh standalone checkout/);
   assert.match(calls[2].task, /fresh standalone checkout without gitignored workflow setup/);
@@ -680,6 +692,10 @@ test("after uncontained checkout isolation, subsequent fixers are told about the
           throw new AgentTimeoutError("fixer: timed out after 1800s");
         }
         if (fixCalls === 2) {
+          assert.match(task, /Answer only T1/);
+          return { action: "defer", body: "Needs input." };
+        }
+        if (fixCalls === 3) {
           assert.match(task, /fresh standalone checkout without gitignored workflow setup/);
           // Isolation dropped the gitignored tool from the new checkout without touching `work`.
           assert.equal(existsSync(join(checkout.dir, "node_modules", ".bin", "check-tool")), false);
@@ -705,7 +721,7 @@ test("after uncontained checkout isolation, subsequent fixers are told about the
     log: () => {},
   });
 
-  assert.equal(fixCalls, 3);
+  assert.equal(fixCalls, 4);
   assert.equal(checkout.isolated, true);
   assert.equal(outcome.deferred, 1);
   assert.equal(outcome.resolved, 1);

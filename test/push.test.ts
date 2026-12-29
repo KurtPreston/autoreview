@@ -40,6 +40,7 @@ for (const isolated of [false, true]) {
           }
           return fix("n * 3")(dir);
         },
+        ...(isolated ? [() => ({ action: "defer" as const, body: "Needs input." })] : []),
         (dir) => {
           assert.equal(dir !== work, isolated);
           hook = rejectPushes(origin);

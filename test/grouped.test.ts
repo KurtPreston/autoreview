@@ -1,6 +1,7 @@
 /** Exercise grouped turns against a real origin, including interrupted publication. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { AgentTimeoutError } from "../src/agent.ts";
 import { MemoryForge } from "../src/memory.ts";
 import { validateTurn } from "../src/schemas.ts";
 import { finding, fix, git, reply, setup, verdict } from "./harness.ts";
@@ -13,6 +14,54 @@ const review = {
     { ...finding, line: 3, body: "Clamp the result." },
   ],
 };
+
+test("a grouped timeout retries one key then restores free choice", async () => {
+  const { run, agents, calls } = setup({
+    review: [review],
+    fix: [
+      () => {
+        throw new AgentTimeoutError("timeout");
+      },
+      fix("n * 3"),
+      reply,
+      reply,
+    ],
+    verify: [verdict("resolved")],
+  });
+  const original = agents.fix;
+  agents.fix = async (task, deny, scope) => {
+    if (calls.fix === 1) {
+      assert.deepEqual(scope?.keys, ["T1"]);
+      assert.match(task, /Clamp the result/);
+    } else if (calls.fix === 2) {
+      assert.deepEqual(scope?.keys, ["T2", "T3"]);
+    }
+    return original(task, deny, scope);
+  };
+  const result = await run();
+  assert.equal(result.resolved, 3);
+  assert.equal(result.commits.length, 1);
+});
+
+test("the admission cutoff pauses instead of starting a timeout retry", async () => {
+  const cutoff = new AbortController();
+  const { run, calls } = setup(
+    {
+      review: [review],
+      fix: [
+        () => {
+          cutoff.abort();
+          throw new AgentTimeoutError("timeout");
+        },
+      ],
+    },
+    { fixCutoff: cutoff.signal },
+  );
+  const result = await run();
+  assert.ok(result.paused);
+  assert.equal(calls.fix, 1);
+  assert.equal(result.deferred, 0);
+});
 
 function grouped(dir: string) {
   return validateTurn(

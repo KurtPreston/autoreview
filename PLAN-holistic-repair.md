@@ -60,7 +60,10 @@ timeout defer just that thread. Test earlier pushes survive and work continues.
 
 The CLI fixtures for multiple open threads returned unkeyed answers. Updated them
 to identify their intended threads rather than allowing ambiguous replies.
+The host isolation fixture missed a delayed write in the concurrent suite;
+it passed in isolation. The Docker deadline fixture also needed a keyed first fix.
 
 ## Found bugs
 
-None yet.
+Needs discussion: on this host the Docker deadline test permits deleting the
+probe. Reproduced on unmodified main; left its Linux permission assertion intact.

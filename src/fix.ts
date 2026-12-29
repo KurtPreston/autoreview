@@ -52,21 +52,28 @@ export async function fixRound(
 
   const total = pending.size;
   let deny: string[] | undefined;
+  let retryKey: string | undefined;
   while (pending.size) {
     const position = `thread ${total - pending.size + 1} of ${total}`;
     await run.progress.round(round, `fixing ${position}`);
     deny ??= await heavyDeny(run);
-    const task = await fixPrompt(run, pr, pending);
+    const context = await fixPrompt(run, pr, pending);
+    const task = retryKey
+      ? `${context}\n\nThe previous turn timed out. Answer only ${retryKey} this turn. All other threads are context only.`
+      : context;
     if (!(await admitFix(run))) {
       outcome.paused = `Round ${round}: ${position} still needs an answer.`;
       break;
     }
-    const keys = [...pending.keys()];
+    const keys = retryKey ? [retryKey] : [...pending.keys()];
+    retryKey = undefined;
+    let attempted = keys;
     let answer: FixTurn;
     try {
       answer = await run.agents.fix(task, deny, { keys });
       if (answer.action === "fix") {
-        answer = await checked(run, { answer, deny, keys });
+        attempted = [answer.key ?? keys[0], ...(answer.related ?? []).map((item) => item.key)];
+        answer = await checked(run, { answer, deny, keys: attempted });
       } else {
         await run.checkout.discard();
       }
@@ -81,17 +88,20 @@ export async function fixRound(
         expectedHead: outcome.commits.at(-1) ?? pr.headSha,
         pr,
       });
-      const thread = pending.get(keys[0])!;
-      pending.delete(keys[0]);
       await refresh(run, pr, pending);
+      if (attempted.length > 1) {
+        retryKey = attempted.find((key) => pending.has(key));
+        continue;
+      }
+      const thread = pending.get(attempted[0]);
       const minutes = run.config.agentTimeoutMinutes;
-      const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
-      if (current && status(current) === "fix" && sameLatest(current, thread.comments.at(-1))) {
+      if (thread) {
         await notice(
           run,
-          current,
+          thread,
           `The fixer timed out after ${minutes} ${minutes === 1 ? "minute" : "minutes"}. I discarded its unfinished changes and left this thread for you. Reply here to ask the fixer to try again.`,
         );
+        pending.delete(attempted[0]);
       }
       continue;
     }
@@ -416,21 +426,17 @@ export async function checked(
 
   // Retry in the same session with the failure in hand
   run.log("a fix failed the checks; retrying");
-  const selected = keys && [
-    answer.key ?? keys[0],
-    ...(answer.related ?? []).map((item) => item.key),
-  ];
   const retry = await run.agents.fix(
     [
       "## Your fix failed the checks",
       "Your changes are still in place. Fix what the checks report, or answer `defer`. Run only the smallest relevant test or reproduction; Autoreview will rerun the checks. Answer with only the JSON object.",
-      ...(selected ? [`Return answers for the same threads: ${selected.join(", ")}.`] : []),
+      ...(keys ? [`Return answers for the same threads: ${keys.join(", ")}.`] : []),
       "```",
       failure,
       "```",
     ].join("\n\n"),
     deny,
-    selected ? { keys: selected, requireAll: true } : undefined,
+    keys ? { keys, requireAll: true } : undefined,
   );
   if (retry.action === "fix") {
     failure = await failingCheck(run, paths);
@@ -445,11 +451,11 @@ export async function checked(
     return retry;
   }
   const body = `I couldn't make a fix that passes the checks, so I've left the code as it was.\n\n\`\`\`\n${failure}\n\`\`\``;
-  if (!selected) {
+  if (!keys) {
     return { action: "defer", body };
   }
   const failed = [
-    answer.key ?? selected[0],
+    keys[0],
     ...(answer.related ?? []).filter((item) => item.action === "fix").map((item) => item.key),
   ];
   return {
