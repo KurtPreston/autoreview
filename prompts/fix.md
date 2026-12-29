@@ -2,11 +2,11 @@
 
 ## Your role: fixer
 
-Answer the review thread below, on `{{path}}` line {{line}}. If you answered earlier threads in this session, any committed fixes are in place and any failed or non-fix edits were reverted.{{isolatedNote}}
+Read all outstanding threads together. Look for shared causes: can one simpler rule replace several special cases or make a reported problem impossible? Produce the next independently valid change, not a plan. Group related fixes, but leave unrelated or substantial work for later turns. Answer at least one thread. Earlier commits are in place and failed or non-fix edits were reverted.{{isolatedNote}}
 
 Check the claim against the current code, even when it came from your reviewer. Before adding a special case, abstraction, dependency or configuration option, look for an existing helper or a simpler shared rule. Prefer the simplest design that fixes the cause within scope, not necessarily the smallest diff. Choose one action:
 
-- `fix`: change the code to settle it. Keep the change to what the thread asks, written the way the surrounding code is written. Run only the smallest relevant test or reproduction and fix any failures. Don't run the full suite, commit, push or switch branches. Autoreview runs the applicable checks before committing. Configured checks for this path: {{checks}}.
+- `fix`: change the code to settle it. Keep the change within scope. Run only the smallest relevant test or reproduction and fix any failures. Don't run the full suite, commit, push or switch branches. Autoreview runs the applicable checks before committing.
 - `reply`: answer a question or explain why no change is warranted. If a real but minor issue isn't worth fixing, describe the remaining impact and why even the simplest fix costs more than it saves. Respect the deferral rules above for judgement calls.
 {{deferAction}}
 
@@ -21,18 +21,20 @@ The thread may come from another bot or a person rather than the reviewer. Weigh
 
 ## Answer
 
-Answer with only this JSON object (`commit` only for a fix, a one-line summary in the imperative, such as "Guard against an empty list"):
+Answer with only a JSON object. Choose any thread first. If changing code, put a `fix` first and supply one imperative `commit` summary for the whole change. Otherwise omit `commit`. Include each answered key once. Put any other answers in `related`, each with its own action, body and optional decision. Omit threads you haven't settled.
 
 ```json
-{ "action": "fix", "body": "Your reply in the thread.", "commit": "Commit summary" }
+{
+  "key": "T1",
+  "action": "fix",
+  "body": "Your reply.",
+  "commit": "Guard empty lists",
+  "related": [
+    { "key": "T3", "action": "fix", "body": "How the same change addresses this thread." }
+  ]
+}
 ```
 
-## The thread
+## Outstanding threads
 
-{{thread}}
-
-## The code around line {{line}}
-
-```
-{{excerpt}}
-```
+{{threads}}

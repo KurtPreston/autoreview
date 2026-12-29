@@ -5,6 +5,7 @@ import type { Agents, Deliberation } from "./loop.ts";
 import {
   SchemaError,
   validateAnswer,
+  validateTurn,
   validateReview,
   validateVerification,
   type Verification,
@@ -46,7 +47,7 @@ export function copilotAgents({
         },
         usage,
       ),
-    fix: async (task, deny) => {
+    fix: async (task, deny, scope) => {
       try {
         return await runAgent(
           {
@@ -55,7 +56,7 @@ export function copilotAgents({
             role: config.fixer,
             task,
             sessionId: fixerSession,
-            validate: validateAnswer,
+            validate: scope ? (value) => validateTurn(value, scope) : validateAnswer,
             permissions: fixerPermissions(deny),
           },
           usage,

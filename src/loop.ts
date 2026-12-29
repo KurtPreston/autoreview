@@ -13,7 +13,7 @@ import { folderContext, FolderConfigs } from "./folders.ts";
 import { postNotice } from "./notice.ts";
 import { Progress } from "./progress.ts";
 import { newChanges, recheck, reviewHistory, reviewNew, type NewChanges } from "./review.ts";
-import type { Answer, Review, Verification } from "./schemas.ts";
+import type { FixTurn, Review, TurnScope, Verification } from "./schemas.ts";
 import { status, type Status } from "./status.ts";
 import { checkpoint, summarise } from "./summary.ts";
 import { notice } from "./threads.ts";
@@ -27,7 +27,7 @@ export { describe } from "./threads.ts";
 export interface Agents {
   review(task: string): Promise<Review>;
   /** May edit files in the checkout, but not run the `deny` commands. */
-  fix(task: string, deny?: string[]): Promise<Answer>;
+  fix(task: string, deny?: string[], scope?: TurnScope): Promise<FixTurn>;
   /** Must give a verdict for every key. */
   verify(task: string, keys: string[]): Promise<Verification>;
 }
@@ -308,7 +308,7 @@ function onDemandAgents(agents: Agents, prepare?: () => Promise<void>): Agents {
   };
   return {
     review: (task) => afterSetup(() => agents.review(task)),
-    fix: (task, deny) => afterSetup(() => agents.fix(task, deny)),
+    fix: (task, deny, scope) => afterSetup(() => agents.fix(task, deny, scope)),
     verify: (task, keys) => afterSetup(() => agents.verify(task, keys)),
   };
 }

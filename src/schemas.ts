@@ -41,6 +41,47 @@ export interface Answer {
   decision?: Decision;
 }
 
+/** A turn can answer related threads with the same change. */
+export interface FixTurn extends Answer {
+  key?: string;
+  related?: (Answer & { key: string })[];
+}
+
+export interface TurnScope {
+  keys: string[];
+  requireAll?: boolean;
+}
+
+export function validateTurn(value: unknown, { keys, requireAll }: TurnScope): FixTurn {
+  const raw = object(value, "$");
+  const primary = validateAnswer(raw);
+  const remaining = new Set(keys);
+  function takeKey(value: unknown, path: string): string {
+    const key = string(value, path);
+    if (!remaining.delete(key)) {
+      throw new SchemaError(
+        `${path} must identify an outstanding thread exactly once: ${keys.join(", ")}`,
+      );
+    }
+    return key;
+  }
+  const key = takeKey(raw.key ?? (keys.length === 1 ? keys[0] : undefined), "$.key");
+  const related = list(raw.related ?? [], "$.related", (entry, path) => {
+    const item = object(entry, path);
+    if (item.action === "fix" && primary.action !== "fix") {
+      throw new SchemaError("Put a fix first when the turn changes code");
+    }
+    return {
+      key: takeKey(item.key, `${path}.key`),
+      ...validateAnswer({ ...item, commit: primary.commit }),
+    };
+  });
+  if (requireAll && remaining.size) {
+    throw new SchemaError(`Missing answers for ${[...remaining].join(", ")}`);
+  }
+  return { ...primary, key, related };
+}
+
 export const VERDICTS = ["resolved", "follow-up", "defer"] as const;
 export type Verdict = (typeof VERDICTS)[number];
 

@@ -9,11 +9,11 @@ import { commentFingerprint, type FixedComment, PushRejected } from "./git.ts";
 import type { Outcome, Run } from "./loop.ts";
 import { compose, type Marker } from "./markers.ts";
 import { common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
-import type { Answer } from "./schemas.ts";
+import type { Answer, FixTurn } from "./schemas.ts";
 import { latestPerson, status } from "./status.ts";
 import { decisionText, describe, exchanges, notice, ruled, sameLatest } from "./threads.ts";
 
-/** Publish each answer before starting the next thread. */
+/** Keep thread keys stable as the fixer chooses subsets in any order. */
 export async function fixRound(
   run: Run,
   pr: PullRequest,
@@ -37,51 +37,36 @@ export async function fixRound(
       return latest === undefined || !nextRound.has(latest.id);
     });
   }
-  let deny: string[] | undefined;
-  for (const [index, candidate] of threads.entries()) {
-    const thread =
-      index === 0
-        ? candidate
-        : (await collectDecisions(run, pr)).threads.find((t) => t.id === candidate.id);
-    if (!thread || status(thread) !== "fix") {
-      continue;
-    }
-    const latest = thread.comments.at(-1);
-
-    // A thread that keeps going back and forth goes to the author, unless the reviewer ruled
+  const pending = new Map<string, Thread>();
+  for (const thread of threads) {
     if (exchanges(thread) >= run.config.maxExchanges && !ruled(thread)) {
       await notice(
         run,
         thread,
         "The agents still disagree after several exchanges, so this is yours to decide.",
       );
-      continue;
+    } else {
+      pending.set(`T${pending.size + 1}`, thread);
     }
+  }
 
-    // Ask for an answer, holding any fix to the checks for the thread's folders
-    const position = `thread ${index + 1} of ${threads.length}`;
+  const total = pending.size;
+  let deny: string[] | undefined;
+  while (pending.size) {
+    const position = `thread ${total - pending.size + 1} of ${total}`;
     await run.progress.round(round, `fixing ${position}`);
     deny ??= await heavyDeny(run);
-    const sets = await checkSets(run, [thread.path]);
-    const task = render("fix", {
-      ...modeText(run.config),
-      common: common(pr, run.config, guidanceFor(run, "fixer")),
-      isolatedNote: isolatedCheckoutNote(run.checkout.isolated),
-      path: thread.path,
-      line: thread.line,
-      checks: checksList(runnable(run, sets)),
-      thread: describe(thread),
-      excerpt: await run.checkout.excerpt(thread.path, thread.line),
-    });
+    const task = await fixPrompt(run, pr, pending);
     if (!(await admitFix(run))) {
       outcome.paused = `Round ${round}: ${position} still needs an answer.`;
       break;
     }
-    let answer: Answer;
+    const keys = [...pending.keys()];
+    let answer: FixTurn;
     try {
-      answer = await run.agents.fix(task, deny);
+      answer = await run.agents.fix(task, deny, { keys });
       if (answer.action === "fix") {
-        answer = await checked(run, { answer, deny });
+        answer = await checked(run, { answer, deny, keys });
       } else {
         await run.checkout.discard();
       }
@@ -90,26 +75,18 @@ export async function fixRound(
         throw error;
       }
 
-      // A timeout on the initial call or a retry must not leak edits into the next commit.
-      run.log(`${position}: ${error.message}; discarding changes`);
-      const contained = (await run.checkout.execution.recoverAfterTimeout?.()) !== false;
-      await run.checkout.discard();
-      const expectedHead = outcome.commits.at(-1) ?? pr.headSha;
-      if ((await run.checkout.head()) !== expectedHead) {
-        throw new Error(`checkout HEAD moved after ${position} timed out`, { cause: error });
-      }
-      if (!contained) {
-        run.log(`${position}: host containment unavailable; isolating checkout before continuing`);
-        await run.checkout.isolate(expectedHead, [pr.headSha, pr.baseSha, run.configSha], {
-          signal: run.signal,
-        });
-      }
-      if (await run.checkout.dirty()) {
-        throw new Error(`checkout still dirty after ${position} timed out`, { cause: error });
-      }
+      await cleanTimeout(run, {
+        position,
+        error,
+        expectedHead: outcome.commits.at(-1) ?? pr.headSha,
+        pr,
+      });
+      const thread = pending.get(keys[0])!;
+      pending.delete(keys[0]);
+      await refresh(run, pr, pending);
       const minutes = run.config.agentTimeoutMinutes;
       const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
-      if (current && status(current) === "fix" && sameLatest(current, latest)) {
+      if (current && status(current) === "fix" && sameLatest(current, thread.comments.at(-1))) {
         await notice(
           run,
           current,
@@ -119,27 +96,133 @@ export async function fixRound(
       continue;
     }
 
-    // Reconcile before publishing in case the author settled or updated this thread mid-fix
-    const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
-    if (!current || status(current) !== "fix" || !sameLatest(current, latest)) {
+    // Never publish part of a shared edit if one of its inputs has changed.
+    const answers = [{ ...answer, key: answer.key ?? keys[0] }, ...(answer.related ?? [])];
+    await refresh(run, pr, pending);
+    if (answers.some((item) => !pending.has(item.key))) {
       await run.checkout.discard();
       continue;
     }
-
-    // Only cite a commit after its push succeeds. Dry runs keep both sides local.
-    const result = await publishFix(run, pr, {
-      answer,
-      outcome,
-      latest,
-      onPush: (commit) => run.progress.round(round, `pushed fix for ${position}`, commit),
-    });
-    if ("stopped" in result) {
-      return result.stopped;
-    } else if ("rejected" in result) {
-      await notice(run, current, result.rejected);
-      continue;
+    const selected = answers.map((item) => ({ answer: item, thread: pending.get(item.key)! }));
+    const stopped = await publishTurn(run, pr, { selected, outcome, round, position });
+    if (stopped) {
+      return stopped;
     }
-    await answerThread(run, { thread: current, ...result });
+    for (const item of answers) {
+      pending.delete(item.key);
+    }
+    if (pending.size) {
+      await refresh(run, pr, pending);
+    }
+  }
+  return undefined;
+}
+
+async function refresh(run: Run, pr: PullRequest, pending: Map<string, Thread>) {
+  const fresh = (await collectDecisions(run, pr)).threads;
+  for (const [key, thread] of pending) {
+    const current = fresh.find((t) => t.id === thread.id);
+    if (!current || status(current) !== "fix" || !sameLatest(current, thread.comments.at(-1))) {
+      pending.delete(key);
+    }
+  }
+}
+
+async function fixPrompt(run: Run, pr: PullRequest, pending: Map<string, Thread>) {
+  const sections = [];
+  for (const [key, thread] of pending) {
+    const sets = await checkSets(run, [thread.path]);
+    const excerpt = await run.checkout.excerpt(thread.path, thread.line);
+    sections.push(
+      [
+        `### ${key} on \`${thread.path}\` line ${thread.line}`,
+        `Configured checks for this path: ${checksList(runnable(run, sets))}.`,
+        describe(thread),
+        "```\n" + excerpt + "\n```",
+      ].join("\n\n"),
+    );
+  }
+  return render("fix", {
+    ...modeText(run.config),
+    common: common(pr, run.config, guidanceFor(run, "fixer")),
+    isolatedNote: isolatedCheckoutNote(run.checkout.isolated),
+    threads: sections.join("\n\n"),
+  });
+}
+
+async function cleanTimeout(
+  run: Run,
+  {
+    position,
+    error,
+    expectedHead,
+    pr,
+  }: {
+    position: string;
+    error: AgentTimeoutError;
+    expectedHead: string;
+    pr: PullRequest;
+  },
+) {
+  run.log(`${position}: ${error.message}; discarding changes`);
+  const contained = (await run.checkout.execution.recoverAfterTimeout?.()) !== false;
+  await run.checkout.discard();
+  if ((await run.checkout.head()) !== expectedHead) {
+    throw new Error(`checkout HEAD moved after ${position} timed out`, { cause: error });
+  }
+  if (!contained) {
+    run.log(`${position}: host containment unavailable; isolating checkout before continuing`);
+    await run.checkout.isolate(expectedHead, [pr.headSha, pr.baseSha, run.configSha], {
+      signal: run.signal,
+    });
+  }
+  if (await run.checkout.dirty()) {
+    throw new Error(`checkout still dirty after ${position} timed out`, { cause: error });
+  }
+}
+
+async function publishTurn(
+  run: Run,
+  pr: PullRequest,
+  {
+    selected,
+    outcome,
+    round,
+    position,
+  }: {
+    selected: { answer: Answer; thread: Thread }[];
+    outcome: Outcome;
+    round: number;
+    position: string;
+  },
+) {
+  const result = await publishFix(run, pr, {
+    answer: selected[0].answer,
+    outcome,
+    comments: selected.flatMap(({ answer, thread }) =>
+      answer.action === "fix" ? thread.comments.slice(-1) : [],
+    ),
+    onPush: (commit) => run.progress.round(round, `pushed fix for ${position}`, commit),
+  });
+  if ("stopped" in result) {
+    return result.stopped;
+  }
+  for (const [index, { thread, answer }] of selected.entries()) {
+    if (index > 0) {
+      const current = (await collectDecisions(run, pr)).threads.find((t) => t.id === thread.id);
+      if (!current || status(current) !== "fix" || !sameLatest(current, thread.comments.at(-1))) {
+        continue;
+      }
+    }
+    if ("rejected" in result) {
+      await notice(run, thread, result.rejected);
+    } else {
+      const reply =
+        !result.commit && answer.action === "fix"
+          ? { ...answer, action: "reply" as const }
+          : answer;
+      await answerThread(run, { thread, answer: reply, commit: result.commit });
+    }
   }
   return undefined;
 }
@@ -151,14 +234,14 @@ export async function publishFix(
   {
     answer,
     outcome,
-    latest,
+    comments,
     conflictMerge,
     validate,
     onPush,
   }: {
     answer: Answer;
     outcome: Outcome;
-    latest?: Comment;
+    comments?: Comment[];
     conflictMerge?: readonly [string, string];
     validate?: (commit: string) => Promise<string | undefined>;
     onPush: (commit: string) => Promise<void>;
@@ -176,7 +259,7 @@ export async function publishFix(
     return { rejected: message };
   }
   const commit = await run.checkout.commitAll(`${pr.headRef}: ${answer.commit}`, {
-    comments: latest ? [latest] : [],
+    comments,
     conflictMerge,
   });
   if (!commit) {
@@ -319,8 +402,13 @@ export async function admitFix(run: Run): Promise<boolean> {
  */
 export async function checked(
   run: Run,
-  { answer, deny, paths = [] }: { answer: Answer; deny: string[]; paths?: string[] },
-): Promise<Answer> {
+  {
+    answer,
+    deny,
+    paths = [],
+    keys,
+  }: { answer: FixTurn; deny: string[]; paths?: string[]; keys?: string[] },
+): Promise<FixTurn> {
   let failure = await failingCheck(run, paths);
   if (!failure) {
     return answer;
@@ -328,15 +416,21 @@ export async function checked(
 
   // Retry in the same session with the failure in hand
   run.log("a fix failed the checks; retrying");
+  const selected = keys && [
+    answer.key ?? keys[0],
+    ...(answer.related ?? []).map((item) => item.key),
+  ];
   const retry = await run.agents.fix(
     [
       "## Your fix failed the checks",
       "Your changes are still in place. Fix what the checks report, or answer `defer`. Run only the smallest relevant test or reproduction; Autoreview will rerun the checks. Answer with only the JSON object.",
+      ...(selected ? [`Return answers for the same threads: ${selected.join(", ")}.`] : []),
       "```",
       failure,
       "```",
     ].join("\n\n"),
     deny,
+    selected ? { keys: selected, requireAll: true } : undefined,
   );
   if (retry.action === "fix") {
     failure = await failingCheck(run, paths);
@@ -350,9 +444,19 @@ export async function checked(
   if (retry.action !== "fix") {
     return retry;
   }
+  const body = `I couldn't make a fix that passes the checks, so I've left the code as it was.\n\n\`\`\`\n${failure}\n\`\`\``;
+  if (!selected) {
+    return { action: "defer", body };
+  }
+  const failed = [
+    answer.key ?? selected[0],
+    ...(answer.related ?? []).filter((item) => item.action === "fix").map((item) => item.key),
+  ];
   return {
+    key: failed[0],
     action: "defer",
-    body: `I couldn't make a fix that passes the checks, so I've left the code as it was.\n\n\`\`\`\n${failure}\n\`\`\``,
+    body,
+    related: failed.slice(1).map((key) => ({ key, action: "defer", body })),
   };
 }
 

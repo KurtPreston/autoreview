@@ -9,8 +9,28 @@ import {
   SchemaError,
   validateAnswer,
   validateReview,
+  validateTurn,
   validateVerification,
 } from "../src/schemas.ts";
+
+test("a fixer chooses a nonempty subset once and a check retry covers that subset", () => {
+  const keys = ["T1", "T2", "T3"];
+  const primary = { key: "T3", action: "fix", body: "Shared guard.", commit: "Guard input" };
+  const related = [{ key: "T1", action: "fix", body: "Same guard." }];
+  assert.equal(validateTurn({ ...primary, related }, { keys }).related?.[0].commit, primary.commit);
+  for (const invalid of [
+    {},
+    { ...primary, key: "T4" },
+    { ...primary, related: [primary] },
+    { ...primary, action: "reply", related },
+  ]) {
+    assert.throws(() => validateTurn(invalid, { keys }), SchemaError);
+  }
+  assert.throws(
+    () => validateTurn({ ...primary, related }, { keys, requireAll: true }),
+    /Missing answers for T2/,
+  );
+});
 
 test("JSON is found whole, fenced, or wrapped in prose", () => {
   assert.deepEqual(extractJson('{"a":1}'), { a: 1 });

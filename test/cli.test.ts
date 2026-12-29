@@ -171,7 +171,11 @@ function start(
 
 const fixed = {
   write: { "a.ts": FILE.replace("n * 2", "Math.min(n * 2, 100)") },
-  stdout: JSON.stringify({ action: "fix", body: "Capped it.", commit: "Cap growth" }),
+  stdout: JSON.stringify({ key: "T1", action: "fix", body: "Capped it.", commit: "Cap growth" }),
+};
+const documented = {
+  stdout: JSON.stringify({ key: "T2", action: "fix", body: "Documented.", commit: "Document cap" }),
+  write: { "README.md": "Growth is capped at 100.\n" },
 };
 
 /** Wait for a condition, failing with what was awaited and the run's log. */
@@ -213,7 +217,7 @@ test("two incremental pushes dispatch configured CI just once, after the final h
   );
   const head = branch(origin);
   const run = start(url, work, {
-    steps: [fixed, { ...fixed, write: { "README.md": "Growth is capped at 100.\n" } }],
+    steps: [fixed, documented],
   });
   assert.equal(await within(run.exited, 20_000, "the run"), 0, run.log());
   assert.equal(git(origin, "rev-parse", "ferns~2"), head);
@@ -293,7 +297,7 @@ test("a CLI run exits nonzero without dispatching when the branch moves between 
     },
   );
   const run = start(url, work, {
-    steps: [fixed, { ...fixed, write: { "README.md": "Growth is capped at 100.\n" } }],
+    steps: [fixed, documented],
   });
   assert.equal(await within(run.exited, 20_000, "the run"), 1, run.log());
   assert.ok(pushed && theirs && pushed !== theirs, run.log());
@@ -749,7 +753,15 @@ test("four fixes out of five leave a red final head but a successful CLI run", a
   const run = start(url, work, {
     steps: [
       { stdout: JSON.stringify({ summary: "Invalid limits.", findings }) },
-      ...repaired.map((line) => ({ ...fixed, write: { "a.ts": source(line) } })),
+      ...repaired.map((line) => ({
+        stdout: JSON.stringify({
+          key: `T${line}`,
+          action: "fix",
+          body: "Capped it.",
+          commit: "Cap growth",
+        }),
+        write: { "a.ts": source(line) },
+      })),
       { stdout: JSON.stringify({ action: "defer", body: "What is the last limit?" }) },
       { stdout: JSON.stringify(verdict("resolved")(repaired.map((n) => `a.ts:+${n}`))) },
     ],

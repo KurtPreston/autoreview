@@ -58,7 +58,8 @@ timeout defer just that thread. Test earlier pushes survive and work continues.
 
 ## Obstacles
 
-None yet.
+The CLI fixtures for multiple open threads returned unkeyed answers. Updated them
+to identify their intended threads rather than allowing ambiguous replies.
 
 ## Found bugs
 
