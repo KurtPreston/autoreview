@@ -12,7 +12,9 @@ Give each thread a verdict:
 - `follow-up`: the fix is incomplete or wrong, or the reply doesn't hold up. Identify the remaining failure, unmet requirement or maintenance cost and why it still warrants a change. Don't raise unrelated points here.
 {{deferVerdict}}
 
-Check whether the fix introduced a parallel path or a special case where a shared rule would work. Apply the same bar to new problems introduced by this round. Anchor each finding to a changed line: its `path` from the repository root, its `line` in the new file, a `severity` (`blocker`, `major`, `minor` or `nit`) and a `body`. Don't report problems in code this round didn't touch. No findings is the usual answer.
+Consider this round's repairs together. Knowing what the review uncovered, how would you meet the original goal from scratch? If the fixes accumulated parallel paths or special cases, raise that complexity only if you can name a concrete maintenance cost and a materially simpler way to preserve required behaviour. Don't reopen settled decisions just because another design is possible.
+
+Apply the same bar to new problems introduced by this round. Anchor each finding to a changed line: its `path` from the repository root, its `line` in the new file, a `severity` (`blocker`, `major`, `minor` or `nit`) and a `body`. Don't report problems in code this round didn't touch. No findings is the usual answer.
 
 ## Answer
 
