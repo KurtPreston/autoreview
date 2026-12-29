@@ -235,7 +235,7 @@ export async function conflictResolution(
     return undefined;
   }
   const paths = await checkout.conflictingFiles(from, base);
-  if (paths.length === 0) {
+  if (!paths || paths.length === 0) {
     return undefined;
   }
   return { from, base, paths };
@@ -439,7 +439,7 @@ async function commitLog(
   }
 }
 
-/** Paths conflicting between head and base, or undefined when the base can't be checked. */
+/** Paths conflicting between head and base, or undefined when the merge can't be checked. */
 async function currentConflicts(run: Run, pr: PullRequest): Promise<string[] | undefined> {
   if (!pr.baseSha || !(await run.checkout.hasCommit(pr.baseSha))) {
     return undefined;

@@ -1,6 +1,7 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
@@ -664,6 +665,44 @@ test("a reviewer-only rerun keeps a deferred conflict handoff while the conflict
   // Without autofix, the reviewer runs alone on the still-conflicted head
   store.pr.labels = store.pr.labels.filter((name) => name !== "autofix");
   const second = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(calls.review, 1);
+  assert.equal(second.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  assert.equal(store.statuses?.[startHead].state, "failure");
+  assert.deepEqual(readMarker(store.comments.at(-1)?.body ?? "")?.handoff, {
+    version: 1,
+    pr: store.pr.number,
+    items: [{ kind: "conflict", commentId: conflictComment.id }],
+  });
+});
+
+test("a reviewer-only rerun keeps a deferred conflict handoff when both tips are present without a merge base", async () => {
+  const { store, work, origin, calls, run } = setup({
+    fix: [() => ({ action: "defer", body: "Main and this PR disagree on grow's formula." })],
+    review: [{ summary: "Reviewed.", findings: [] }],
+  });
+  const startHead = store.pr.headSha;
+  const baseSha = createBaseConflict(work, store);
+  await run();
+  const conflictComment = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.ok(conflictComment);
+
+  // Shallow checkout with both tips fetched at depth 1, omitting their common ancestor
+  const shallowDir = mkdtempSync(join(tmpdir(), "autoreview-conflict-shallow-"));
+  git(shallowDir, "init", "--quiet");
+  git(shallowDir, "fetch", "--quiet", "--depth", "1", `file://${origin}`, startHead, baseSha);
+  git(shallowDir, "checkout", "--quiet", "--detach", startHead);
+  const shallow = new Checkout(shallowDir);
+  assert.equal(await shallow.hasCommit(startHead), true);
+  assert.equal(await shallow.hasCommit(baseSha), true);
+  assert.equal(await shallow.mergeBase(startHead, baseSha), undefined);
+
+  // Without autofix, the reviewer runs alone in the shallow checkout and preserves the handoff
+  store.pr.labels = store.pr.labels.filter((name) => name !== "autofix");
+  const second = await run(shallowDir);
   assert.equal(calls.fix, 1);
   assert.equal(calls.review, 1);
   assert.equal(second.deferred, 1);

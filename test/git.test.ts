@@ -543,6 +543,16 @@ test("checkout detects merge conflicts, checks markers, aborts on discard, and c
   assert.deepEqual(await checkout.conflictingFiles(head, cleanBase), []);
   assert.deepEqual(await checkout.conflictingFiles(head, conflictBase), ["shared.txt"]);
 
+  // A shallow checkout with both tips but no common ancestor reports an unavailable merge base
+  const shallowDir = mkdtempSync(join(tmpdir(), "autoreview-merge-shallow-"));
+  execFileSync("git", ["init", "--quiet", shallowDir]);
+  const shallow = new Checkout(shallowDir);
+  await shallow.git("fetch", "--quiet", "--depth", "1", `file://${dir}`, head, conflictBase);
+  assert.equal(await shallow.hasCommit(head), true);
+  assert.equal(await shallow.hasCommit(conflictBase), true);
+  assert.equal(await shallow.mergeBase(head, conflictBase), undefined);
+  assert.equal(await shallow.conflictingFiles(head, conflictBase), undefined);
+
   // Starting a conflicting merge exposes unmerged paths and conflict markers, and discard cleans up
   await checkout.startMerge(conflictBase);
   assert.equal(await checkout.merging(), true);

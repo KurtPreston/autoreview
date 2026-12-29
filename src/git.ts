@@ -400,11 +400,12 @@ export class Checkout {
 
   /**
    * Paths that conflict if `base` is merged into `head`, computed in memory without touching
-   * the working tree. Returns an empty list when the merge is clean or histories are unrelated.
+   * the working tree. Returns an empty list when the merge is clean, or undefined when no
+   * common merge base is available (such as in a shallow checkout or unrelated histories).
    */
-  async conflictingFiles(head: string, base: string): Promise<string[]> {
+  async conflictingFiles(head: string, base: string): Promise<string[] | undefined> {
     if (!(await this.mergeBase(head, base))) {
-      return [];
+      return undefined;
     }
     try {
       await exec("git", [
