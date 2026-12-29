@@ -935,3 +935,130 @@ test("stops without recreating the remote branch if it is deleted during conflic
   assert.equal(await checkout.merging(), false);
   assert.equal(await checkout.dirty(), false);
 });
+
+test("skips conflict resolution while needs-author is set without blocking review and recheck", async () => {
+  const { store, work, calls, run } = setup(
+    {
+      fix: [() => ({ action: "fix", body: "Should not run.", commit: "Merge main" })],
+      review: [{ summary: "Author follow-up looks good.", findings: [] }],
+      verify: [verdict("resolved")],
+    },
+    {
+      seed: (s) => {
+        s.pr.labels.push("needs-author");
+        seedFinding(s);
+        s.threads[0].comments.push({
+          id: 3,
+          author: "fixer-bot",
+          body: compose("fixer", "Needs author decision.", {
+            role: "fixer",
+            kind: "answer",
+            value: "defer",
+            deferred: true,
+          }),
+          createdAt: "",
+        });
+      },
+    },
+  );
+  const startHead = store.pr.headSha;
+  store.comments.push({
+    id: 1,
+    author: "reviewer-bot",
+    body: compose("**Autoreview reviewer** · model", "Initial review.", {
+      role: "reviewer",
+      kind: "review",
+      head: startHead,
+      baseRef: "main",
+    }),
+    createdAt: "",
+  });
+  createBaseConflict(work, store);
+
+  // Rerun on the same head while needs-author is set: skips conflict merge
+  const first = await run();
+  assert.equal(calls.fix, 0);
+  assert.equal(calls.review, 0);
+  assert.equal(calls.verify, 0);
+  assert.deepEqual(first.commits, []);
+  assert.equal(first.deferred, 1);
+  assert.ok(store.pr.labels.includes("needs-author"));
+
+  // Author pushes a new commit on another file while a.ts still conflicts with main:
+  // conflict merge is still skipped while needs-author is set, but recheck and review run
+  git(work, "checkout", "--quiet", "ferns");
+  writeFileSync(join(work, "notes.txt"), "addressed author feedback\n");
+  git(work, "add", "notes.txt");
+  git(work, "commit", "--quiet", "-m", "Author settles deferred thread");
+  git(work, "push", "--quiet", "origin", "HEAD:refs/heads/ferns");
+  git(work, "checkout", "--quiet", "--detach");
+  const authorHead = git(work, "rev-parse", "HEAD");
+  store.pr.headSha = authorHead;
+  store.diff = git(work, "diff", `${store.pr.baseSha}...HEAD`);
+
+  const second = await run();
+  assert.equal(calls.fix, 0);
+  assert.equal(calls.verify, 1);
+  assert.equal(calls.review, 1);
+  assert.deepEqual(second.commits, []);
+  assert.equal(second.resolved, 1);
+  assert.equal(second.deferred, 0);
+  assert.equal(store.threads[0].resolved, true);
+  assert.ok(!store.pr.labels.includes("needs-author"));
+});
+
+test("skips conflict resolution when a configured custom deferLabel is set", async () => {
+  const { store, work, calls, run } = setup(
+    {
+      fix: [() => ({ action: "fix", body: "Should not run.", commit: "Merge main" })],
+      review: [{ summary: "Clean.", findings: [] }],
+    },
+    {
+      config: { deferLabel: "waiting-on-author" },
+      seed: (s) => {
+        s.pr.labels.push("waiting-on-author");
+        seedFinding(s);
+        s.threads[0].comments.push(
+          {
+            id: 3,
+            author: "fixer-bot",
+            body: compose("fixer", "Needs author decision.", {
+              role: "fixer",
+              kind: "answer",
+              value: "defer",
+              deferred: true,
+            }),
+            createdAt: "",
+          },
+          {
+            id: 4,
+            author: s.pr.author,
+            body: "Works as intended.",
+            createdAt: "",
+          },
+        );
+      },
+    },
+  );
+  const startHead = store.pr.headSha;
+  store.comments.push({
+    id: 1,
+    author: "reviewer-bot",
+    body: compose("**Autoreview reviewer** · model", "Initial review.", {
+      role: "reviewer",
+      kind: "review",
+      head: startHead,
+      baseRef: "main",
+    }),
+    createdAt: "",
+  });
+  createBaseConflict(work, store);
+
+  const outcome = await run();
+  assert.equal(calls.fix, 0);
+  assert.deepEqual(outcome.commits, []);
+  assert.equal(outcome.resolved, 1);
+  assert.equal(outcome.deferred, 0);
+  assert.equal(store.threads[0].resolved, true);
+  assert.ok(!store.pr.labels.includes("waiting-on-author"));
+});

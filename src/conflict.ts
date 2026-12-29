@@ -47,9 +47,10 @@ export interface ConflictResult {
 
 /**
  * Detect merge conflicts between `pr.headSha` and `pr.baseSha` and ask the fixer to resolve
- * them in a merge commit. Heads with an active conflict deferral are skipped, and after
- * `MAX_CONFLICT_ATTEMPTS` consecutive conflict-resolution merges the next conflict defers to
- * the author.
+ * them in a merge commit. Heads with an active conflict deferral are skipped, PRs already
+ * carrying the configured defer label skip automatic conflict merges without blocking
+ * review/recheck, and after `MAX_CONFLICT_ATTEMPTS` consecutive conflict-resolution merges
+ * the next conflict defers to the author.
  */
 export async function fixConflict(
   run: Run,
@@ -71,13 +72,18 @@ export async function fixConflict(
     return { acted: false };
   }
 
-  // Skip if this head already has a conflict deferral; defer if consecutive merges hit the cap
+  // Skip if this head already has a conflict deferral, or if the PR already carries the
+  // configured defer label (without blocking review/recheck from handling author activity)
   const comments = await run.reviewer.comments(run.number);
   const conflictMarkers = comments
     .map((comment) => readMarker(comment.body))
     .filter((marker): marker is Marker => marker?.kind === "conflict-fix");
   if (conflictMarkers.some((marker) => marker.head === pr.headSha && marker.deferred)) {
     return { acted: false, deferred: true };
+  }
+  if (pr.labels.includes(run.config.deferLabel)) {
+    run.log(`skipping merge conflict resolution while ${run.config.deferLabel} is set`);
+    return { acted: false };
   }
   const chain = await ownChain(run.checkout, pr.headSha);
   const attempts = conflictMarkers.filter(
