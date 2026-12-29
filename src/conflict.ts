@@ -162,7 +162,12 @@ export async function fixConflict(
   return { acted: true, commit: result.commit };
 }
 
-/** Verify merge state and conflict markers, retry once if markers remain, then run checks. */
+interface MergeProblems {
+  unmerged: string[];
+  markers: string[];
+}
+
+/** Verify merge state, unmerged entries, and conflict markers; retry once, then run checks. */
 async function verifyAndCheckMerge(
   run: Run,
   pr: PullRequest,
@@ -173,23 +178,16 @@ async function verifyAndCheckMerge(
     return answer;
   }
 
-  // Verify merge state wasn't aborted or committed behind our back, and no markers remain
+  // Verify merge state wasn't aborted or committed behind our back, and every conflict is resolved
   const stateError = await mergeIntegrityError(run.checkout, pr.headSha);
   if (stateError) {
     await restoreCheckout(run.checkout, pr.headSha);
     return { action: "defer", body: stateError };
   }
-  let remaining = await run.checkout.conflictMarkerFiles();
-  if (remaining.length > 0) {
-    run.log(`conflict markers remain in ${remaining.join(", ")}; retrying`);
-    const retry = await run.agents.fix(
-      [
-        "## Conflict markers still remain",
-        `Your merge is still in progress, but these files still contain conflict markers: ${remaining.map((path) => `\`${path}\``).join(", ")}.`,
-        "Resolve every remaining conflict marker without committing or aborting the merge, or answer `defer`. Answer with only the JSON object.",
-      ].join("\n\n"),
-      deny,
-    );
+  let problems = await mergeProblems(run.checkout, { stage: true });
+  if (hasMergeProblems(problems)) {
+    run.log(`merge incomplete (${describeMergeProblems(problems)}); retrying`);
+    const retry = await run.agents.fix(mergeProblemRetry(problems), deny);
     if (retry.action !== "fix") {
       await restoreCheckout(run.checkout, pr.headSha);
       return retry;
@@ -199,18 +197,16 @@ async function verifyAndCheckMerge(
       await restoreCheckout(run.checkout, pr.headSha);
       return { action: "defer", body: retryStateError };
     }
-    remaining = await run.checkout.conflictMarkerFiles();
-    if (remaining.length > 0) {
+    problems = await mergeProblems(run.checkout, { stage: true });
+    if (hasMergeProblems(problems)) {
       await restoreCheckout(run.checkout, pr.headSha);
-      return {
-        action: "defer",
-        body: `Conflict markers remained in ${remaining.map((path) => `\`${path}\``).join(", ")}, so I discarded the unfinished merge.`,
-      };
+      return { action: "defer", body: mergeProblemDefer(problems) };
     }
     answer = retry;
   }
 
-  // Run configured checks (which may retry once in the same session) and re-verify merge state
+  // Run configured checks (which may retry once in the same session), then stage and validate
+  // the final index against HEAD before publication
   answer = await checked(run, { answer, deny });
   if (answer.action !== "fix") {
     return answer;
@@ -220,15 +216,77 @@ async function verifyAndCheckMerge(
     await restoreCheckout(run.checkout, pr.headSha);
     return { action: "defer", body: postCheckError };
   }
-  const postCheckMarkers = await run.checkout.conflictMarkerFiles();
-  if (postCheckMarkers.length > 0) {
+  const postCheckProblems = await mergeProblems(run.checkout, { stage: true });
+  if (hasMergeProblems(postCheckProblems)) {
     await restoreCheckout(run.checkout, pr.headSha);
-    return {
-      action: "defer",
-      body: `Conflict markers remained in ${postCheckMarkers.map((path) => `\`${path}\``).join(", ")} after checks, so I discarded the unfinished merge.`,
-    };
+    return { action: "defer", body: mergeProblemDefer(postCheckProblems, true) };
   }
   return answer;
+}
+
+/**
+ * Inspect unmerged index entries and conflict markers. Once no unmerged entries remain and
+ * `stage` is set, stages remaining working-tree edits so the final staged tree is validated
+ * against `HEAD`.
+ */
+async function mergeProblems(
+  checkout: Checkout,
+  { stage = false }: { stage?: boolean } = {},
+): Promise<MergeProblems> {
+  const unmerged = await checkout.unmerged();
+  if (stage && unmerged.length === 0) {
+    await checkout.git("add", "-A");
+    return { unmerged, markers: await checkout.conflictMarkerFiles({ staged: true }) };
+  }
+  return { unmerged, markers: await checkout.conflictMarkerFiles() };
+}
+
+function hasMergeProblems(problems: MergeProblems): boolean {
+  return problems.unmerged.length > 0 || problems.markers.length > 0;
+}
+
+function describeMergeProblems(problems: MergeProblems): string {
+  return [
+    problems.unmerged.length > 0 ? `unmerged: ${problems.unmerged.join(", ")}` : "",
+    problems.markers.length > 0 ? `conflict markers: ${problems.markers.join(", ")}` : "",
+  ]
+    .filter(Boolean)
+    .join("; ");
+}
+
+function mergeProblemRetry(problems: MergeProblems): string {
+  const details: string[] = [];
+  if (problems.unmerged.length > 0) {
+    const paths = problems.unmerged.map((path) => `\`${path}\``).join(", ");
+    details.push(
+      `These conflicted paths are still unmerged in the index: ${paths}. Resolve each one explicitly and stage it with \`git add\` (or \`git rm\` to keep a deletion).`,
+    );
+  }
+  if (problems.markers.length > 0) {
+    const paths = problems.markers.map((path) => `\`${path}\``).join(", ");
+    details.push(`These files still contain conflict markers: ${paths}.`);
+  }
+  return [
+    "## Merge resolution is incomplete",
+    ...details,
+    "Finish resolving and staging every conflict without committing or aborting the merge, or answer `defer`. Answer with only the JSON object.",
+  ].join("\n\n");
+}
+
+function mergeProblemDefer(problems: MergeProblems, afterChecks = false): string {
+  const parts: string[] = [];
+  if (problems.unmerged.length > 0) {
+    const paths = problems.unmerged.map((path) => `\`${path}\``).join(", ");
+    parts.push(`unmerged index entries remained in ${paths}`);
+  }
+  if (problems.markers.length > 0) {
+    const paths = problems.markers.map((path) => `\`${path}\``).join(", ");
+    parts.push(`conflict markers remained in ${paths}`);
+  }
+  const summary = parts.join(" and ");
+  const capitalised = summary.charAt(0).toUpperCase() + summary.slice(1);
+  const when = afterChecks ? " after checks" : "";
+  return `${capitalised}${when}, so I discarded the unfinished merge.`;
 }
 
 /** Check that HEAD stayed on `expectedHead` and `MERGE_HEAD` is still active. */

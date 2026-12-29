@@ -1,6 +1,6 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
@@ -27,6 +27,43 @@ function createBaseConflict(
   return baseSha;
 }
 
+/** Create both a binary conflict (`logo.bin`) and a modify/delete conflict (`obsolete.ts`). */
+function createNonTextualConflicts(
+  work: string,
+  store: { pr: { baseSha: string; headSha: string } },
+): { headSha: string; baseSha: string } {
+  git(work, "checkout", "--quiet", "main");
+  writeFileSync(join(work, "logo.bin"), Buffer.from([0, 1, 2, 3]));
+  writeFileSync(join(work, "obsolete.ts"), "export const old = 1;\n");
+  git(work, "add", "logo.bin", "obsolete.ts");
+  git(work, "commit", "--quiet", "-m", "Add shared binary and obsolete file");
+  const ancestor = git(work, "rev-parse", "HEAD");
+
+  // PR branch merges the ancestor, then modifies both files
+  git(work, "checkout", "--quiet", "ferns");
+  git(work, "merge", "--quiet", "--no-ff", ancestor, "-m", "Sync shared files");
+  writeFileSync(join(work, "logo.bin"), Buffer.from([0, 1, 2, 99]));
+  writeFileSync(join(work, "obsolete.ts"), "export const old = 2;\n");
+  git(work, "add", "logo.bin", "obsolete.ts");
+  git(work, "commit", "--quiet", "-m", "PR updates logo and obsolete");
+  const headSha = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "ferns");
+
+  // Main modifies logo.bin differently and deletes obsolete.ts
+  git(work, "checkout", "--quiet", "main");
+  writeFileSync(join(work, "logo.bin"), Buffer.from([0, 1, 2, 88]));
+  git(work, "rm", "--quiet", "obsolete.ts");
+  git(work, "add", "logo.bin");
+  git(work, "commit", "--quiet", "-m", "Main updates logo and deletes obsolete");
+  const baseSha = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "main");
+
+  git(work, "checkout", "--quiet", "--detach", headSha);
+  store.pr.headSha = headSha;
+  store.pr.baseSha = baseSha;
+  return { headSha, baseSha };
+}
+
 test("resolves a merge conflict in a two-parent merge commit and reviews the resolution in the same run", async () => {
   const { store, work, calls, run } = setup(
     {
@@ -34,10 +71,12 @@ test("resolves a merge conflict in a two-parent merge commit and reviews the res
         (dir, task) => {
           assert.match(task, /merge conflicts/i);
           assert.match(task, new RegExp(TARGET));
+          assert.match(task, /git add/);
           // Confirm Git left real conflict markers in the working tree
           const text = readFileSync(join(dir, TARGET), "utf8");
           assert.match(text, /^<{7} /m);
           writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+          git(dir, "add", TARGET);
           return {
             action: "fix",
             body: "Merged main and kept the multiplication implementation.",
@@ -92,8 +131,10 @@ test("retries once when conflict markers remain, then commits cleanly", async ()
         commit: "Merge main",
       }),
       (dir, task) => {
-        assert.match(task, /Conflict markers still remain/);
+        assert.match(task, /Merge resolution is incomplete/);
+        assert.match(task, /conflict markers/i);
         writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+        git(dir, "add", TARGET);
         return {
           action: "fix",
           body: "Removed remaining conflict markers.",
@@ -113,12 +154,158 @@ test("retries once when conflict markers remain, then commits cleanly", async ()
   assert.deepEqual(await checkout.parents(outcome.commits[0]), [startHead, baseSha]);
 });
 
+test("rejects staged conflict markers, retries once, and defers if they remain", async () => {
+  const { store, work, calls, run } = setup({
+    fix: [
+      (dir) => {
+        // Stage the file without removing conflict markers, clearing its unmerged entry
+        git(dir, "add", TARGET);
+        return { action: "fix", body: "Staged it.", commit: "Merge main" };
+      },
+      (_dir, task) => {
+        assert.match(task, /still contain conflict markers/);
+        assert.match(task, new RegExp(TARGET));
+        return { action: "fix", body: "Still staged.", commit: "Merge main" };
+      },
+    ],
+    review: [{ summary: "Clean.", findings: [] }],
+  });
+  const startHead = store.pr.headSha;
+  createBaseConflict(work, store);
+
+  const outcome = await run();
+  assert.equal(calls.fix, 2);
+  assert.equal(outcome.commits.length, 0);
+  assert.equal(outcome.deferred, 1);
+
+  const checkout = new Checkout(work);
+  assert.equal(await checkout.head(), startHead);
+  assert.equal(await checkout.merging(), false);
+  assert.equal(await checkout.dirty(), false);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  const conflictComment = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.match(conflictComment?.body ?? "", /Conflict markers remained/);
+});
+
+test("validates final staged content against HEAD after checks before publication", async () => {
+  const { store, work, calls, run } = setup(
+    {
+      fix: [
+        (dir) => {
+          writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return 0;\n}\n");
+          git(dir, "add", TARGET);
+          return { action: "fix", body: "First try.", commit: "Merge main" };
+        },
+        (dir) => {
+          // Make the check pass, but leave conflict markers in a new untracked file
+          writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+          writeFileSync(
+            join(dir, "extra.ts"),
+            "<<<<<<< HEAD\nconst x = 1;\n=======\nconst x = 2;\n>>>>>>> main\n",
+          );
+          return { action: "fix", body: "Fixed check.", commit: "Merge main" };
+        },
+      ],
+      review: [{ summary: "Clean.", findings: [] }],
+    },
+    { config: { checks: ["grep -q 'return n \\* 2' a.ts"] } },
+  );
+  const startHead = store.pr.headSha;
+  createBaseConflict(work, store);
+
+  const outcome = await run();
+  assert.equal(calls.fix, 2);
+  assert.equal(outcome.commits.length, 0);
+  assert.equal(outcome.deferred, 1);
+
+  const checkout = new Checkout(work);
+  assert.equal(await checkout.head(), startHead);
+  assert.equal(await checkout.merging(), false);
+  assert.equal(await checkout.dirty(), false);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  const conflictComment = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.match(conflictComment?.body ?? "", /extra\.ts.*after checks/);
+});
+
+test("requires explicit resolution of untouched binary and modify/delete conflicts", async () => {
+  const { store, work, calls, run } = setup({
+    fix: [
+      () => ({
+        action: "fix",
+        body: "Left non-textual conflicts untouched.",
+        commit: "Merge main",
+      }),
+      (_dir, task) => {
+        assert.match(task, /still unmerged in the index/);
+        assert.match(task, /logo\.bin/);
+        assert.match(task, /obsolete\.ts/);
+        return {
+          action: "fix",
+          body: "Still did not stage resolutions.",
+          commit: "Merge main",
+        };
+      },
+    ],
+    review: [{ summary: "Clean.", findings: [] }],
+  });
+  const { headSha } = createNonTextualConflicts(work, store);
+
+  const outcome = await run();
+  assert.equal(calls.fix, 2);
+  assert.equal(outcome.commits.length, 0);
+  assert.equal(outcome.deferred, 1);
+
+  const checkout = new Checkout(work);
+  assert.equal(await checkout.head(), headSha);
+  assert.equal(await checkout.merging(), false);
+  assert.equal(await checkout.dirty(), false);
+  assert.ok(store.pr.labels.includes("needs-author"));
+  const conflictComment = store.comments.find(
+    (comment) => readMarker(comment.body)?.kind === "conflict-fix",
+  );
+  assert.match(conflictComment?.body ?? "", /Unmerged index entries remained/);
+});
+
+test("commits binary and modify/delete conflicts once explicitly resolved in the index", async () => {
+  const { store, work, calls, run } = setup({
+    fix: [
+      (dir) => {
+        git(dir, "checkout", "--theirs", "logo.bin");
+        git(dir, "add", "logo.bin");
+        git(dir, "rm", "--quiet", "obsolete.ts");
+        return {
+          action: "fix",
+          body: "Took main's logo and deletion of obsolete.ts.",
+          commit: "Merge main and resolve non-textual conflicts",
+        };
+      },
+    ],
+    review: [{ summary: "Clean.", findings: [] }],
+  });
+  const { headSha, baseSha } = createNonTextualConflicts(work, store);
+
+  const outcome = await run();
+  assert.equal(calls.fix, 1);
+  assert.equal(outcome.deferred, 0);
+  assert.equal(outcome.commits.length, 1);
+
+  const checkout = new Checkout(work);
+  assert.deepEqual(await checkout.parents(outcome.commits[0]), [headSha, baseSha]);
+  assert.equal(existsSync(join(work, "obsolete.ts")), false);
+  assert.deepEqual(readFileSync(join(work, "logo.bin")), Buffer.from([0, 1, 2, 88]));
+});
+
 test("defers and aborts the merge when checks keep failing", async () => {
   const { store, work, calls, run } = setup(
     {
       fix: [
         (dir) => {
           writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return 0;\n}\n");
+          git(dir, "add", TARGET);
           return { action: "fix", body: "First try.", commit: "Merge main" };
         },
         (dir) => {
@@ -272,6 +459,7 @@ test("a judgement call during conflict resolution labels author-review", async (
     fix: [
       (dir) => {
         writeFileSync(join(dir, TARGET), "export function grow(n) {\n  return n * 2;\n}\n");
+        git(dir, "add", TARGET);
         return {
           action: "fix",
           body: "Kept multiplication.",

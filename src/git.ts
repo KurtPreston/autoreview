@@ -408,32 +408,38 @@ export class Checkout {
   }
 
   /**
-   * Tracked or unmerged files that still contain Git conflict markers. Uses `git diff --check`
-   * across the working tree and also scans any unmerged files directly.
+   * Files with leftover Git conflict markers relative to `HEAD`. Checks both the index and the
+   * working tree by default, or only the staged index when `staged` is true.
    */
-  async conflictMarkerFiles(): Promise<string[]> {
+  async conflictMarkerFiles({ staged = false }: { staged?: boolean } = {}): Promise<string[]> {
     const found = new Set<string>();
-    try {
-      await exec("git", ["-C", this.#dir, "diff", "--check"], {
-        maxBuffer: 64 * 1024 * 1024,
-      });
-    } catch (error) {
-      const stdout = error instanceof Error && "stdout" in error ? String(error.stdout) : "";
-      for (const line of stdout.split("\n")) {
-        const match = /^(.+?):\d+: leftover conflict marker/.exec(line);
-        if (match) {
-          found.add(match[1]);
-        }
-      }
-    }
-    for (const path of await this.unmerged()) {
+    const checks = staged
+      ? [["diff", "--cached", "--check", "--no-color", "HEAD"]]
+      : [
+          ["diff", "--cached", "--check", "--no-color", "HEAD"],
+          ["diff", "--check", "--no-color", "HEAD"],
+        ];
+    for (const args of checks) {
       try {
-        const text = await readFile(join(this.#dir, path), "utf8");
-        if (/^(?:<{7} |={7}$|>{7} )/m.test(text)) {
-          found.add(path);
+        await exec("git", ["-C", this.#dir, ...args], {
+          maxBuffer: 64 * 1024 * 1024,
+          env: { ...process.env, LC_ALL: "C" },
+        });
+      } catch (error) {
+        const code =
+          error instanceof Error && "code" in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (code !== 2) {
+          throw error;
         }
-      } catch {
-        // Deleted in the working tree as part of resolving a modify/delete conflict
+        const stdout = error instanceof Error && "stdout" in error ? String(error.stdout) : "";
+        for (const line of stdout.split("\n")) {
+          const match = /^(.+):\d+: leftover conflict marker$/.exec(line);
+          if (match) {
+            found.add(match[1]);
+          }
+        }
       }
     }
     return [...found].sort();
@@ -464,7 +470,8 @@ export class Checkout {
 
   /**
    * Commit everything with autoreview's trailer, returning the new commit, or undefined
-   * when nothing changed and no merge is in progress.
+   * when nothing changed and no merge is in progress. Refuses to commit while unmerged
+   * index entries remain so `git add -A` cannot silently pick a working-tree version.
    */
   async commitAll(
     message: string,
@@ -472,6 +479,10 @@ export class Checkout {
   ): Promise<string | undefined> {
     if (!(await this.dirty()) && !(await this.merging())) {
       return undefined;
+    }
+    const unresolved = await this.unmerged();
+    if (unresolved.length > 0) {
+      throw new Error(`cannot commit with unmerged paths: ${unresolved.join(", ")}`);
     }
     await this.git("add", "-A");
     const trailers = ["--trailer", `${TRAILER.key}: ${TRAILER.value}`];

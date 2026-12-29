@@ -462,10 +462,25 @@ test("checkout detects merge conflicts, checks markers, aborts on discard, and c
   assert.equal(await checkout.merging(), false);
   assert.equal(await checkout.dirty(), false);
 
-  // Resolving markers and calling commitAll creates a two-parent merge commit with the trailer
+  // Staging a file that still has conflict markers clears unmerged(), but marker checks still catch it
+  await checkout.startMerge(conflictBase);
+  await checkout.git("add", "shared.txt");
+  assert.deepEqual(await checkout.unmerged(), []);
+  assert.deepEqual(await checkout.conflictMarkerFiles(), ["shared.txt"]);
+  assert.deepEqual(await checkout.conflictMarkerFiles({ staged: true }), ["shared.txt"]);
+  await checkout.discard();
+
+  // Removing markers without staging leaves the path unmerged, so commitAll refuses to commit
   await checkout.startMerge(conflictBase);
   writeFileSync(join(dir, "shared.txt"), "both1\nline2\n");
+  assert.deepEqual(await checkout.unmerged(), ["shared.txt"]);
   assert.deepEqual(await checkout.conflictMarkerFiles(), []);
+  await assert.rejects(checkout.commitAll("feature: Merge main"), /unmerged paths: shared\.txt/);
+
+  // Explicitly staging the resolution lets commitAll create a two-parent merge commit with the trailer
+  await checkout.git("add", "shared.txt");
+  assert.deepEqual(await checkout.unmerged(), []);
+  assert.deepEqual(await checkout.conflictMarkerFiles({ staged: true }), []);
   const merged = await checkout.commitAll("feature: Merge main");
   assert.ok(merged);
   assert.equal(await checkout.merging(), false);
