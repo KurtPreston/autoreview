@@ -90,17 +90,42 @@ function checkExpressions(value: string, path: string, errors: string[]): void {
     if (open === -1) {
       break;
     }
-    const close = value.indexOf("}}", open + 3);
-    if (close === -1) {
+
+    // Scan to the closing `}}`, ignoring delimiters inside single-quoted expression strings
+    let i = open + 3;
+    let inString = false;
+    let closed = false;
+    while (i < value.length) {
+      if (inString) {
+        if (value[i] === "'") {
+          // Actions escapes a literal apostrophe inside a string by doubling it
+          if (value[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          inString = false;
+        }
+        i += 1;
+        continue;
+      }
+      if (value[i] === "'") {
+        inString = true;
+        i += 1;
+      } else if (value.startsWith("}}", i)) {
+        index = i + 2;
+        closed = true;
+        break;
+      } else if (value.startsWith("${{", i)) {
+        errors.push(`${path}: nested or unclosed \${{ expression before '}}'`);
+        return;
+      } else {
+        i += 1;
+      }
+    }
+    if (!closed) {
       errors.push(`${path}: unclosed \${{ expression (check for unquoted '#' comments)`);
-      break;
+      return;
     }
-    const nextOpen = value.indexOf("${{", open + 3);
-    if (nextOpen !== -1 && nextOpen < close) {
-      errors.push(`${path}: nested or unclosed \${{ expression before '}}'`);
-      break;
-    }
-    index = close + 2;
   }
 }
 
@@ -242,6 +267,35 @@ test("validator catches expressions truncated by YAML comments, syntax errors, d
     "      - run: echo ok",
   ].join("\n");
   assert.match(validateYaml(truncated, "workflow").join("\n"), /unclosed \$\{\{ expression/);
+
+  // Literal '}}' inside a single-quoted expression string does not close '${{' (even with doubled apostrophes)
+  const truncatedWithLiteralBraces = [
+    "name: Autoreview",
+    "run-name: ${{ format('it''s {{ {0} }} PR #{1}', github.ref_name, inputs.pr) }}",
+    "on: workflow_dispatch",
+    "jobs:",
+    "  run:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - run: echo ok",
+  ].join("\n");
+  assert.match(
+    validateYaml(truncatedWithLiteralBraces, "workflow").join("\n"),
+    /unclosed \$\{\{ expression/,
+  );
+
+  // Properly YAML-quoted expressions with literal '}}', doubled apostrophes, and empty strings pass
+  const quotedWithLiteralBraces = [
+    "name: Autoreview",
+    "run-name: \"${{ format('it''s {{ {0} }} PR #{1}', github.ref_name, inputs.pr || '') }}\"",
+    "on: workflow_dispatch",
+    "jobs:",
+    "  run:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - run: echo \"${{ inputs.x || ''}}\"",
+  ].join("\n");
+  assert.deepEqual(validateYaml(quotedWithLiteralBraces, "workflow"), []);
 
   // Duplicate keys and invalid YAML syntax are rejected
   const duplicateKeys = [
