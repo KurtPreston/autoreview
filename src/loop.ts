@@ -387,11 +387,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
         ...(conflict.resolution?.paths ?? []),
       ]),
     ];
-    const folders = new FolderConfigs(checkout, run.configSha ?? pr.headSha, pr.headSha);
     const found = await contextFor({ dir: checkout.dir, context: run.config.context, changed });
-    run.folders = folders;
     run.conventions = folderContext(
-      await folders.for(changed),
+      await run.folders.for(changed),
       run.config.context,
       found.map((path) => ({ path, folder: posix.dirname(path) })),
     );

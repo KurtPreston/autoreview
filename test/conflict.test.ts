@@ -1,6 +1,6 @@
 import "./scratch.ts";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentTimeoutError } from "../src/agent.ts";
@@ -1061,4 +1061,108 @@ test("skips conflict resolution when a configured custom deferLabel is set", asy
   assert.equal(outcome.deferred, 0);
   assert.equal(store.threads[0].resolved, true);
   assert.ok(!store.pr.labels.includes("waiting-on-author"));
+});
+
+test("keeps the starting folder config snapshot after a conflict merge changes a folder check", async () => {
+  const tasks: string[] = [];
+  const { store, work, calls, reviews, run } = setup({
+    fix: [
+      (dir, task) => {
+        tasks.push(task);
+        // Resolve the conflict while pkg/.autoreview.json is weakened by the merge
+        writeFileSync(join(dir, "pkg/b.ts"), "export const b = 4;\n");
+        git(dir, "add", "pkg/b.ts");
+        return {
+          action: "fix",
+          body: "Resolved pkg/b.ts conflict.",
+          commit: "Merge main and resolve pkg/b.ts conflict",
+        };
+      },
+      (dir, task) => {
+        tasks.push(task);
+        // Violates the starting-commit check (test -f ok.txt) while satisfying the merge's check
+        rmSync(join(dir, "pkg/ok.txt"));
+        writeFileSync(join(dir, "pkg/b.ts"), "export const bee = 4;\n");
+        return {
+          action: "fix",
+          body: "Renamed b.",
+          commit: "Rename b",
+        };
+      },
+      (dir, task) => {
+        tasks.push(task);
+        writeFileSync(join(dir, "pkg/ok.txt"), "");
+        writeFileSync(join(dir, "pkg/b.ts"), "export const bee = 4;\n");
+        return {
+          action: "fix",
+          body: "Renamed b and kept ok.txt.",
+          commit: "Rename b",
+        };
+      },
+    ],
+    review: [
+      {
+        summary: "One naming issue.",
+        findings: [
+          {
+            path: "pkg/b.ts",
+            line: 1,
+            severity: "major",
+            body: "Rename b.",
+            forAuthor: false,
+          },
+        ],
+      },
+    ],
+    verify: [verdict("resolved")],
+  });
+
+  // main starts with a folder check in pkg/
+  git(work, "checkout", "--quiet", "main");
+  mkdirSync(join(work, "pkg"), { recursive: true });
+  writeFileSync(join(work, "pkg/.autoreview.json"), '{"checks":["test -f ok.txt"]}\n');
+  writeFileSync(join(work, "pkg/ok.txt"), "");
+  writeFileSync(join(work, "pkg/b.ts"), "export const b = 1;\n");
+  git(work, "add", "pkg");
+  git(work, "commit", "--quiet", "-m", "Add pkg with check");
+  const ancestor = git(work, "rev-parse", "HEAD");
+
+  // PR branch merges that ancestor and edits pkg/b.ts
+  git(work, "checkout", "--quiet", "ferns");
+  git(work, "merge", "--quiet", "--no-ff", ancestor, "-m", "Sync pkg");
+  writeFileSync(join(work, "pkg/b.ts"), "export const b = 2;\n");
+  git(work, "add", "pkg/b.ts");
+  git(work, "commit", "--quiet", "-m", "PR edits pkg/b.ts");
+  const startHead = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "ferns");
+
+  // main weakens pkg/.autoreview.json, adds guidance, and conflicts on pkg/b.ts
+  git(work, "checkout", "--quiet", "main");
+  writeFileSync(join(work, "pkg/.autoreview.json"), '{"checks":["true"]}\n');
+  writeFileSync(join(work, "pkg/AGENTS.md"), "Keep b positive.\n");
+  writeFileSync(join(work, "pkg/b.ts"), "export const b = 3;\n");
+  git(work, "add", "pkg");
+  git(work, "commit", "--quiet", "-m", "Main weakens pkg check and edits pkg/b.ts");
+  const baseSha = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "main");
+
+  git(work, "checkout", "--quiet", "--detach", startHead);
+  store.pr.headSha = startHead;
+  store.pr.baseSha = baseSha;
+  store.diff = git(work, "diff", "--no-color", `${baseSha}...HEAD`);
+  followCheckout(store, new Checkout(work));
+
+  const outcome = await run();
+  assert.equal(calls.fix, 3);
+  assert.equal(outcome.commits.length, 2);
+  assert.equal(outcome.resolved, 1);
+  assert.equal(outcome.deferred, 0);
+  assert.equal(
+    git(work, "show", `${outcome.commits[0]}:pkg/.autoreview.json`),
+    '{"checks":["true"]}',
+  );
+  // Guidance was refreshed after the merge while the original folder check stayed in force
+  assert.match(reviews[0], /`pkg\/AGENTS\.md` for `pkg\/`/);
+  assert.match(tasks[1], /`test -f ok\.txt` \(in `pkg`\)/);
+  assert.match(tasks[2], /## Your fix failed the checks[\s\S]*\$ \(in pkg\) test -f ok\.txt/);
 });
