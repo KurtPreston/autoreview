@@ -127,16 +127,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-test("repository GitHub Actions workflows and action.yml are valid YAML with closed expressions", () => {
-  const workflowDir = join(HERE, ".github/workflows");
-  const workflows = readdirSync(workflowDir).filter(
-    (name) => name.endsWith(".yml") || name.endsWith(".yaml"),
-  );
-  assert.ok(workflows.length > 0, "expected at least one workflow in .github/workflows");
+test("repository workflows and action.yml are valid YAML with closed expressions", () => {
+  for (const dir of [".github/workflows", ".gitea/workflows"]) {
+    const workflowDir = join(HERE, dir);
+    const workflows = readdirSync(workflowDir).filter(
+      (name) => name.endsWith(".yml") || name.endsWith(".yaml"),
+    );
+    assert.ok(workflows.length > 0, `expected at least one workflow in ${dir}`);
 
-  for (const file of workflows) {
-    const text = readFileSync(join(workflowDir, file), "utf8");
-    assert.deepEqual(validateYaml(text, "workflow"), [], `.github/workflows/${file}`);
+    for (const file of workflows) {
+      const text = readFileSync(join(workflowDir, file), "utf8");
+      assert.deepEqual(validateYaml(text, "workflow"), [], `${dir}/${file}`);
+    }
   }
 
   const actionText = readFileSync(join(HERE, "action.yml"), "utf8");
