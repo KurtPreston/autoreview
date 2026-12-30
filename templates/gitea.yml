@@ -5,11 +5,42 @@ name: Autoreview
 on:
   pull_request:
     types: [opened, labeled, synchronize, reopened, ready_for_review, edited]
+  # A base branch moved; wake autofix pull requests that now conflict with it
+  push:
+    branches: [main, master]
   # A CI workflow failed; wake up so autofix can repair failing checks (Gitea 1.25+)
   workflow_run:
     types: [completed]
+  # Manual or automated wake-up for a specific pull request (e.g. to resolve merge conflicts)
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to deliberate
+        required: true
+        type: string
+      reason:
+        description: Optional wake-up reason (such as "conflict")
+        required: false
+        type: string
 
 jobs:
+  # When a base branch advances, dispatch Autoreview for each conflicting autofix pull request
+  wake:
+    if: github.event_name == 'push'
+    concurrency:
+      group: autoreview-wake-${{ github.ref_name }}
+      cancel-in-progress: true
+    runs-on: {{runsOn}}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: {{uses}}
+        with:
+          reviewer-token: ${{ secrets.AUTOREVIEW_REVIEWER_TOKEN }}
+          fixer-token: ${{ secrets.AUTOREVIEW_FIXER_TOKEN }}
+
   # Gitea's workflow_run names no pull request; find the one the failed run tested, so its
   # deliberation below shares that pull request's concurrency group
   pr:
@@ -30,17 +61,19 @@ jobs:
 
   autoreview:
     needs: pr
-    # always(), since the job above is skipped on pull request events; on workflow_run the tool
-    # then checks labels and skips pull requests without autofix. Check needs.pr.result too, since
-    # Gitea leaves a skipped job's output as its literal ${{ ... }} expression rather than empty.
+    # always(), since the job above is skipped on pull request events; on workflow_run and
+    # workflow_dispatch the tool checks labels and skips pull requests without autofix. Check
+    # needs.pr.result too, since Gitea leaves a skipped job's output as its literal ${{ ... }}
+    # expression rather than empty.
     if: >-
-      always() &&
-        ((needs.pr.result == 'success' && needs.pr.outputs.number != '') ||
+      always() && github.event_name != 'push' &&
+        ((github.event_name == 'workflow_dispatch' && github.event.inputs.pr != '') ||
+          (needs.pr.result == 'success' && needs.pr.outputs.number != '') ||
           contains(github.event.pull_request.labels.*.name, 'autoreview') ||
           contains(github.event.pull_request.labels.*.name, 'autofix'))
     # One run per pull request at a time, whatever started it; a newer one waits rather than cancelling
     concurrency:
-      group: autoreview-${{ github.event.pull_request.number || needs.pr.outputs.number }}
+      group: autoreview-${{ github.event.inputs.pr || github.event.pull_request.number || needs.pr.outputs.number }}
       cancel-in-progress: false
     runs-on: {{runsOn}}
     timeout-minutes: 120
@@ -53,7 +86,7 @@ jobs:
       # Deliberate: review, fix and reply, and defer what's for the author
       - uses: {{uses}}
         with:
-          pr: ${{ github.event.pull_request.number || needs.pr.outputs.number }}
+          pr: ${{ github.event.inputs.pr || github.event.pull_request.number || needs.pr.outputs.number }}
 {{devcontainer}}          copilot-token: ${{ secrets.COPILOT_GITHUB_TOKEN }}
           reviewer-token: ${{ secrets.AUTOREVIEW_REVIEWER_TOKEN }}
           fixer-token: ${{ secrets.AUTOREVIEW_FIXER_TOKEN }}

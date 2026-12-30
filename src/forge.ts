@@ -86,6 +86,8 @@ export interface Forge {
   /** The login this forge posts as. */
   login(): Promise<string>;
   pullRequest(number: number): Promise<PullRequest>;
+  /** Open pull requests targeting `base`, where the forge can list them. */
+  openPullRequests?(base: string): Promise<PullRequest[]>;
   /** Another open pull request whose same-repository head is this one's base. */
   stackParent(pr: PullRequest): Promise<number | undefined>;
   /** The pull request's unified diff against its base. */
@@ -112,8 +114,8 @@ export interface Forge {
   setStatus(sha: string, status: CommitStatus): Promise<void>;
   /** Failed CI checks on a commit, excluding autoreview's own status and workflow. */
   failedChecks?(sha: string): Promise<FailedCheck[]>;
-  /** Start a workflow by file name on a branch, where the forge can. */
-  dispatch?(workflow: string, ref: string): Promise<void>;
+  /** Start a workflow by file name on a branch, optionally with dispatch inputs. */
+  dispatch?(workflow: string, ref: string, inputs?: Record<string, string>): Promise<void>;
 }
 
 /** Build a thread key from where a conversation sits. */

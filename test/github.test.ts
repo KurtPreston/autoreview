@@ -373,6 +373,47 @@ test("a workflow is started on a branch through the dispatch API", async () => {
   const { forge, calls } = stub({ "POST /repos/o/r/actions/workflows/checks.yml/dispatches": "" });
   await forge.dispatch("checks.yml", "ferns");
   assert.deepEqual(calls[0].body, { ref: "ferns" });
+  await forge.dispatch("checks.yml", "main", { pr: "7", reason: "conflict" });
+  assert.deepEqual(calls[1].body, { ref: "main", inputs: { pr: "7", reason: "conflict" } });
+});
+
+test("openPullRequests lists open PRs targeting a base and resolves the live base tip once", async () => {
+  const { forge, calls } = stub({
+    "GET /repos/o/r/pulls?state=open&base=main&per_page=100&page=1": [
+      {
+        number: 7,
+        title: "Own PR",
+        body: "",
+        user: { login: "alice" },
+        draft: false,
+        state: "open",
+        labels: [{ name: "autofix" }],
+        head: { ref: "feat", sha: "head7", repo: { full_name: "o/r" } },
+        base: { ref: "main", sha: "stale", repo: { full_name: "o/r" } },
+      },
+      {
+        number: 8,
+        title: "Fork PR",
+        body: "",
+        user: { login: "bob" },
+        draft: false,
+        state: "open",
+        labels: [{ name: "autofix" }],
+        head: { ref: "fork-feat", sha: "head8", repo: { full_name: "bob/r" } },
+        base: { ref: "main", sha: "stale", repo: { full_name: "o/r" } },
+      },
+    ],
+    "GET /repos/o/r/branches/main": { commit: { sha: "live-main" } },
+  });
+  const pulls = await forge.openPullRequests("main");
+  assert.deepEqual(
+    pulls.map((p) => ({ number: p.number, headBranch: p.headBranch, baseSha: p.baseSha })),
+    [
+      { number: 7, headBranch: "feat", baseSha: "live-main" },
+      { number: 8, headBranch: undefined, baseSha: "live-main" },
+    ],
+  );
+  assert.equal(calls.filter((c) => c.path === "/repos/o/r/branches/main").length, 1);
 });
 
 test("a commit status is set under autoreview's context, its description cut to fit", async () => {

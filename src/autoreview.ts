@@ -15,6 +15,7 @@ import { copilotAgents, deliberate } from "./loop.ts";
 import { followCheckout, MemoryForge, snapshot, type Store } from "./memory.ts";
 import { parseRemote, type Remote } from "./remote.ts";
 import { dispatchAfterPush, ownPush } from "./trigger.ts";
+import { wakeConflicts, workflowFile } from "./wake.ts";
 import { projectWorkspace } from "./workspace.ts";
 import type { DevContainer } from "./devcontainer.ts";
 
@@ -22,11 +23,15 @@ const USAGE = `usage:
   autoreview run --pr <n> [--repo <dir>] [--checkout <dir>] [--dry-run] [--heavy] [--force]
                  [--trusted-config | --devcontainer] [--config <file>] [--notice <text>]
                  [--reason <text>] [--fix-minutes <n> --work-minutes <n>]
+  autoreview wake [--base <branch>] [--workflow <file>] [--repo <dir>] [--checkout <dir>]
+                  [--dry-run] [--config <file>]
   autoreview threads --pr <n> [--repo <dir>]
 
   --repo      a clone of the repository (default: .), whose origin names the server
   --checkout  deliberate in this checkout (CI); otherwise a temporary worktree of --repo
-  --dry-run   print what would be posted, and push nothing
+  --base      updated base branch to check for conflicting pull requests (default: GITHUB_REF_NAME)
+  --workflow  workflow file to dispatch on conflict (default: from GITHUB_WORKFLOW_REF or autoreview.yml)
+  --dry-run   print what would be posted or dispatched, and push nothing
   --heavy     also run heavyChecks: the machine can afford them
   --force     deliberate even without a label (as both roles), or on a closed pull request
   --devcontainer
@@ -50,6 +55,8 @@ async function main(): Promise<void> {
     allowPositionals: true,
     options: {
       pr: { type: "string" },
+      base: { type: "string" },
+      workflow: { type: "string" },
       repo: { type: "string", default: "." },
       checkout: { type: "string" },
       "dry-run": { type: "boolean", default: false },
@@ -65,8 +72,34 @@ async function main(): Promise<void> {
     },
   });
 
-  // Every command works on one pull request
+  // Validate command and its required target
   const [command] = positionals;
+  if (command === "wake") {
+    const base = values.base?.trim() || process.env.GITHUB_REF_NAME?.trim();
+    if (!base) {
+      console.error(USAGE);
+      process.exit(2);
+    }
+    const remote = findRemote(values.repo);
+    const { fixer } = await forges(remote);
+    const checkout = new Checkout(values.checkout ?? values.repo);
+    const config = values.config
+      ? await loadConfigFile(values.config)
+      : await loadConfig(checkout.dir);
+    const log = (message: string) => console.error(`autoreview: ${message}`);
+    await wakeConflicts({
+      forge: fixer,
+      checkout,
+      base,
+      workflow: values.workflow?.trim() || workflowFile(),
+      config,
+      dryRun: values["dry-run"],
+      log,
+    });
+    return;
+  }
+
+  // Every other command works on one pull request
   const pr = Number(values.pr);
   if (!["run", "threads"].includes(command) || !Number.isInteger(pr)) {
     console.error(USAGE);
