@@ -107,6 +107,8 @@ test("workflowFile extracts the workflow basename from GITHUB_WORKFLOW_REF", () 
 
 test("wakeConflicts dispatches only eligible conflicting PRs and skips clean, deferred, unlabelled, and fork PRs", async () => {
   const { checkout, baseSha, conflictSha, cleanSha } = fixture();
+  git(checkout.dir, "push", "--quiet", "origin", `${conflictSha}:refs/pull/3/head`);
+  git(checkout.dir, "push", "--quiet", "origin", `${conflictSha}:refs/pull/4/head`);
   const pulls = [
     pr({ number: 1, headSha: conflictSha, baseSha, labels: ["autoreview", "autofix"] }),
     pr({ number: 2, headSha: cleanSha, baseSha, labels: ["autofix"] }),
@@ -129,6 +131,7 @@ test("wakeConflicts dispatches only eligible conflicting PRs and skips clean, de
   assert.deepEqual(dispatches, [
     { workflow: "autoreview.yml", ref: "main", inputs: { pr: "1", reason: "conflict" } },
   ]);
+  assert.deepEqual(logs, ["dispatched autoreview.yml on main for #1 (1 file)"]);
 });
 
 test("wakeConflicts respects fixConflicts: false, waitForStack, and dryRun", async () => {
@@ -271,11 +274,13 @@ test("wakeConflicts evaluates each PR head's config unless an operator config ov
     return { sha };
   };
 
-  // PR #1 enables conflict fixing; PR #2 inherits false; PR #3 customizes fixLabel; PR #4 customizes deferLabel
+  // PR #1 enables conflict fixing; PR #2 inherits false; PR #3 customizes fixLabel;
+  // PR #4 customizes deferLabel; PR #5 enables conflict fixing but lacks its configured fixLabel
   const pr1 = makeConflictingPr(1, { fixConflicts: true });
   const pr2 = makeConflictingPr(2);
   const pr3 = makeConflictingPr(3, { fixConflicts: true, fixLabel: "bot-fix" });
   const pr4 = makeConflictingPr(4, { fixConflicts: true, deferLabel: "hold" });
+  const pr5 = makeConflictingPr(5, { fixConflicts: true, fixLabel: "bot-fix" });
 
   // Advance main on shared.txt and keep fixConflicts: false on base
   git(work, "checkout", "--quiet", "main");
@@ -289,19 +294,22 @@ test("wakeConflicts evaluates each PR head's config unless an operator config ov
     pr({ number: 2, headSha: pr2.sha, baseSha, labels: ["autofix"] }),
     pr({ number: 3, headSha: pr3.sha, baseSha, labels: ["bot-fix"] }),
     pr({ number: 4, headSha: pr4.sha, baseSha, labels: ["autofix", "hold"] }),
+    pr({ number: 5, headSha: pr5.sha, baseSha, labels: ["autoreview"] }),
   ];
 
   // Without an operator config override, each PR's own head config decides eligibility
   const checkout = new Checkout(work);
   const perHead = stubForge(pulls);
+  const perHeadLogs: string[] = [];
   const woken = await wakeConflicts({
     forge: perHead.forge,
     checkout,
     base: "main",
     workflow: "autoreview.yml",
-    log: () => {},
+    log: (message) => perHeadLogs.push(message),
   });
   assert.deepEqual(woken, [1, 3]);
+  assert.ok(!perHeadLogs.some((line) => line.startsWith("skipping ")));
 
   // Converse: when base enables fixConflicts, a PR whose head disables it is still skipped
   writeFileSync(join(work, ".autoreview.json"), JSON.stringify({ fixConflicts: true }) + "\n");
