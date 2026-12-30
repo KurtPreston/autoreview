@@ -3,7 +3,7 @@
 // Plays back answers from the JSON list in $FAKE_COPILOT (one per call, counted in a
 // state file beside it), writing any files a step lists first, and appends each call's
 // arguments and cwd to $FAKE_COPILOT.log.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import assert from "node:assert/strict";
@@ -42,6 +42,8 @@ interface Step {
   sleepMs?: number;
   /** Files to write, relative to the working directory, as a fixer's edits. */
   write?: Record<string, string>;
+  /** Files to stage with `git add` after writing, as when resolving a merge conflict. */
+  stage?: string[];
   /** Spawn a detached child in its own process group that writes files after a delay. */
   detachedWrite?: DetachedWrite;
 }
@@ -68,11 +70,14 @@ function taskText(): string {
   return path ? readFileSync(path, "utf8") : "";
 }
 
-// Edit files, optionally spawn a detached child, then answer after an optional pause
+// Edit files, optionally stage or spawn a detached child, then answer after an optional pause
 const step = steps[Math.min(index, steps.length - 1)];
 for (const [path, text] of Object.entries(step.write ?? {})) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text);
+}
+if (step.stage?.length) {
+  execFileSync("git", ["add", "--", ...step.stage]);
 }
 if (step.detachedWrite) {
   spawnDetachedWriter(step.detachedWrite);

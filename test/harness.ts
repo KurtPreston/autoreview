@@ -109,6 +109,8 @@ export function setup(
     dryRun?: boolean;
     /** Read folder configs from the pull request's base, as `--trusted-config` does. */
     trustBase?: boolean;
+    /** Optional wake-up reason, as `--reason` does. */
+    reason?: string;
     /** Prepare a project environment before deliberating, as `--devcontainer` does. */
     prepareEnvironment?: () => Promise<void>;
   } = {},
@@ -168,6 +170,7 @@ export function setup(
     }
     return deliberate({
       number: 7,
+      reason: options.reason,
       config,
       decisionMakers: options.decisionMakers,
       checkout,

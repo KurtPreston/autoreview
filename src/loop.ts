@@ -35,6 +35,10 @@ export interface Agents {
 /** Everything one run needs. */
 export interface Deliberation {
   number: number;
+  /** Pre-fetched pull request snapshot matching the prepared checkout, when available. */
+  pr?: PullRequest;
+  /** Optional wake-up reason, such as `"conflict"` when dispatched to resolve merge conflicts. */
+  reason?: string;
   /** Additional human logins supplied by the operator, not the PR checkout. */
   decisionMakers?: string[];
   config: Config;
@@ -133,7 +137,7 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     waiting: 0,
     commits: [],
   };
-  const pr = await input.reviewer.pullRequest(number);
+  const pr = input.pr ?? (await input.reviewer.pullRequest(number));
 
   // Only open pull requests that ask for a role; a labelled draft counts, so it can be hardened
   // before people review it
@@ -490,6 +494,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     idle: !conflict.acted && !reviewed && rounds === 0 && !ciActed && !resume && !settled,
     conflictDeferral: conflict.deferredCommentId,
   });
+  if (conflict.unresolved && outcome.skipped === "nothing new to review or answer") {
+    outcome.skipped = conflict.unresolved;
+  }
   return outcome;
 }
 
@@ -577,9 +584,12 @@ async function refreshGuidance(run: Run, extraPaths: string[] = []): Promise<voi
 /** One line on how a run ended, for its commit status. */
 function describeOutcome(outcome: Outcome): string {
   if (outcome.skipped) {
-    return outcome.deferred > 0
-      ? `No new review: ${outcome.deferred} still for the author`
-      : "Nothing new to review or answer";
+    if (outcome.deferred > 0) {
+      return `No new review: ${outcome.deferred} still for the author`;
+    } else if (outcome.skipped === "nothing new to review or answer") {
+      return "Nothing new to review or answer";
+    }
+    return `Skipped: ${outcome.skipped}`;
   }
   const decided = outcome.decided > 0 ? ` (${outcome.decided} decided for you to review)` : "";
   return `Done: ${outcome.resolved} resolved${decided}, ${outcome.deferred} for the author`;

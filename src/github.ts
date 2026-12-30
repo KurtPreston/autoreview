@@ -8,7 +8,7 @@ import type {
   PullRequest,
   Thread,
 } from "./forge.ts";
-import { positiveId, STATUS_CONTEXT, threadKey } from "./forge.ts";
+import { encodeRefPath, positiveId, STATUS_CONTEXT, threadKey } from "./forge.ts";
 
 /** Where a repository lives on GitHub, and who is asking. */
 export interface GitHubOptions {
@@ -40,6 +40,8 @@ interface RawPull {
   labels: { name: string }[];
   head: { ref: string; sha: string; repo: { full_name: string } | null };
   base: { ref: string; sha: string; repo: { full_name: string } };
+  mergeable?: boolean | null;
+  mergeable_state?: string | null;
 }
 interface RawComment {
   id: number;
@@ -132,6 +134,16 @@ export class GitHub implements Forge {
   async pullRequest(number: number): Promise<PullRequest> {
     const raw = await this.#json<RawPull>("GET", `${this.#repo}/pulls/${number}`);
 
+    // GitHub's pull request payload caches base.sha and does not advance it once a base push
+    // makes the pull request dirty, so resolve the live tip of base.ref when the branch exists.
+    const baseSha = (await this.#branchSha(raw.base.ref)) ?? raw.base.sha;
+    const conflicting =
+      raw.mergeable === false || raw.mergeable_state === "dirty"
+        ? true
+        : raw.mergeable === true
+          ? false
+          : undefined;
+
     // Fixes can only be pushed to a branch of this repository
     const own = raw.head.repo?.full_name === raw.base.repo.full_name;
     return {
@@ -146,8 +158,25 @@ export class GitHub implements Forge {
       headBranch: own ? raw.head.ref : undefined,
       headSha: raw.head.sha,
       baseRef: raw.base.ref,
-      baseSha: raw.base.sha,
+      baseSha,
+      conflicting,
     };
+  }
+
+  /** Current tip commit of a branch, or undefined if the branch no longer exists. */
+  async #branchSha(ref: string): Promise<string | undefined> {
+    if (!ref) {
+      return undefined;
+    }
+    const path = `${this.#repo}/branches/${encodeRefPath(ref)}`;
+    const response = await this.#send("GET", path);
+    if (response.status === 404) {
+      return undefined;
+    }
+    const branch = (await (await this.#check("GET", path, response)).json()) as {
+      commit?: { sha?: string };
+    };
+    return branch.commit?.sha || undefined;
   }
 
   async stackParent(pr: PullRequest): Promise<number | undefined> {
