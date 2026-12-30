@@ -159,7 +159,12 @@ async function main(): Promise<void> {
       try {
         return await deliberate({
           number: pr,
-          pr: head,
+          prepared: {
+            headSha: head.headSha,
+            baseRef: head.baseRef,
+            baseSha: head.baseSha,
+            conflicting: head.conflicting,
+          },
           reason: values.reason || undefined,
           decisionMakers: decisionMakers(process.env.AUTOREVIEW_DECISION_MAKERS),
           config,

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { parseConfig, type Config } from "../src/config.ts";
 import { Checkout } from "../src/git.ts";
 import { compose } from "../src/markers.ts";
-import { deliberate, type Agents, type Outcome } from "../src/loop.ts";
+import { deliberate, type Agents, type Deliberation, type Outcome } from "../src/loop.ts";
 import { followCheckout, MemoryForge, type Store } from "../src/memory.ts";
 import { parseProcStat } from "../src/processes.ts";
 import type { Answer, Review, Verification } from "../src/schemas.ts";
@@ -111,6 +111,8 @@ export function setup(
     trustBase?: boolean;
     /** Optional wake-up reason, as `--reason` does. */
     reason?: string;
+    /** Pre-fetched pull request revisions seeded into the checkout, as the CLI passes. */
+    prepared?: Deliberation["prepared"];
     /** Prepare a project environment before deliberating, as `--devcontainer` does. */
     prepareEnvironment?: () => Promise<void>;
   } = {},
@@ -170,6 +172,7 @@ export function setup(
     }
     return deliberate({
       number: 7,
+      prepared: options.prepared,
       reason: options.reason,
       config,
       decisionMakers: options.decisionMakers,

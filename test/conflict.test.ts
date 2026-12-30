@@ -1896,6 +1896,140 @@ test("explicit conflict wake-up reports why an unresolved conflict was skipped u
   cleanEnv.store.pr.conflicting = false;
   const clean = await cleanEnv.run();
   assert.equal(clean.stopped, undefined);
+  assert.equal(clean.conflictSkipped, undefined);
   assert.equal(clean.skipped, "nothing new to review or answer");
   assert.equal(cleanEnv.store.statuses?.[cleanEnv.store.pr.headSha].state, "success");
+
+  // Case 5: unreviewed reviewer-only PR dispatched with reason=conflict runs review AND surfaces conflictSkipped
+  const freshReviewEnv = setup(
+    { review: [{ summary: "Looks fine otherwise.", findings: [] }] },
+    {
+      reason: "conflict",
+      seed: (s) => {
+        s.pr.labels = ["autoreview"];
+      },
+    },
+  );
+  createBaseConflict(freshReviewEnv.work, freshReviewEnv.store);
+  const freshReview = await freshReviewEnv.run();
+  assert.equal(freshReview.stopped, undefined);
+  assert.equal(freshReview.skipped, undefined);
+  assert.match(freshReview.conflictSkipped ?? "", /requires the autofix label/);
+  assert.match(
+    freshReviewEnv.store.statuses?.[freshReviewEnv.store.pr.headSha].description ?? "",
+    /^Done: 0 resolved, 0 for the author; merge conflict resolution requires the autofix label$/,
+  );
+
+  // Case 6: idle run with an unrelated deferred thread keeps the deferred count AND surfaces conflictSkipped
+  const unrelatedDeferredEnv = setup(
+    {
+      review: [
+        {
+          summary: "Needs author decision.",
+          findings: [
+            {
+              path: "a.ts",
+              line: 2,
+              severity: "major",
+              body: "Confirm desired behavior.",
+              forAuthor: false,
+            },
+          ],
+        },
+      ],
+      fix: [() => ({ action: "defer", body: "Needs author decision on a.ts." })],
+    },
+    { reason: "conflict" },
+  );
+  await unrelatedDeferredEnv.run();
+  createBaseConflict(unrelatedDeferredEnv.work, unrelatedDeferredEnv.store);
+  const idleWithDeferred = await unrelatedDeferredEnv.run();
+  assert.equal(idleWithDeferred.stopped, undefined);
+  assert.equal(idleWithDeferred.deferred, 1);
+  assert.match(idleWithDeferred.conflictSkipped ?? "", /skipped while needs-author is set/);
+  assert.match(
+    unrelatedDeferredEnv.store.statuses?.[unrelatedDeferredEnv.store.pr.headSha].description ?? "",
+    /^No new review: 1 still for the author; merge conflicts against main skipped while needs-author is set$/,
+  );
+});
+
+test("unknown mergeability on a conflict wake-up fails loudly even when the same head already has a conflict deferral", async () => {
+  const options: { reason?: string } = {};
+  const { store, work, origin, run } = setup(
+    {
+      review: [{ summary: "Initial review looks good.", findings: [] }],
+      fix: [() => ({ action: "defer", body: "Needs author decision on a.ts." })],
+    },
+    options,
+  );
+  const startHead = store.pr.headSha;
+  await run();
+
+  // First conflict run posts a conflict deferral on startHead
+  const baseSha = createBaseConflict(work, store);
+  const first = await run();
+  assert.equal(first.deferred, 1);
+  const deferralsBefore = store.comments.filter(
+    (c) => readMarker(c.body)?.kind === "conflict-fix",
+  ).length;
+  assert.equal(deferralsBefore, 1);
+
+  // Re-dispatching the same head with reason=conflict from a shallow checkout stops loudly without duplicating the deferral
+  const shallowDir = mkdtempSync(join(tmpdir(), "autoreview-conflict-shallow-deferred-"));
+  git(shallowDir, "init", "--quiet");
+  git(shallowDir, "fetch", "--quiet", "--depth", "1", `file://${origin}`, startHead, baseSha);
+  git(shallowDir, "checkout", "--quiet", "--detach", startHead);
+  options.reason = "conflict";
+  const second = await run(shallowDir);
+  assert.match(
+    second.stopped ?? "",
+    /cannot determine mergeability against main: no common merge base/,
+  );
+  assert.equal(store.statuses?.[startHead].state, "error");
+  assert.equal(
+    store.comments.filter((c) => readMarker(c.body)?.kind === "conflict-fix").length,
+    deferralsBefore,
+  );
+});
+
+test("deliberate revalidates prepared PR snapshots against refreshed target, head, and role labels", async () => {
+  // Retargeting baseRef during checkout preparation stops instead of merging the old target
+  const retargetOptions: {
+    prepared?: { headSha: string; baseRef: string; baseSha: string; conflicting?: boolean };
+  } = {};
+  const retarget = setup(
+    { review: [{ summary: "Should not run.", findings: [] }] },
+    retargetOptions,
+  );
+  retargetOptions.prepared = {
+    headSha: retarget.store.pr.headSha,
+    baseRef: "main",
+    baseSha: retarget.store.pr.baseSha,
+  };
+  retarget.store.pr.baseRef = "release";
+  const retargeted = await retarget.run();
+  assert.match(
+    retargeted.stopped ?? "",
+    /target branch changed from main to release during checkout preparation/,
+  );
+  assert.equal(retarget.calls.review, 0);
+  assert.equal(retarget.calls.fix, 0);
+
+  // Removing the autofix label during checkout preparation is honored immediately
+  const relabelOptions: {
+    prepared?: { headSha: string; baseRef: string; baseSha: string; conflicting?: boolean };
+    reason?: string;
+  } = { reason: "conflict" };
+  const relabel = setup({ review: [{ summary: "Reviewed.", findings: [] }] }, relabelOptions);
+  createBaseConflict(relabel.work, relabel.store);
+  relabelOptions.prepared = {
+    headSha: relabel.store.pr.headSha,
+    baseRef: relabel.store.pr.baseRef,
+    baseSha: relabel.store.pr.baseSha,
+  };
+  relabel.store.pr.labels = ["autoreview"];
+  const relabeled = await relabel.run();
+  assert.equal(relabeled.stopped, undefined);
+  assert.equal(relabel.calls.fix, 0);
+  assert.match(relabeled.conflictSkipped ?? "", /requires the autofix label/);
 });

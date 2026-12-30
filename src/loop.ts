@@ -35,8 +35,8 @@ export interface Agents {
 /** Everything one run needs. */
 export interface Deliberation {
   number: number;
-  /** Pre-fetched pull request snapshot matching the prepared checkout, when available. */
-  pr?: PullRequest;
+  /** Pull request revisions seeded into the prepared checkout, used to revalidate before acting. */
+  prepared?: Pick<PullRequest, "headSha" | "baseRef" | "baseSha" | "conflicting">;
   /** Optional wake-up reason, such as `"conflict"` when dispatched to resolve merge conflicts. */
   reason?: string;
   /** Additional human logins supplied by the operator, not the PR checkout. */
@@ -118,6 +118,8 @@ export interface Outcome {
   stopped?: string;
   /** Time ran out with work remaining. Unlike a stopped run, earlier pushes still dispatch. */
   paused?: string;
+  /** Why an explicit conflict wake-up left a conflict unresolved under a label or config guard. */
+  conflictSkipped?: string;
   resolved: number;
   /** Resolved threads settled by a judgement call the author hasn't looked at yet. */
   decided: number;
@@ -137,14 +139,14 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     waiting: 0,
     commits: [],
   };
-  const pr = input.pr ?? (await input.reviewer.pullRequest(number));
+  const fresh = await input.reviewer.pullRequest(number);
 
   // Only open pull requests that ask for a role; a labelled draft counts, so it can be hardened
   // before people review it
-  if (!input.force && pr.state !== "open") {
+  if (!input.force && fresh.state !== "open") {
     return { ...outcome, skipped: "the pull request is closed" };
   }
-  const roles = rolesFor(pr, input);
+  const roles = rolesFor(fresh, input);
   if (!roles.review && !roles.fix) {
     return {
       ...outcome,
@@ -153,13 +155,13 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
   }
 
   // The fixer needs a branch to push to, and container setup needs a branch of this repository
-  if (roles.fix && input.push && !pr.headBranch) {
+  if (roles.fix && input.push && !fresh.headBranch) {
     return {
       ...outcome,
       skipped: "fixes can't be pushed: the head isn't a branch of this repository",
     };
   }
-  if (input.prepareEnvironment && !pr.headBranch) {
+  if (input.prepareEnvironment && !fresh.headBranch) {
     return {
       ...outcome,
       skipped:
@@ -167,9 +169,36 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     };
   }
   if (config.waitForStack) {
-    const parent = await input.reviewer.stackParent(pr);
+    const parent = await input.reviewer.stackParent(fresh);
     if (parent !== undefined) {
       return { ...outcome, skipped: `waiting for #${parent} to merge` };
+    }
+  }
+
+  // Revalidate the checkout's prepared revisions against the freshly fetched PR: stop if the
+  // head moved or the target branch changed, and retain the prepared base SHA only when the
+  // refreshed base commit isn't present in the checkout (such as an isolated container copy).
+  let pr = fresh;
+  if (input.prepared) {
+    if (fresh.headSha !== input.prepared.headSha) {
+      return {
+        ...outcome,
+        stopped: `${fresh.headRef} moved during checkout preparation; review the new head`,
+      };
+    } else if (fresh.baseRef !== input.prepared.baseRef) {
+      return {
+        ...outcome,
+        stopped: `target branch changed from ${input.prepared.baseRef} to ${fresh.baseRef} during checkout preparation; rerun on the new target`,
+      };
+    } else if (
+      fresh.baseSha !== input.prepared.baseSha &&
+      !(await input.checkout.hasCommit(fresh.baseSha))
+    ) {
+      pr = {
+        ...fresh,
+        baseSha: input.prepared.baseSha,
+        conflicting: input.prepared.conflicting,
+      };
     }
   }
   if (input.notice) {
@@ -369,6 +398,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   // Resolve merge conflicts against the base branch first so the merge commit is reviewed
   // in the same run rather than leaving the pull request unmergeable.
   const conflict = await fixConflict(run, pr, outcome);
+  if (conflict.unresolved) {
+    outcome.conflictSkipped = conflict.unresolved;
+  }
   if (conflict.stopped) {
     return { ...outcome, stopped: conflict.stopped };
   } else if (outcome.paused) {
@@ -583,16 +615,17 @@ async function refreshGuidance(run: Run, extraPaths: string[] = []): Promise<voi
 
 /** One line on how a run ended, for its commit status. */
 function describeOutcome(outcome: Outcome): string {
+  const conflictNote = outcome.conflictSkipped ? `; ${outcome.conflictSkipped}` : "";
   if (outcome.skipped) {
     if (outcome.deferred > 0) {
-      return `No new review: ${outcome.deferred} still for the author`;
+      return `No new review: ${outcome.deferred} still for the author${conflictNote}`;
     } else if (outcome.skipped === "nothing new to review or answer") {
       return "Nothing new to review or answer";
     }
     return `Skipped: ${outcome.skipped}`;
   }
   const decided = outcome.decided > 0 ? ` (${outcome.decided} decided for you to review)` : "";
-  return `Done: ${outcome.resolved} resolved${decided}, ${outcome.deferred} for the author`;
+  return `Done: ${outcome.resolved} resolved${decided}, ${outcome.deferred} for the author${conflictNote}`;
 }
 
 /** The roles a pull request's labels ask for; forcing one with neither plays both. */

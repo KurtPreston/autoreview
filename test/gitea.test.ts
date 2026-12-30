@@ -123,6 +123,8 @@ test("pullRequest resolves the live base branch tip instead of stale base.sha", 
     "GET /repos/o/r/pulls/8": pull({ ref: "deleted", sha: "old-base" }),
     "GET /repos/o/r/pulls/9": pull({ ref: "broken", sha: "stale-broken" }),
     "GET /repos/o/r/branches/broken": new Response("boom", { status: 500 }),
+    "GET /repos/o/r/pulls/10": pull({ ref: "malformed", sha: "stale-malformed" }),
+    "GET /repos/o/r/branches/malformed": { commit: {} },
   });
 
   const live = await forge.pullRequest(7);
@@ -134,6 +136,7 @@ test("pullRequest resolves the live base branch tip instead of stale base.sha", 
   assert.equal(fallback.conflicting, undefined);
 
   await assert.rejects(() => forge.pullRequest(9), /500/);
+  await assert.rejects(() => forge.pullRequest(10), /missing commit\.id/);
 });
 
 test("review comments group into threads by path and line, oldest first", async () => {

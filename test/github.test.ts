@@ -114,6 +114,11 @@ test("pullRequest resolves the live base branch tip instead of stale base.sha an
       base: { ref: "broken", sha: "stale-broken", repo: { full_name: "o/r" } },
     },
     "GET /repos/o/r/branches/broken": new Response("boom", { status: 500 }),
+    "GET /repos/o/r/pulls/11": {
+      ...pull({ repo: { full_name: "o/r" } }),
+      base: { ref: "malformed", sha: "stale-malformed", repo: { full_name: "o/r" } },
+    },
+    "GET /repos/o/r/branches/malformed": { commit: { sha: "   " } },
   });
 
   const conflicting = await forge.pullRequest(7);
@@ -129,6 +134,7 @@ test("pullRequest resolves the live base branch tip instead of stale base.sha an
   assert.equal(fallback.conflicting, undefined);
 
   await assert.rejects(() => forge.pullRequest(10), /500/);
+  await assert.rejects(() => forge.pullRequest(11), /missing commit\.sha/);
 });
 
 test("the diff is asked for in diff format", async () => {

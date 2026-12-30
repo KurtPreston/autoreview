@@ -174,9 +174,13 @@ export class GitHub implements Forge {
       return undefined;
     }
     const branch = (await (await this.#check("GET", path, response)).json()) as {
-      commit?: { sha?: string };
+      commit?: { sha?: unknown };
     };
-    return branch.commit?.sha || undefined;
+    const sha = typeof branch?.commit?.sha === "string" ? branch.commit.sha.trim() : "";
+    if (!sha) {
+      throw new Error(`GET ${path}: branch response missing commit.sha`);
+    }
+    return sha;
   }
 
   async stackParent(pr: PullRequest): Promise<number | undefined> {

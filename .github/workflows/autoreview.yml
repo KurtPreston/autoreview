@@ -24,6 +24,10 @@ on:
         description: Pull request number to deliberate
         required: true
         type: string
+      reason:
+        description: Optional wake-up reason (such as "conflict")
+        required: false
+        type: string
 
 # Push fixes, post reviews, labels and statuses, read checks, start checks after a fix, and call the Copilot CLI
 permissions:

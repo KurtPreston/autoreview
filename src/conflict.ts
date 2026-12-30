@@ -95,16 +95,19 @@ export async function fixConflict(
   const comments = await run.reviewer.comments(run.number);
   const outstanding = outstandingConflictDeferral(comments);
 
-  // Skip if this head already has an active conflict deferral before checking unknown history
-  if (outstanding && readMarker(outstanding.body)?.head === pr.headSha) {
-    return { acted: false, deferred: true, deferredCommentId: outstanding.id };
-  } else if (mergeability.status === "unknown") {
+  // Check unknown mergeability before any same-head deferral short-circuit so explicit conflict
+  // wake-ups or forge-reported conflicts fail loudly instead of silently reusing an old handoff.
+  if (mergeability.status === "unknown") {
     const detail = `cannot determine mergeability against ${pr.baseRef}: ${mergeability.reason}`;
     run.log(detail);
     if (conflictWakeup || pr.conflicting === true) {
-      return { acted: false, stopped: detail };
+      return { acted: false, stopped: detail, deferredCommentId: outstanding?.id };
+    } else if (outstanding && readMarker(outstanding.body)?.head === pr.headSha) {
+      return { acted: false, deferred: true, deferredCommentId: outstanding.id };
     }
     return { acted: false, deferredCommentId: outstanding?.id };
+  } else if (outstanding && readMarker(outstanding.body)?.head === pr.headSha) {
+    return { acted: false, deferred: true, deferredCommentId: outstanding.id };
   }
 
   // Preserve an outstanding handoff across unrelated commits while the conflict remains, or

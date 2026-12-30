@@ -154,9 +154,13 @@ export class Gitea implements Forge {
       return undefined;
     }
     const branch = (await (await this.#check("GET", path, response)).json()) as {
-      commit?: { id?: string };
+      commit?: { id?: unknown };
     };
-    return branch.commit?.id || undefined;
+    const sha = typeof branch?.commit?.id === "string" ? branch.commit.id.trim() : "";
+    if (!sha) {
+      throw new Error(`GET ${path}: branch response missing commit.id`);
+    }
+    return sha;
   }
 
   /** The open pull request whose head is this commit, if any. */
