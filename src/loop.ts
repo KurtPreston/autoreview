@@ -35,6 +35,10 @@ export interface Agents {
 /** Everything one run needs. */
 export interface Deliberation {
   number: number;
+  /** Pull request revisions seeded into the prepared checkout, used to revalidate before acting. */
+  prepared?: Pick<PullRequest, "headSha" | "baseRef" | "baseSha">;
+  /** Optional wake-up reason, such as `"conflict"` when dispatched to resolve merge conflicts. */
+  reason?: string;
   /** Additional human logins supplied by the operator, not the PR checkout. */
   decisionMakers?: string[];
   config: Config;
@@ -114,6 +118,8 @@ export interface Outcome {
   stopped?: string;
   /** Time ran out with work remaining. Unlike a stopped run, earlier pushes still dispatch. */
   paused?: string;
+  /** Why an explicit conflict wake-up left a conflict unresolved under a label or config guard. */
+  conflictSkipped?: string;
   resolved: number;
   /** Resolved threads settled by a judgement call the author hasn't looked at yet. */
   decided: number;
@@ -168,14 +174,12 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
       return { ...outcome, skipped: `waiting for #${parent} to merge` };
     }
   }
-  if (input.notice) {
-    await postNotice(input.reviewer, number, input.notice);
-  }
 
-  // Show the run as pending on the head until it ends, however it ends
+  // Show the run as pending on the head until it ends, however it ends. Anchor on the prepared
+  // head so a revision-mismatch stop marks the prepared commit without overwriting a newer head.
   const progress = new Progress({
     forge: roles.review ? input.reviewer : input.fixer,
-    sha: pr.headSha,
+    sha: input.prepared?.headSha ?? pr.headSha,
     url: input.link,
     log: input.log,
   });
@@ -227,6 +231,13 @@ async function deliberateFrom(
   outcome: Outcome,
 ): Promise<Outcome> {
   const { number, config, checkout, roles, progress } = setUp;
+  const mismatch = await preparedMismatch(setUp.prepared, pr, checkout);
+  if (mismatch) {
+    return { ...outcome, stopped: mismatch };
+  }
+  if (setUp.notice) {
+    await postNotice(setUp.reviewer, number, setUp.notice);
+  }
   await progress.working(roles.review ? "Reviewing" : "Answering threads");
   if ((await checkout.head()) !== pr.headSha || (await checkout.dirty())) {
     throw new Error(`the checkout must be clean at the pull request's head ${pr.headSha}`);
@@ -273,6 +284,24 @@ async function deliberateFrom(
     outcome.paused = "The unfinished turn was discarded. Earlier pushes stand.";
     return checkpoint(run, pr, outcome);
   }
+}
+
+/** Revalidate the checkout's prepared revisions against the freshly fetched PR before acting. */
+async function preparedMismatch(
+  prepared: Deliberation["prepared"],
+  pr: PullRequest,
+  checkout: Checkout,
+): Promise<string | undefined> {
+  if (!prepared) {
+    return undefined;
+  } else if (pr.headSha !== prepared.headSha) {
+    return `${pr.headRef} moved during checkout preparation; review the new head`;
+  } else if (pr.baseRef !== prepared.baseRef) {
+    return `target branch changed from ${prepared.baseRef} to ${pr.baseRef} during checkout preparation; rerun on the new target`;
+  } else if (pr.baseSha !== prepared.baseSha && !(await checkout.hasCommit(pr.baseSha))) {
+    return `${pr.baseRef} moved during checkout preparation; rerun on the new base`;
+  }
+  return undefined;
 }
 
 /** Run environment setup at most once, enforcing stop and work deadlines around it. */
@@ -365,6 +394,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   // Resolve merge conflicts against the base branch first so the merge commit is reviewed
   // in the same run rather than leaving the pull request unmergeable.
   const conflict = await fixConflict(run, pr, outcome);
+  if (conflict.unresolved) {
+    outcome.conflictSkipped = conflict.unresolved;
+  }
   if (conflict.stopped) {
     return { ...outcome, stopped: conflict.stopped };
   } else if (outcome.paused) {
@@ -490,6 +522,9 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     idle: !conflict.acted && !reviewed && rounds === 0 && !ciActed && !resume && !settled,
     conflictDeferral: conflict.deferredCommentId,
   });
+  if (conflict.unresolved && outcome.skipped === "nothing new to review or answer") {
+    outcome.skipped = conflict.unresolved;
+  }
   return outcome;
 }
 
@@ -576,13 +611,17 @@ async function refreshGuidance(run: Run, extraPaths: string[] = []): Promise<voi
 
 /** One line on how a run ended, for its commit status. */
 function describeOutcome(outcome: Outcome): string {
+  const conflictNote = outcome.conflictSkipped ? `; ${outcome.conflictSkipped}` : "";
   if (outcome.skipped) {
-    return outcome.deferred > 0
-      ? `No new review: ${outcome.deferred} still for the author`
-      : "Nothing new to review or answer";
+    if (outcome.deferred > 0) {
+      return `No new review: ${outcome.deferred} still for the author${conflictNote}`;
+    } else if (outcome.skipped === "nothing new to review or answer") {
+      return "Nothing new to review or answer";
+    }
+    return `Skipped: ${outcome.skipped}`;
   }
   const decided = outcome.decided > 0 ? ` (${outcome.decided} decided for you to review)` : "";
-  return `Done: ${outcome.resolved} resolved${decided}, ${outcome.deferred} for the author`;
+  return `Done: ${outcome.resolved} resolved${decided}, ${outcome.deferred} for the author${conflictNote}`;
 }
 
 /** The roles a pull request's labels ask for; forcing one with neither plays both. */

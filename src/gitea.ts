@@ -7,7 +7,7 @@ import type {
   PullRequest,
   Thread,
 } from "./forge.ts";
-import { STATUS_CONTEXT, threadKey } from "./forge.ts";
+import { encodeRefPath, STATUS_CONTEXT, threadKey } from "./forge.ts";
 
 /** Where a repository lives on a Gitea server, and who is asking. */
 export interface GiteaOptions {
@@ -34,6 +34,7 @@ interface RawPull {
   labels: { name: string }[] | null;
   head: { ref: string; sha: string; label: string; repo_id: number };
   base: { ref: string; sha: string; repo_id: number };
+  mergeable?: boolean;
 }
 interface RawReview {
   id: number;
@@ -116,6 +117,11 @@ export class Gitea implements Forge {
   async pullRequest(number: number): Promise<PullRequest> {
     const raw = await this.#json<RawPull>("GET", `${this.#repo}/pulls/${number}`);
 
+    // Resolve the live tip of base.ref when present, since stored base.sha can lag behind it.
+    const baseSha = (await this.#branchSha(raw.base.ref)) ?? raw.base.sha;
+    // Gitea reports mergeable: false while checking as well as on conflict, so only true is definitive.
+    const conflicting = raw.mergeable === true ? false : undefined;
+
     // Gitea also treats a "WIP:" title prefix as a draft
     // A deleted head branch is reported by its pull ref
     const deleted = raw.head.ref.startsWith("refs/");
@@ -132,8 +138,29 @@ export class Gitea implements Forge {
       headBranch: deleted || raw.head.repo_id !== raw.base.repo_id ? undefined : raw.head.ref,
       headSha: raw.head.sha,
       baseRef: raw.base.ref,
-      baseSha: raw.base.sha,
+      baseSha,
+      conflicting,
     };
+  }
+
+  /** Current tip commit of a branch, or undefined if the branch no longer exists. */
+  async #branchSha(ref: string): Promise<string | undefined> {
+    if (!ref) {
+      return undefined;
+    }
+    const path = `${this.#repo}/branches/${encodeRefPath(ref)}`;
+    const response = await this.#send("GET", path);
+    if (response.status === 404) {
+      return undefined;
+    }
+    const branch = (await (await this.#check("GET", path, response)).json()) as {
+      commit?: { id?: unknown };
+    };
+    const sha = typeof branch?.commit?.id === "string" ? branch.commit.id.trim() : "";
+    if (!sha) {
+      throw new Error(`GET ${path}: branch response missing commit.id`);
+    }
+    return sha;
   }
 
   /** The open pull request whose head is this commit, if any. */

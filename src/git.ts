@@ -429,7 +429,7 @@ export class Checkout {
       const stdout = error instanceof Error && "stdout" in error ? String(error.stdout) : "";
       // Format with -z: `<tree-oid>\0<path1>\0<path2>\0...\0`
       const fields = stdout.split("\0").slice(1).filter(Boolean);
-      return [...new Set(fields)].sort();
+      return fields.length > 0 ? [...new Set(fields)].sort() : undefined;
     }
   }
 

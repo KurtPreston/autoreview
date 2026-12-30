@@ -15,6 +15,8 @@ export interface PullRequest {
   headSha: string;
   baseRef: string;
   baseSha: string;
+  /** Whether the forge reports merge conflicts against the base branch, when known. */
+  conflicting?: boolean;
 }
 
 export interface Comment {
@@ -117,4 +119,9 @@ export interface Forge {
 /** Build a thread key from where a conversation sits. */
 export function threadKey(path: string, line: number, side: "new" | "old"): string {
   return `${path}:${side === "new" ? "+" : "-"}${line}`;
+}
+
+/** Encode each slash-separated segment of a Git branch or ref name for REST paths. */
+export function encodeRefPath(ref: string): string {
+  return ref.split("/").map(encodeURIComponent).join("/");
 }

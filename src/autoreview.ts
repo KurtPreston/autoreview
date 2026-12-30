@@ -21,7 +21,7 @@ import type { DevContainer } from "./devcontainer.ts";
 const USAGE = `usage:
   autoreview run --pr <n> [--repo <dir>] [--checkout <dir>] [--dry-run] [--heavy] [--force]
                  [--trusted-config | --devcontainer] [--config <file>] [--notice <text>]
-                 [--fix-minutes <n> --work-minutes <n>]
+                 [--reason <text>] [--fix-minutes <n> --work-minutes <n>]
   autoreview threads --pr <n> [--repo <dir>]
 
   --repo      a clone of the repository (default: .), whose origin names the server
@@ -36,6 +36,7 @@ const USAGE = `usage:
               the pull request can't change the commands run on its behalf
   --config    use this file as the root config, instead of the repository's
   --notice    post this text once on the pull request, such as who runs autoreview and why
+  --reason    optional wake-up reason, such as "conflict" for a merge-conflict dispatch
   --fix-minutes, --work-minutes
               stop starting fixes, then stop agent calls and checks (set both; default unlimited)
 
@@ -58,6 +59,7 @@ async function main(): Promise<void> {
       "trusted-config": { type: "boolean", default: false },
       config: { type: "string" },
       notice: { type: "string" },
+      reason: { type: "string" },
       "fix-minutes": { type: "string" },
       "work-minutes": { type: "string" },
     },
@@ -128,6 +130,7 @@ async function main(): Promise<void> {
     source,
     detachInPlace: values.checkout !== undefined,
     sha: head.headSha,
+    baseRef: head.baseRef,
     baseSha: head.baseSha,
     devcontainer: values.devcontainer,
   });
@@ -141,7 +144,7 @@ async function main(): Promise<void> {
   try {
     // Configs come from the operator's file, the base, or the head, in that order of trust
     const trusted = values["trusted-config"];
-    if (trusted) {
+    if (trusted && !(await checkout.hasCommit(head.baseSha))) {
       await checkout.git("fetch", "--quiet", "origin", head.baseSha);
     }
     const config = values.config
@@ -156,6 +159,12 @@ async function main(): Promise<void> {
       try {
         return await deliberate({
           number: pr,
+          prepared: {
+            headSha: head.headSha,
+            baseRef: head.baseRef,
+            baseSha: head.baseSha,
+          },
+          reason: values.reason || undefined,
           decisionMakers: decisionMakers(process.env.AUTOREVIEW_DECISION_MAKERS),
           config,
           checkout,
@@ -289,13 +298,12 @@ async function prepare(options: {
   source: Checkout;
   detachInPlace: boolean;
   sha: string;
+  baseRef: string;
   baseSha: string;
   devcontainer: boolean;
 }): Promise<{ checkout: Checkout; cleanup: () => Promise<void>; container?: DevContainer }> {
-  const { source, detachInPlace, sha, baseSha } = options;
-  if (baseSha && baseSha !== sha && !(await source.hasCommit(baseSha))) {
-    await source.git("fetch", "--quiet", "origin", baseSha);
-  }
+  const { source, detachInPlace, sha, baseRef, baseSha } = options;
+  await ensureBaseCommit({ source, baseRef, baseSha, sha });
   if (options.devcontainer) {
     return projectWorkspace(source, sha, baseSha);
   } else if (detachInPlace) {
@@ -317,6 +325,34 @@ async function prepare(options: {
       }
     },
   };
+}
+
+/** Ensure the live base commit is in `source`, fetching the base branch ref before falling back to raw SHA. */
+async function ensureBaseCommit(options: {
+  source: Checkout;
+  baseRef: string;
+  baseSha: string;
+  sha: string;
+}): Promise<void> {
+  const { source, baseRef, baseSha, sha } = options;
+  if (!baseSha || baseSha === sha || (await source.hasCommit(baseSha))) {
+    return;
+  }
+  if (baseRef) {
+    try {
+      await source.git(
+        "fetch",
+        "--quiet",
+        "origin",
+        `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`,
+      );
+    } catch {
+      // Fall through to exact-SHA fetch if the branch ref could not be fetched
+    }
+  }
+  if (!(await source.hasCommit(baseSha))) {
+    await source.git("fetch", "--quiet", "origin", baseSha);
+  }
 }
 
 await main();

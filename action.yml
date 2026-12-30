@@ -28,6 +28,11 @@ inputs:
   pr:
     description: The pull request to deliberate.
     default: ${{ github.event.inputs.pr || github.event.pull_request.number || github.event.check_suite.pull_requests[0].number || github.event.workflow_run.pull_requests[0].number }}
+  reason:
+    description: >-
+      Optional wake-up reason, such as "conflict" when dispatched specifically to resolve merge
+      conflicts. Defaults to workflow_dispatch's inputs.reason when present.
+    default: ${{ github.event.inputs.reason || '' }}
   deliberate:
     description: >-
       Set to "false" to only find the pull request, as the pr output, such as in a job that
@@ -128,6 +133,7 @@ runs:
         AUTOREVIEW_EVENT_SHA: ${{ github.event.after || github.event.pull_request.head.sha }}
         AUTOREVIEW_EVENT_BEFORE: ${{ github.event.before }}
         PR: ${{ steps.find.outputs.pr }}
+        REASON: ${{ inputs.reason }}
         HEAVY: ${{ inputs.heavy }}
         FIX_MINUTES: ${{ inputs.fix-minutes }}
         WORK_MINUTES: ${{ inputs.work-minutes }}
@@ -140,6 +146,7 @@ runs:
 
         args=(run --pr "$PR" --checkout "$GITHUB_WORKSPACE")
         args+=(--fix-minutes "$FIX_MINUTES" --work-minutes "$WORK_MINUTES")
+        if [[ -n "$REASON" ]]; then args+=(--reason "$REASON"); fi
         if [[ "$DEVCONTAINER" == "true" ]]; then args+=(--devcontainer); fi
         if [[ "$HEAVY" == "true" ]]; then args+=(--heavy); fi
         # exec, so the runner's cancellation signals reach node rather than stopping only bash

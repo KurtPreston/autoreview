@@ -592,6 +592,7 @@ async function livePullRequest(config: object): Promise<{
   work: string;
   writes: Write[];
   reviews: Map<number, StubReviewComment[]>;
+  setPullBaseSha: (sha: string | undefined) => void;
 }> {
   const { origin, work } = repository();
   writeFileSync(join(work, ".autoreview.json"), JSON.stringify(config));
@@ -604,6 +605,7 @@ async function livePullRequest(config: object): Promise<{
   const writes: Write[] = [];
   let nextReviewId = 1;
   let nextCommentId = 10;
+  let staleBaseSha: string | undefined;
 
   const server = createServer(async (request, response) => {
     let text = "";
@@ -687,7 +689,7 @@ async function livePullRequest(config: object): Promise<{
         .end(JSON.stringify({ login: "fixer-bot" }));
     } else if (path === "/repos/o/r/pulls/7") {
       const head = branch(origin);
-      const baseSha = git(origin, "rev-parse", "main");
+      const baseSha = staleBaseSha ?? git(origin, "rev-parse", "main");
       execFileSync("git", ["--git-dir", origin, "update-ref", "refs/pull/7/head", head]);
       response.writeHead(200, { "Content-Type": "application/json" }).end(
         JSON.stringify({
@@ -701,6 +703,10 @@ async function livePullRequest(config: object): Promise<{
           base: { ref: "main", sha: baseSha, repo_id: 1 },
         }),
       );
+    } else if (path === "/repos/o/r/branches/main") {
+      response
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ name: "main", commit: { id: git(origin, "rev-parse", "main") } }));
     } else if (path === "/repos/o/r/pulls") {
       response.end("[]");
     } else if (path === "/repos/o/r/labels") {
@@ -730,7 +736,16 @@ async function livePullRequest(config: object): Promise<{
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { url, origin, work, writes, reviews };
+  return {
+    url,
+    origin,
+    work,
+    writes,
+    reviews,
+    setPullBaseSha: (sha) => {
+      staleBaseSha = sha;
+    },
+  };
 }
 
 test("four fixes out of five leave a red final head but a successful CLI run", async () => {
@@ -1008,5 +1023,67 @@ test("rebasing a fixer-authored tip runs a full review instead of skipping as an
   assert.ok(
     comments.some((body) => body.includes(`"kind":"summary","head":"${rebased}"`)),
     afterRebase.log(),
+  );
+});
+
+test("a conflict wake-up resolves conflicts on an already-reviewed head even when pull.base.sha is stale", async () => {
+  const { url, origin, work, writes, setPullBaseSha } = await livePullRequest({ fixChecks: false });
+  const initialBase = git(origin, "rev-parse", "main");
+  const reviewedHead = branch(origin);
+
+  // Initial review marks the current PR head as reviewed with no open threads
+  const first = start(url, work, {
+    steps: [{ stdout: JSON.stringify({ summary: "Looks good.", findings: [] }) }],
+  });
+  assert.equal(await within(first.exited, 20_000, "initial review"), 0, first.log());
+  assert.equal(branch(origin), reviewedHead);
+
+  // Advance main on origin from a separate clone so `work` does not yet have the new base commit
+  const other = join(mkdtempSync(join(tmpdir(), "autoreview-other-")), "work");
+  execFileSync("git", ["clone", "--quiet", origin, other]);
+  git(other, "config", "user.name", "Other");
+  git(other, "config", "user.email", "other@example.com");
+  git(other, "checkout", "--quiet", "main");
+  writeFileSync(join(other, "a.ts"), "export function grow(n) {\n  return n + n;\n}\n");
+  git(other, "add", "a.ts");
+  git(other, "commit", "--quiet", "-m", "Add competing grow on main");
+  git(other, "push", "--quiet", "origin", "HEAD:refs/heads/main");
+  const liveBase = git(origin, "rev-parse", "main");
+  assert.notEqual(liveBase, initialBase);
+  assert.equal(await new Checkout(work).hasCommit(liveBase), false);
+
+  // Simulate a forge whose /pulls/7 payload lags on base.sha while /branches/main has the live tip
+  setPullBaseSha(initialBase);
+
+  // Conflict wake-up fetches the live base, resolves the conflict, pushes a merge commit, and reviews it
+  const conflictRun = start(url, work, {
+    flags: ["--reason", "conflict"],
+    steps: [
+      {
+        write: { "a.ts": "export function grow(n) {\n  return n * 2 + 1;\n}\n" },
+        stage: ["a.ts"],
+        stdout: JSON.stringify({
+          action: "fix",
+          body: "Resolved conflict in a.ts.",
+          commit: "Merge main and resolve a.ts conflict",
+        }),
+      },
+      { stdout: JSON.stringify({ summary: "Conflict resolution looks clean.", findings: [] }) },
+    ],
+  });
+  assert.equal(await within(conflictRun.exited, 20_000, "conflict wake-up"), 0, conflictRun.log());
+  const mergedHead = branch(origin);
+  assert.notEqual(mergedHead, reviewedHead, conflictRun.log());
+  assert.deepEqual(
+    git(origin, "rev-list", "--parents", "-n", "1", mergedHead).split(" ").slice(1),
+    [reviewedHead, liveBase],
+  );
+  const finalStatus = writes.findLast(
+    (write) => write.path === `/repos/o/r/statuses/${mergedHead}`,
+  );
+  assert.equal(finalStatus?.body?.state, "success", conflictRun.log());
+  assert.match(
+    conflictRun.log(),
+    /resolving merge conflicts against main in 1 conflicting file: a\.ts/,
   );
 });

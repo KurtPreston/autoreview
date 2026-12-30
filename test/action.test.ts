@@ -169,6 +169,7 @@ test("cancelling the Deliberate step signals the tool, not only its shell", asyn
       GITHUB_WORKSPACE: dir,
       RUNNER_TEMP: dir,
       PR: "7",
+      REASON: "conflict",
       HEAVY: "false",
       FIX_MINUTES: "35",
       WORK_MINUTES: "45",
@@ -182,7 +183,9 @@ test("cancelling the Deliberate step signals the tool, not only its shell", asyn
   shell.kill("SIGTERM");
   await exited;
   assert.ok(existsSync(mark), "node didn't receive the signal");
-  assert.match(readFileSync(`${mark}.args`, "utf8"), /--fix-minutes\n35\n--work-minutes\n45\n/);
+  const args = readFileSync(`${mark}.args`, "utf8");
+  assert.match(args, /--fix-minutes\n35\n--work-minutes\n45\n/);
+  assert.match(args, /--reason\nconflict\n/);
 });
 
 /** Run workflowrun.ts on a Gitea 1.25 workflow_run event, against stub open pull requests. */

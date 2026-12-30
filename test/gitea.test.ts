@@ -24,6 +24,9 @@ function stub(routes: Routes): { forge: Gitea; calls: Call[] } {
       return new Response("not found", { status: 404 });
     }
     const value = routes[key];
+    if (value instanceof Response) {
+      return value;
+    }
     return new Response(typeof value === "string" ? value : JSON.stringify(value ?? {}), {
       status: 200,
     });
@@ -100,6 +103,40 @@ test("a deleted head branch, or one in a fork, can't take pushes", async () => {
   const deleted = await forge.pullRequest(7);
   assert.deepEqual([deleted.headRef, deleted.headBranch], ["ferns", undefined]);
   assert.equal((await forge.pullRequest(8)).headBranch, undefined);
+});
+
+test("pullRequest resolves the live base branch tip instead of stale base.sha", async () => {
+  const pull = (base: object, extra: object = {}) => ({
+    number: 7,
+    title: "Grow ferns",
+    body: "",
+    user: user("kurt"),
+    state: "open",
+    labels: [],
+    head: { ref: "ferns", sha: "abc", label: "ferns", repo_id: 1 },
+    base: { repo_id: 1, ...base },
+    ...extra,
+  });
+  const { forge } = stub({
+    "GET /repos/o/r/pulls/7": pull({ ref: "release/v1+2", sha: "stale-base" }, { mergeable: true }),
+    "GET /repos/o/r/branches/release/v1%2B2": { commit: { id: "live-release" } },
+    "GET /repos/o/r/pulls/8": pull({ ref: "deleted", sha: "old-base" }),
+    "GET /repos/o/r/pulls/9": pull({ ref: "broken", sha: "stale-broken" }),
+    "GET /repos/o/r/branches/broken": new Response("boom", { status: 500 }),
+    "GET /repos/o/r/pulls/10": pull({ ref: "malformed", sha: "stale-malformed" }),
+    "GET /repos/o/r/branches/malformed": { commit: {} },
+  });
+
+  const live = await forge.pullRequest(7);
+  assert.equal(live.baseSha, "live-release");
+  assert.equal(live.conflicting, false);
+
+  const fallback = await forge.pullRequest(8);
+  assert.equal(fallback.baseSha, "old-base");
+  assert.equal(fallback.conflicting, undefined);
+
+  await assert.rejects(() => forge.pullRequest(9), /500/);
+  await assert.rejects(() => forge.pullRequest(10), /missing commit\.id/);
 });
 
 test("review comments group into threads by path and line, oldest first", async () => {

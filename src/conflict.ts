@@ -48,9 +48,17 @@ export interface ConflictResult {
   commit?: string;
   /** Conflicted paths and pre-merge head when resolved, so review inspects both sides. */
   resolution?: ConflictResolution;
-  /** Set when the push was rejected because the branch moved. */
+  /** Reason a conflict wake-up left a conflict unresolved under an authorization or defer guard. */
+  unresolved?: string;
+  /** Set when the run cannot proceed safely (branch moved, or mergeability could not be verified). */
   stopped?: string;
 }
+
+/** Local mergeability check result, distinguishing confirmed clean merges from inability to check. */
+type Mergeability =
+  | { status: "clean" }
+  | { status: "conflicting"; paths: string[] }
+  | { status: "unknown"; reason: string };
 
 /**
  * Detect merge conflicts between `pr.headSha` and `pr.baseSha` and ask the fixer to resolve
@@ -64,49 +72,62 @@ export async function fixConflict(
   pr: PullRequest,
   outcome: Outcome,
 ): Promise<ConflictResult> {
+  const conflictWakeup = run.reason === "conflict";
+
   // When resolution is off, check mergeability only if there is an outstanding conflict handoff
-  // to reconcile, so ordinary reviewer-only or fixConflicts: false runs avoid merge-tree.
+  // or an explicit conflict wake-up, so ordinary reviewer-only or fixConflicts: false runs avoid merge-tree.
   if (!run.roles.fix || !run.config.fixConflicts) {
-    const outstanding = outstandingConflictDeferral(await run.reviewer.comments(run.number));
-    if (!outstanding) {
-      return { acted: false };
-    }
-    const conflicts = await currentConflicts(run, pr);
-    return conflicts?.length === 0
-      ? { acted: false }
-      : { acted: false, deferredCommentId: outstanding.id };
+    return skipDisabledConflict(run, pr, conflictWakeup);
   }
 
   // Check mergeability read-only; only a confirmed clean merge retires an outstanding handoff
-  const conflicts = await currentConflicts(run, pr);
-  if (conflicts?.length === 0) {
+  const mergeability = await checkConflicts(run, pr);
+  if (mergeability.status === "clean") {
+    if (pr.conflicting === true) {
+      const detail = `the forge reports merge conflicts against ${pr.baseRef}, but ${pr.headSha.slice(0, 7)} merges cleanly with ${pr.baseSha.slice(0, 7)}`;
+      run.log(detail);
+      if (conflictWakeup) {
+        return { acted: false, stopped: detail };
+      }
+    }
     return { acted: false };
   }
   const comments = await run.reviewer.comments(run.number);
   const outstanding = outstandingConflictDeferral(comments);
 
-  // When the merge can't be checked, carry any outstanding handoff into the summary without
-  // merging. Nothing is pushed, so the rest of the run can still go ahead.
-  if (conflicts === undefined) {
+  // Check unknown mergeability before any same-head deferral short-circuit so explicit conflict
+  // wake-ups or forge-reported conflicts fail loudly instead of silently reusing an old handoff.
+  if (mergeability.status === "unknown") {
+    const detail = `cannot determine mergeability against ${pr.baseRef}: ${mergeability.reason}`;
+    run.log(detail);
+    if (conflictWakeup || pr.conflicting === true) {
+      return { acted: false, stopped: detail, deferredCommentId: outstanding?.id };
+    } else if (outstanding && readMarker(outstanding.body)?.head === pr.headSha) {
+      return { acted: false, deferred: true, deferredCommentId: outstanding.id };
+    }
     return { acted: false, deferredCommentId: outstanding?.id };
+  } else if (outstanding && readMarker(outstanding.body)?.head === pr.headSha) {
+    return { acted: false, deferred: true, deferredCommentId: outstanding.id };
   }
 
-  // Skip if this head already has an active conflict deferral, preserve an outstanding conflict
-  // handoff across unrelated commits while the conflict remains, or skip automatic merges when
-  // the PR carries the configured defer label for an unrelated reason.
+  // Preserve an outstanding handoff across unrelated commits while the conflict remains, or
+  // skip automatic merges when the PR carries the configured defer label for another reason.
+  const conflicts = mergeability.paths;
   const conflictMarkers = comments
     .map((comment) => readMarker(comment.body))
     .filter((marker): marker is Marker => marker?.kind === "conflict-fix");
-  if (outstanding && readMarker(outstanding.body)?.head === pr.headSha) {
-    return { acted: false, deferred: true, deferredCommentId: outstanding.id };
-  }
   if (pr.labels.includes(run.config.deferLabel)) {
     if (outstanding) {
       run.log(`preserving deferred merge conflict handoff while ${run.config.deferLabel} is set`);
       return { acted: false, deferred: true, deferredCommentId: outstanding.id };
     }
     run.log(`skipping merge conflict resolution while ${run.config.deferLabel} is set`);
-    return { acted: false };
+    return {
+      acted: false,
+      unresolved: conflictWakeup
+        ? `merge conflicts against ${pr.baseRef} skipped while ${run.config.deferLabel} is set`
+        : undefined,
+    };
   }
   const chain = await ownChain(run.checkout, pr.headSha);
   const attempts = conflictMarkers.filter(
@@ -450,15 +471,60 @@ async function commitLog(
   }
 }
 
-/** Paths conflicting between head and base, or undefined when the merge can't be checked. */
-async function currentConflicts(run: Run, pr: PullRequest): Promise<string[] | undefined> {
-  if (!pr.baseSha || !(await run.checkout.hasCommit(pr.baseSha))) {
-    return undefined;
+/** Reconcile handoffs and conflict wake-ups when automatic conflict fixing is off. */
+async function skipDisabledConflict(
+  run: Run,
+  pr: PullRequest,
+  conflictWakeup: boolean,
+): Promise<ConflictResult> {
+  const outstanding = outstandingConflictDeferral(await run.reviewer.comments(run.number));
+  if (!outstanding && !conflictWakeup) {
+    return { acted: false };
   }
-  if (await run.checkout.isAncestor(pr.baseSha, pr.headSha)) {
-    return [];
+  const mergeability = await checkConflicts(run, pr);
+  if (mergeability.status === "unknown") {
+    run.log(`cannot determine mergeability against ${pr.baseRef}: ${mergeability.reason}`);
   }
-  return run.checkout.conflictingFiles(pr.headSha, pr.baseSha);
+  const unresolved =
+    conflictWakeup && (mergeability.status !== "clean" || pr.conflicting === true)
+      ? !run.roles.fix
+        ? `merge conflict resolution requires the ${run.config.fixLabel} label`
+        : "merge conflict resolution is disabled (fixConflicts is false)"
+      : undefined;
+  return {
+    acted: false,
+    deferredCommentId: mergeability.status === "clean" ? undefined : outstanding?.id,
+    unresolved,
+  };
+}
+
+/** Check mergeability between head and base, explaining why when it cannot be determined. */
+async function checkConflicts(run: Run, pr: PullRequest): Promise<Mergeability> {
+  if (!pr.baseSha) {
+    return { status: "unknown", reason: `no base commit SHA for ${pr.baseRef}` };
+  } else if (!(await run.checkout.hasCommit(pr.baseSha))) {
+    return {
+      status: "unknown",
+      reason: `base commit ${pr.baseSha.slice(0, 7)} (${pr.baseRef}) is not in the checkout`,
+    };
+  } else if (await run.checkout.isAncestor(pr.baseSha, pr.headSha)) {
+    return { status: "clean" };
+  } else if (!(await run.checkout.mergeBase(pr.headSha, pr.baseSha))) {
+    return {
+      status: "unknown",
+      reason: `no common merge base with ${pr.baseRef} (${pr.baseSha.slice(0, 7)}) in the checkout`,
+    };
+  }
+  const paths = await run.checkout.conflictingFiles(pr.headSha, pr.baseSha);
+  if (paths === undefined) {
+    return {
+      status: "unknown",
+      reason: `could not determine conflicting paths against ${pr.baseRef} (${pr.baseSha.slice(0, 7)})`,
+    };
+  } else if (paths.length === 0) {
+    return { status: "clean" };
+  }
+  return { status: "conflicting", paths };
 }
 
 /**

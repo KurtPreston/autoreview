@@ -87,6 +87,56 @@ test("a pull request is read; heads from forks or deleted repositories can't tak
   assert.equal((await forge.pullRequest(9)).headBranch, undefined);
 });
 
+test("pullRequest resolves the live base branch tip instead of stale base.sha and reads mergeability", async () => {
+  const { forge } = stub({
+    "GET /repos/o/r/pulls/7": {
+      ...pull({ repo: { full_name: "o/r" } }),
+      base: { ref: "main", sha: "stale-base", repo: { full_name: "o/r" } },
+      mergeable: false,
+      mergeable_state: "dirty",
+    },
+    "GET /repos/o/r/branches/main": { commit: { sha: "live-main" } },
+    "GET /repos/o/r/pulls/8": {
+      ...pull({ repo: { full_name: "o/r" } }),
+      base: { ref: "release/v1+2", sha: "stale-release", repo: { full_name: "o/r" } },
+      mergeable: true,
+      mergeable_state: "clean",
+    },
+    "GET /repos/o/r/branches/release/v1%2B2": { commit: { sha: "live-release" } },
+    "GET /repos/o/r/pulls/9": {
+      ...pull({ repo: { full_name: "o/r" } }),
+      base: { ref: "deleted", sha: "old-base", repo: { full_name: "o/r" } },
+      mergeable: null,
+      mergeable_state: "unknown",
+    },
+    "GET /repos/o/r/pulls/10": {
+      ...pull({ repo: { full_name: "o/r" } }),
+      base: { ref: "broken", sha: "stale-broken", repo: { full_name: "o/r" } },
+    },
+    "GET /repos/o/r/branches/broken": new Response("boom", { status: 500 }),
+    "GET /repos/o/r/pulls/11": {
+      ...pull({ repo: { full_name: "o/r" } }),
+      base: { ref: "malformed", sha: "stale-malformed", repo: { full_name: "o/r" } },
+    },
+    "GET /repos/o/r/branches/malformed": { commit: { sha: "   " } },
+  });
+
+  const conflicting = await forge.pullRequest(7);
+  assert.equal(conflicting.baseSha, "live-main");
+  assert.equal(conflicting.conflicting, true);
+
+  const clean = await forge.pullRequest(8);
+  assert.equal(clean.baseSha, "live-release");
+  assert.equal(clean.conflicting, false);
+
+  const fallback = await forge.pullRequest(9);
+  assert.equal(fallback.baseSha, "old-base");
+  assert.equal(fallback.conflicting, undefined);
+
+  await assert.rejects(() => forge.pullRequest(10), /500/);
+  await assert.rejects(() => forge.pullRequest(11), /missing commit\.sha/);
+});
+
 test("the diff is asked for in diff format", async () => {
   const { forge, calls } = stub({ "GET /repos/o/r/pulls/7": "diff --git a/x b/x\n" });
   assert.equal(await forge.diff(7), "diff --git a/x b/x\n");

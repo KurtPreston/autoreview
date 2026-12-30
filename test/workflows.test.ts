@@ -168,6 +168,13 @@ test("repository workflows and action.yml are valid YAML with closed expressions
 
   const actionText = readFileSync(join(HERE, "action.yml"), "utf8");
   assert.deepEqual(validateYaml(actionText, "action"), [], "action.yml");
+
+  // Both this repository's workflow and the GitHub template must declare workflow_dispatch.inputs.reason
+  const selfWorkflow = parseDocument(
+    readFileSync(join(HERE, ".github/workflows/autoreview.yml"), "utf8"),
+  ).toJS() as { on?: { workflow_dispatch?: { inputs?: Record<string, Record<string, unknown>> } } };
+  assert.equal(selfWorkflow.on?.workflow_dispatch?.inputs?.reason?.type, "string");
+  assert.equal(selfWorkflow.on?.workflow_dispatch?.inputs?.reason?.required, false);
 });
 
 test("workflow templates render to valid YAML across option combinations", async () => {
@@ -215,6 +222,11 @@ test("workflow templates render to valid YAML across option combinations", async
   ] as const;
   for (const [name, rendered] of githubVariants) {
     assert.deepEqual(validateYaml(rendered, "workflow"), [], `templates/github.yml (${name})`);
+    const parsed = parseDocument(rendered).toJS() as {
+      on?: { workflow_dispatch?: { inputs?: Record<string, Record<string, unknown>> } };
+    };
+    assert.equal(parsed.on?.workflow_dispatch?.inputs?.reason?.type, "string", name);
+    assert.equal(parsed.on?.workflow_dispatch?.inputs?.reason?.required, false, name);
   }
 
   const giteaVariants = [
