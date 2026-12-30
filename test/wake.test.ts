@@ -101,6 +101,7 @@ test("workflowFile extracts the workflow basename from GITHUB_WORKFLOW_REF", () 
     "custom-review.yaml",
   );
   assert.equal(workflowFile(undefined), "autoreview.yml");
+  assert.equal(workflowFile(""), "autoreview.yml");
   assert.equal(workflowFile("unexpected"), "autoreview.yml");
 });
 
@@ -121,7 +122,6 @@ test("wakeConflicts dispatches only eligible conflicting PRs and skips clean, de
     checkout,
     base: "main",
     workflow: "autoreview.yml",
-    config: DEFAULTS,
     log: (message) => logs.push(message),
   });
 
@@ -135,7 +135,7 @@ test("wakeConflicts respects fixConflicts: false, waitForStack, and dryRun", asy
   const { checkout, baseSha, conflictSha } = fixture();
   const pulls = [pr({ number: 1, headSha: conflictSha, baseSha })];
 
-  // Disabled via fixConflicts: false
+  // Disabled via operator config override (fixConflicts: false)
   const disabled = stubForge(pulls);
   assert.deepEqual(
     await wakeConflicts({
@@ -158,7 +158,6 @@ test("wakeConflicts respects fixConflicts: false, waitForStack, and dryRun", asy
       checkout,
       base: "main",
       workflow: "autoreview.yml",
-      config: DEFAULTS,
       log: () => {},
     }),
     [],
@@ -173,11 +172,164 @@ test("wakeConflicts respects fixConflicts: false, waitForStack, and dryRun", asy
       checkout,
       base: "main",
       workflow: "autoreview.yml",
-      config: DEFAULTS,
       dryRun: true,
       log: () => {},
     }),
     [1],
   );
   assert.equal(dry.dispatches.length, 0);
+});
+
+test("wakeConflicts isolates merge-tree failures so later conflicting PRs are still dispatched", async () => {
+  const { checkout, baseSha, conflictSha } = fixture();
+  // Push a second conflicting PR ref pointing at the same conflicting commit
+  git(checkout.dir, "push", "--quiet", "origin", `${conflictSha}:refs/pull/6/head`);
+  const pulls = [
+    pr({ number: 1, headSha: conflictSha, baseSha }),
+    pr({ number: 6, headSha: conflictSha, baseSha }),
+  ];
+  const { forge, dispatches } = stubForge(pulls);
+  const logs: string[] = [];
+
+  const original = checkout.conflictingFiles.bind(checkout);
+  let calls = 0;
+  checkout.conflictingFiles = async (head, base) => {
+    calls++;
+    if (calls === 1) {
+      throw new Error("git merge-tree maxBuffer length exceeded");
+    }
+    return original(head, base);
+  };
+
+  const woken = await wakeConflicts({
+    forge,
+    checkout,
+    base: "main",
+    workflow: "autoreview.yml",
+    log: (message) => logs.push(message),
+  });
+
+  assert.deepEqual(woken, [6]);
+  assert.deepEqual(dispatches, [
+    { workflow: "autoreview.yml", ref: "main", inputs: { pr: "6", reason: "conflict" } },
+  ]);
+  assert.ok(logs.some((line) => line.includes("#1") && line.includes("maxBuffer")));
+});
+
+test("wakeConflicts checks the fetched pull ref rather than a stale listed headSha", async () => {
+  const { checkout, baseSha, conflictSha, cleanSha } = fixture();
+  // List response reports stale heads: PR #1 was clean (now conflicting), PR #2 was conflicting (now clean)
+  const pulls = [
+    pr({ number: 1, headSha: cleanSha, baseSha }),
+    pr({ number: 2, headSha: conflictSha, baseSha }),
+  ];
+  const { forge, dispatches } = stubForge(pulls);
+
+  const woken = await wakeConflicts({
+    forge,
+    checkout,
+    base: "main",
+    workflow: "autoreview.yml",
+    log: () => {},
+  });
+
+  assert.deepEqual(woken, [1]);
+  assert.deepEqual(dispatches, [
+    { workflow: "autoreview.yml", ref: "main", inputs: { pr: "1", reason: "conflict" } },
+  ]);
+});
+
+test("wakeConflicts evaluates each PR head's config unless an operator config override is supplied", async () => {
+  const root = mkdtempSync(join(tmpdir(), "autoreview-wake-config-"));
+  const origin = join(root, "origin.git");
+  const work = join(root, "work");
+  execFileSync("git", ["init", "--bare", "--quiet", "-b", "main", origin]);
+  execFileSync("git", ["clone", "--quiet", origin, work]);
+  git(work, "config", "user.name", "tester");
+  git(work, "config", "user.email", "tester@example.com");
+
+  // Base disables conflict fixing in its root config
+  writeFileSync(join(work, "shared.txt"), "base\n");
+  writeFileSync(join(work, ".autoreview.json"), JSON.stringify({ fixConflicts: false }) + "\n");
+  git(work, "add", ".");
+  git(work, "commit", "--quiet", "-m", "initial with fixConflicts false");
+  git(work, "push", "--quiet", "origin", "main");
+
+  const makeConflictingPr = (
+    number: number,
+    configJson?: Record<string, unknown>,
+  ): { sha: string } => {
+    git(work, "checkout", "--quiet", "-b", `pr-${number}`, "main");
+    writeFileSync(join(work, "shared.txt"), `from pr ${number}\n`);
+    if (configJson !== undefined) {
+      writeFileSync(join(work, ".autoreview.json"), JSON.stringify(configJson) + "\n");
+    }
+    git(work, "add", ".");
+    git(work, "commit", "--quiet", "-m", `pr ${number}`);
+    const sha = git(work, "rev-parse", "HEAD");
+    git(work, "push", "--quiet", "origin", `HEAD:refs/pull/${number}/head`);
+    return { sha };
+  };
+
+  // PR #1 enables conflict fixing; PR #2 inherits false; PR #3 customizes fixLabel; PR #4 customizes deferLabel
+  const pr1 = makeConflictingPr(1, { fixConflicts: true });
+  const pr2 = makeConflictingPr(2);
+  const pr3 = makeConflictingPr(3, { fixConflicts: true, fixLabel: "bot-fix" });
+  const pr4 = makeConflictingPr(4, { fixConflicts: true, deferLabel: "hold" });
+
+  // Advance main on shared.txt and keep fixConflicts: false on base
+  git(work, "checkout", "--quiet", "main");
+  writeFileSync(join(work, "shared.txt"), "from main\n");
+  git(work, "commit", "--quiet", "-am", "main edit");
+  const baseSha = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "main");
+
+  const pulls = [
+    pr({ number: 1, headSha: pr1.sha, baseSha, labels: ["autofix"] }),
+    pr({ number: 2, headSha: pr2.sha, baseSha, labels: ["autofix"] }),
+    pr({ number: 3, headSha: pr3.sha, baseSha, labels: ["bot-fix"] }),
+    pr({ number: 4, headSha: pr4.sha, baseSha, labels: ["autofix", "hold"] }),
+  ];
+
+  // Without an operator config override, each PR's own head config decides eligibility
+  const checkout = new Checkout(work);
+  const perHead = stubForge(pulls);
+  const woken = await wakeConflicts({
+    forge: perHead.forge,
+    checkout,
+    base: "main",
+    workflow: "autoreview.yml",
+    log: () => {},
+  });
+  assert.deepEqual(woken, [1, 3]);
+
+  // Converse: when base enables fixConflicts, a PR whose head disables it is still skipped
+  writeFileSync(join(work, ".autoreview.json"), JSON.stringify({ fixConflicts: true }) + "\n");
+  git(work, "commit", "--quiet", "-am", "main enables fixConflicts");
+  const enabledBaseSha = git(work, "rev-parse", "HEAD");
+  git(work, "push", "--quiet", "origin", "main");
+  const conversePulls = pulls.map((entry) => ({ ...entry, baseSha: enabledBaseSha }));
+  const converse = stubForge(conversePulls);
+  assert.deepEqual(
+    await wakeConflicts({
+      forge: converse.forge,
+      checkout,
+      base: "main",
+      workflow: "autoreview.yml",
+      log: () => {},
+    }),
+    [1, 3],
+  );
+
+  // With an explicit operator config override, PR head configs are ignored
+  const overridden = stubForge(pulls);
+  const wokenOverridden = await wakeConflicts({
+    forge: overridden.forge,
+    checkout,
+    base: "main",
+    workflow: "autoreview.yml",
+    config: { ...DEFAULTS, fixConflicts: true },
+    log: () => {},
+  });
+  assert.deepEqual(wokenOverridden, [1, 2, 4]);
 });

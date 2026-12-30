@@ -83,15 +83,13 @@ async function main(): Promise<void> {
     const remote = findRemote(values.repo);
     const { fixer } = await forges(remote);
     const checkout = new Checkout(values.checkout ?? values.repo);
-    const config = values.config
-      ? await loadConfigFile(values.config)
-      : await loadConfig(checkout.dir);
+    const config = values.config ? await loadConfigFile(values.config) : undefined;
     const log = (message: string) => console.error(`autoreview: ${message}`);
     await wakeConflicts({
       forge: fixer,
       checkout,
       base,
-      workflow: values.workflow?.trim() || workflowFile(),
+      workflow: values.workflow?.trim() || workflowFile(process.env.GITHUB_WORKFLOW_REF),
       config,
       dryRun: values["dry-run"],
       log,

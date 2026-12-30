@@ -55,7 +55,7 @@ export interface ConflictResult {
 }
 
 /** Local mergeability check result, distinguishing confirmed clean merges from inability to check. */
-type Mergeability =
+export type Mergeability =
   | { status: "clean" }
   | { status: "conflicting"; paths: string[] }
   | { status: "unknown"; reason: string };
@@ -81,7 +81,7 @@ export async function fixConflict(
   }
 
   // Check mergeability read-only; only a confirmed clean merge retires an outstanding handoff
-  const mergeability = await checkConflicts(run, pr);
+  const mergeability = await checkConflicts(run.checkout, pr);
   if (mergeability.status === "clean") {
     if (pr.conflicting === true) {
       const detail = `the forge reports merge conflicts against ${pr.baseRef}, but ${pr.headSha.slice(0, 7)} merges cleanly with ${pr.baseSha.slice(0, 7)}`;
@@ -481,7 +481,7 @@ async function skipDisabledConflict(
   if (!outstanding && !conflictWakeup) {
     return { acted: false };
   }
-  const mergeability = await checkConflicts(run, pr);
+  const mergeability = await checkConflicts(run.checkout, pr);
   if (mergeability.status === "unknown") {
     run.log(`cannot determine mergeability against ${pr.baseRef}: ${mergeability.reason}`);
   }
@@ -499,27 +499,37 @@ async function skipDisabledConflict(
 }
 
 /** Check mergeability between head and base, explaining why when it cannot be determined. */
-async function checkConflicts(run: Run, pr: PullRequest): Promise<Mergeability> {
-  if (!pr.baseSha) {
-    return { status: "unknown", reason: `no base commit SHA for ${pr.baseRef}` };
-  } else if (!(await run.checkout.hasCommit(pr.baseSha))) {
+export async function checkConflicts(
+  checkout: Checkout,
+  { headSha, baseSha, baseRef }: { headSha: string; baseSha: string; baseRef: string },
+): Promise<Mergeability> {
+  if (!baseSha) {
+    return { status: "unknown", reason: `no base commit SHA for ${baseRef}` };
+  } else if (!(await checkout.hasCommit(baseSha))) {
     return {
       status: "unknown",
-      reason: `base commit ${pr.baseSha.slice(0, 7)} (${pr.baseRef}) is not in the checkout`,
+      reason: `base commit ${baseSha.slice(0, 7)} (${baseRef}) is not in the checkout`,
     };
-  } else if (await run.checkout.isAncestor(pr.baseSha, pr.headSha)) {
-    return { status: "clean" };
-  } else if (!(await run.checkout.mergeBase(pr.headSha, pr.baseSha))) {
+  } else if (!headSha) {
+    return { status: "unknown", reason: "no head commit SHA" };
+  } else if (!(await checkout.hasCommit(headSha))) {
     return {
       status: "unknown",
-      reason: `no common merge base with ${pr.baseRef} (${pr.baseSha.slice(0, 7)}) in the checkout`,
+      reason: `head commit ${headSha.slice(0, 7)} is not in the checkout`,
+    };
+  } else if (await checkout.isAncestor(baseSha, headSha)) {
+    return { status: "clean" };
+  } else if (!(await checkout.mergeBase(headSha, baseSha))) {
+    return {
+      status: "unknown",
+      reason: `no common merge base with ${baseRef} (${baseSha.slice(0, 7)}) in the checkout`,
     };
   }
-  const paths = await run.checkout.conflictingFiles(pr.headSha, pr.baseSha);
+  const paths = await checkout.conflictingFiles(headSha, baseSha);
   if (paths === undefined) {
     return {
       status: "unknown",
-      reason: `could not determine conflicting paths against ${pr.baseRef} (${pr.baseSha.slice(0, 7)})`,
+      reason: `could not determine conflicting paths against ${baseRef} (${baseSha.slice(0, 7)})`,
     };
   } else if (paths.length === 0) {
     return { status: "clean" };
