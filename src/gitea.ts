@@ -119,6 +119,19 @@ export class Gitea implements Forge {
 
     // Resolve the live tip of base.ref when present, since stored base.sha can lag behind it.
     const baseSha = (await this.#branchSha(raw.base.ref)) ?? raw.base.sha;
+    return this.#toPullRequest(raw, baseSha);
+  }
+
+  async openPullRequests(base: string): Promise<PullRequest[]> {
+    const pulls = (await this.#pages<RawPull>(`${this.#repo}/pulls`)).filter(
+      (pull) => pull.state === "open" && pull.base.ref === base,
+    );
+    const baseSha = pulls.length > 0 ? await this.#branchSha(base) : undefined;
+    return pulls.map((raw) => this.#toPullRequest(raw, baseSha ?? raw.base.sha));
+  }
+
+  /** Convert a Gitea REST pull request payload into the forge's PullRequest shape. */
+  #toPullRequest(raw: RawPull, baseSha: string): PullRequest {
     // Gitea reports mergeable: false while checking as well as on conflict, so only true is definitive.
     const conflicting = raw.mergeable === true ? false : undefined;
 
@@ -296,9 +309,9 @@ export class Gitea implements Forge {
     );
   }
 
-  async dispatch(workflow: string, ref: string): Promise<void> {
+  async dispatch(workflow: string, ref: string, inputs?: Record<string, string>): Promise<void> {
     const path = `${this.#repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
-    await this.#request("POST", path, { ref });
+    await this.#request("POST", path, inputs ? { ref, inputs } : { ref });
   }
 
   async setStatus(sha: string, status: CommitStatus): Promise<void> {

@@ -110,11 +110,22 @@ runs:
 
     # Let the posting identity fetch and push, and sign commits as it
     - name: Set up git
-      if: inputs.deliberate != 'false' && steps.find.outputs.pr != ''
+      if: inputs.deliberate != 'false' && (steps.find.outputs.pr != '' || github.event_name == 'push')
       shell: bash
       env:
         PUSH_TOKEN: ${{ inputs.fixer-token || inputs.token }}
       run: '"$GITHUB_ACTION_PATH/setup-git.sh"'
+
+    # On a push to a base branch, wake autofix pull requests that now conflict with it
+    - name: Wake conflicting pull requests
+      if: inputs.deliberate != 'false' && github.event_name == 'push'
+      shell: bash
+      env:
+        AUTOREVIEW_REVIEWER_TOKEN: ${{ inputs.reviewer-token }}
+        AUTOREVIEW_FIXER_TOKEN: ${{ inputs.fixer-token }}
+        GITEA_TOKEN: ${{ inputs.token }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: exec node --use-system-ca "$GITHUB_ACTION_PATH/src/autoreview.ts" wake --checkout "$GITHUB_WORKSPACE"
 
     # Deliberate; the tool skips pull requests without either label, and its own pushes
     - name: Deliberate

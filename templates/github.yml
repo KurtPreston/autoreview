@@ -2,11 +2,14 @@
 # "autofix" a fixer that fixes, replies or defers to the author. Added by autoreview's add.sh.
 # It posts and pushes as github-actions[bot].
 name: Autoreview
-run-name: "${{ github.event_name == 'workflow_dispatch' && format('Autoreview (dispatch PR #{0})', inputs.pr) || 'Autoreview' }}"
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('Autoreview (dispatch PR #{0})', inputs.pr) || github.event_name == 'push' && format('Autoreview (wake conflicts on {0})', github.ref_name) || 'Autoreview' }}"
 
 on:
   pull_request:
     types: [opened, labeled, synchronize, reopened, ready_for_review, edited]
+  # A base branch moved; wake autofix pull requests that now conflict with it
+  push:
+    branches: [main, master]
   # Another bot or person reviewed; reviews posted with the workflow's token start no runs
   pull_request_review:
     types: [submitted]
@@ -34,26 +37,40 @@ permissions:
   checks: read
   statuses: write
 {{copilotPermission}}
-# One run per pull request at a time; a newer one waits rather than cancelling
-concurrency:
-  group: autoreview-${{ inputs.pr || github.event.pull_request.number || github.event.check_suite.pull_requests[0].number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
-  cancel-in-progress: false
-
 jobs:
+  # When a base branch advances, dispatch Autoreview for each conflicting autofix pull request
+  wake:
+    if: github.event_name == 'push'
+    concurrency:
+      group: autoreview-wake-${{ github.ref_name }}
+      cancel-in-progress: true
+    runs-on: {{runsOn}}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: {{uses}}
+
   autoreview:
     # Skip forks, whose heads the workflow's token can't push to; on check_suite/workflow_run/workflow_dispatch, the tool checks labels and forks
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.pr != '') ||
-      (github.event_name == 'check_suite' &&
-        github.event.check_suite.conclusion == 'failure' &&
-        github.event.check_suite.pull_requests[0] != null) ||
-      (github.event_name == 'workflow_run' &&
-        github.event.workflow_run.conclusion == 'failure' &&
-        github.event.workflow_run.pull_requests[0] != null) ||
-      ((github.event.action != 'edited' || github.event.changes.base != null) &&
-        (contains(github.event.pull_request.labels.*.name, 'autoreview') ||
-        contains(github.event.pull_request.labels.*.name, 'autofix')) &&
-        github.event.pull_request.head.repo.full_name == github.repository)
+      github.event_name != 'push' && (
+        (github.event_name == 'workflow_dispatch' && inputs.pr != '') ||
+        (github.event_name == 'check_suite' &&
+          github.event.check_suite.conclusion == 'failure' &&
+          github.event.check_suite.pull_requests[0] != null) ||
+        (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'failure' &&
+          github.event.workflow_run.pull_requests[0] != null) ||
+        ((github.event.action != 'edited' || github.event.changes.base != null) &&
+          (contains(github.event.pull_request.labels.*.name, 'autoreview') ||
+          contains(github.event.pull_request.labels.*.name, 'autofix')) &&
+          github.event.pull_request.head.repo.full_name == github.repository))
+    # One run per pull request at a time; a newer one waits rather than cancelling
+    concurrency:
+      group: autoreview-${{ inputs.pr || github.event.pull_request.number || github.event.check_suite.pull_requests[0].number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+      cancel-in-progress: false
     runs-on: {{runsOn}}
     timeout-minutes: 120
     steps:
