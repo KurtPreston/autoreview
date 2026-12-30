@@ -36,7 +36,7 @@ export interface Agents {
 export interface Deliberation {
   number: number;
   /** Pull request revisions seeded into the prepared checkout, used to revalidate before acting. */
-  prepared?: Pick<PullRequest, "headSha" | "baseRef" | "baseSha" | "conflicting">;
+  prepared?: Pick<PullRequest, "headSha" | "baseRef" | "baseSha">;
   /** Optional wake-up reason, such as `"conflict"` when dispatched to resolve merge conflicts. */
   reason?: string;
   /** Additional human logins supplied by the operator, not the PR checkout. */
@@ -139,14 +139,14 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     waiting: 0,
     commits: [],
   };
-  const fresh = await input.reviewer.pullRequest(number);
+  const pr = await input.reviewer.pullRequest(number);
 
   // Only open pull requests that ask for a role; a labelled draft counts, so it can be hardened
   // before people review it
-  if (!input.force && fresh.state !== "open") {
+  if (!input.force && pr.state !== "open") {
     return { ...outcome, skipped: "the pull request is closed" };
   }
-  const roles = rolesFor(fresh, input);
+  const roles = rolesFor(pr, input);
   if (!roles.review && !roles.fix) {
     return {
       ...outcome,
@@ -155,13 +155,13 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
   }
 
   // The fixer needs a branch to push to, and container setup needs a branch of this repository
-  if (roles.fix && input.push && !fresh.headBranch) {
+  if (roles.fix && input.push && !pr.headBranch) {
     return {
       ...outcome,
       skipped: "fixes can't be pushed: the head isn't a branch of this repository",
     };
   }
-  if (input.prepareEnvironment && !fresh.headBranch) {
+  if (input.prepareEnvironment && !pr.headBranch) {
     return {
       ...outcome,
       skipped:
@@ -169,46 +169,17 @@ export async function deliberate(input: Deliberation): Promise<Outcome> {
     };
   }
   if (config.waitForStack) {
-    const parent = await input.reviewer.stackParent(fresh);
+    const parent = await input.reviewer.stackParent(pr);
     if (parent !== undefined) {
       return { ...outcome, skipped: `waiting for #${parent} to merge` };
     }
   }
 
-  // Revalidate the checkout's prepared revisions against the freshly fetched PR: stop if the
-  // head moved or the target branch changed, and retain the prepared base SHA only when the
-  // refreshed base commit isn't present in the checkout (such as an isolated container copy).
-  let pr = fresh;
-  if (input.prepared) {
-    if (fresh.headSha !== input.prepared.headSha) {
-      return {
-        ...outcome,
-        stopped: `${fresh.headRef} moved during checkout preparation; review the new head`,
-      };
-    } else if (fresh.baseRef !== input.prepared.baseRef) {
-      return {
-        ...outcome,
-        stopped: `target branch changed from ${input.prepared.baseRef} to ${fresh.baseRef} during checkout preparation; rerun on the new target`,
-      };
-    } else if (
-      fresh.baseSha !== input.prepared.baseSha &&
-      !(await input.checkout.hasCommit(fresh.baseSha))
-    ) {
-      pr = {
-        ...fresh,
-        baseSha: input.prepared.baseSha,
-        conflicting: input.prepared.conflicting,
-      };
-    }
-  }
-  if (input.notice) {
-    await postNotice(input.reviewer, number, input.notice);
-  }
-
-  // Show the run as pending on the head until it ends, however it ends
+  // Show the run as pending on the head until it ends, however it ends. Anchor on the prepared
+  // head so a revision-mismatch stop marks the prepared commit without overwriting a newer head.
   const progress = new Progress({
     forge: roles.review ? input.reviewer : input.fixer,
-    sha: pr.headSha,
+    sha: input.prepared?.headSha ?? pr.headSha,
     url: input.link,
     log: input.log,
   });
@@ -260,6 +231,13 @@ async function deliberateFrom(
   outcome: Outcome,
 ): Promise<Outcome> {
   const { number, config, checkout, roles, progress } = setUp;
+  const mismatch = await preparedMismatch(setUp.prepared, pr, checkout);
+  if (mismatch) {
+    return { ...outcome, stopped: mismatch };
+  }
+  if (setUp.notice) {
+    await postNotice(setUp.reviewer, number, setUp.notice);
+  }
   await progress.working(roles.review ? "Reviewing" : "Answering threads");
   if ((await checkout.head()) !== pr.headSha || (await checkout.dirty())) {
     throw new Error(`the checkout must be clean at the pull request's head ${pr.headSha}`);
@@ -306,6 +284,24 @@ async function deliberateFrom(
     outcome.paused = "The unfinished turn was discarded. Earlier pushes stand.";
     return checkpoint(run, pr, outcome);
   }
+}
+
+/** Revalidate the checkout's prepared revisions against the freshly fetched PR before acting. */
+async function preparedMismatch(
+  prepared: Deliberation["prepared"],
+  pr: PullRequest,
+  checkout: Checkout,
+): Promise<string | undefined> {
+  if (!prepared) {
+    return undefined;
+  } else if (pr.headSha !== prepared.headSha) {
+    return `${pr.headRef} moved during checkout preparation; review the new head`;
+  } else if (pr.baseRef !== prepared.baseRef) {
+    return `target branch changed from ${prepared.baseRef} to ${pr.baseRef} during checkout preparation; rerun on the new target`;
+  } else if (pr.baseSha !== prepared.baseSha && !(await checkout.hasCommit(pr.baseSha))) {
+    return `${pr.baseRef} moved during checkout preparation; rerun on the new base`;
+  }
+  return undefined;
 }
 
 /** Run environment setup at most once, enforcing stop and work deadlines around it. */

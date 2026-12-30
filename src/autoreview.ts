@@ -163,7 +163,6 @@ async function main(): Promise<void> {
             headSha: head.headSha,
             baseRef: head.baseRef,
             baseSha: head.baseSha,
-            conflicting: head.conflicting,
           },
           reason: values.reason || undefined,
           decisionMakers: decisionMakers(process.env.AUTOREVIEW_DECISION_MAKERS),

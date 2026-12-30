@@ -1992,17 +1992,22 @@ test("unknown mergeability on a conflict wake-up fails loudly even when the same
   );
 });
 
-test("deliberate revalidates prepared PR snapshots against refreshed target, head, and role labels", async () => {
-  // Retargeting baseRef during checkout preparation stops instead of merging the old target
+test("deliberate revalidates prepared PR snapshots against refreshed target, base, head, and role labels", async () => {
+  // Retargeting baseRef during checkout preparation stops and replaces a prior success status with error
   const retargetOptions: {
-    prepared?: { headSha: string; baseRef: string; baseSha: string; conflicting?: boolean };
+    prepared?: { headSha: string; baseRef: string; baseSha: string };
   } = {};
   const retarget = setup(
-    { review: [{ summary: "Should not run.", findings: [] }] },
+    { review: [{ summary: "Initial review looks good.", findings: [] }] },
     retargetOptions,
   );
+  const retargetHead = retarget.store.pr.headSha;
+  await retarget.run();
+  assert.equal(retarget.calls.review, 1);
+  assert.equal(retarget.store.statuses?.[retargetHead].state, "success");
+
   retargetOptions.prepared = {
-    headSha: retarget.store.pr.headSha,
+    headSha: retargetHead,
     baseRef: "main",
     baseSha: retarget.store.pr.baseSha,
   };
@@ -2012,12 +2017,93 @@ test("deliberate revalidates prepared PR snapshots against refreshed target, hea
     retargeted.stopped ?? "",
     /target branch changed from main to release during checkout preparation/,
   );
-  assert.equal(retarget.calls.review, 0);
+  assert.equal(retarget.calls.review, 1);
   assert.equal(retarget.calls.fix, 0);
+  assert.equal(retarget.store.statuses?.[retargetHead].state, "error");
+  assert.equal(
+    retarget.store.statuses?.[retargetHead].description,
+    `Stopped: ${retargeted.stopped}`,
+  );
+
+  // Base advancing during preparation to a missing conflicting commit stops instead of reporting idle success
+  const baseMoveOptions: {
+    prepared?: { headSha: string; baseRef: string; baseSha: string };
+    reason?: string;
+  } = {};
+  const baseMove = setup(
+    { review: [{ summary: "Initial review looks good.", findings: [] }] },
+    baseMoveOptions,
+  );
+  const baseMoveHead = baseMove.store.pr.headSha;
+  const cleanPreparedBase = baseMove.store.pr.baseSha;
+  await baseMove.run();
+  assert.equal(baseMove.calls.review, 1);
+  assert.equal(baseMove.store.statuses?.[baseMoveHead].state, "success");
+
+  // Advance main in a separate clone so the newer conflicting commit is absent from baseMove.work
+  const remoteClone = mkdtempSync(join(tmpdir(), "autoreview-conflict-remote-base-"));
+  git(remoteClone, "clone", "--quiet", `file://${baseMove.origin}`, ".");
+  git(remoteClone, "config", "user.name", "Test");
+  git(remoteClone, "config", "user.email", "test@example.com");
+  git(remoteClone, "checkout", "--quiet", "main");
+  writeFileSync(join(remoteClone, TARGET), "export function grow(n) {\n  return n + n;\n}\n");
+  git(remoteClone, "add", TARGET);
+  git(remoteClone, "commit", "--quiet", "-m", "Conflicting update on main");
+  const missingNewerBase = git(remoteClone, "rev-parse", "HEAD");
+  git(remoteClone, "push", "--quiet", "origin", "main");
+  assert.equal(await new Checkout(baseMove.work).hasCommit(missingNewerBase), false);
+
+  baseMoveOptions.reason = "conflict";
+  baseMoveOptions.prepared = {
+    headSha: baseMoveHead,
+    baseRef: "main",
+    baseSha: cleanPreparedBase,
+  };
+  baseMove.store.pr.baseSha = missingNewerBase;
+  baseMove.store.pr.conflicting = true;
+  const baseMoved = await baseMove.run();
+  assert.match(
+    baseMoved.stopped ?? "",
+    /main moved during checkout preparation; rerun on the new base/,
+  );
+  assert.equal(baseMoved.skipped, undefined);
+  assert.equal(baseMove.calls.review, 1);
+  assert.equal(baseMove.calls.fix, 0);
+  assert.equal(baseMove.store.statuses?.[baseMoveHead].state, "error");
+  assert.equal(
+    baseMove.store.statuses?.[baseMoveHead].description,
+    `Stopped: ${baseMoved.stopped}`,
+  );
+
+  // Head moving during checkout preparation reports the error status on the prepared head, not the new head
+  const headMoveOptions: {
+    prepared?: { headSha: string; baseRef: string; baseSha: string };
+  } = {};
+  const headMove = setup(
+    { review: [{ summary: "Should not run.", findings: [] }] },
+    headMoveOptions,
+  );
+  const preparedHead = headMove.store.pr.headSha;
+  const newerHead = "1".repeat(40);
+  headMoveOptions.prepared = {
+    headSha: preparedHead,
+    baseRef: "main",
+    baseSha: headMove.store.pr.baseSha,
+  };
+  headMove.store.pr.headSha = newerHead;
+  const headMoved = await headMove.run();
+  assert.match(
+    headMoved.stopped ?? "",
+    /ferns moved during checkout preparation; review the new head/,
+  );
+  assert.equal(headMove.calls.review, 0);
+  assert.equal(headMove.calls.fix, 0);
+  assert.equal(headMove.store.statuses?.[preparedHead].state, "error");
+  assert.equal(headMove.store.statuses?.[newerHead], undefined);
 
   // Removing the autofix label during checkout preparation is honored immediately
   const relabelOptions: {
-    prepared?: { headSha: string; baseRef: string; baseSha: string; conflicting?: boolean };
+    prepared?: { headSha: string; baseRef: string; baseSha: string };
     reason?: string;
   } = { reason: "conflict" };
   const relabel = setup({ review: [{ summary: "Reviewed.", findings: [] }] }, relabelOptions);
