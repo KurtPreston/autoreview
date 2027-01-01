@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MemoryForge } from "../src/memory.ts";
+import { DiffTooLargeError } from "../src/forge.ts";
+import { MemoryForge, snapshot } from "../src/memory.ts";
 import type { Answer } from "../src/schemas.ts";
 import {
   FILE,
@@ -141,4 +142,31 @@ test("in a dry run, a verify finding on a line a fix added is posted inline", as
   assert.match(git(s.work, "ls-remote", "origin", "ferns"), new RegExp(`^${s.store.pr.headSha}`));
   assert.ok(s.store.threads.some((t) => t.key === key));
   assert.ok(s.store.threads.some((t) => t.key === "a.ts:+6"));
+});
+
+test("when the forge diff is too large, the loop falls back to local git diff and posts findings in the summary", async () => {
+  const s = setup({
+    review: [{ summary: "Found one bug.", findings: [finding] }],
+  });
+  s.store.diffUnavailable = true;
+  s.store.diff = "";
+
+  const outcome = await s.run();
+  assert.equal(outcome.skipped, undefined);
+  assert.equal(s.calls.review, 1);
+  assert.match(s.reviews[0], /\+  return n \* 2;/);
+  assert.equal(s.store.threads.length, 0);
+  const review = s.store.comments.find((c) => c.body.includes('"kind":"review"'));
+  assert.match(review?.body ?? "", /Outside the diff, for the author:[\s\S]*`a\.ts:2`/);
+});
+
+test("snapshot records diffUnavailable when the forge refuses a large diff", async () => {
+  const s = setup({});
+  s.store.diffUnavailable = true;
+  const source = new MemoryForge(s.store, "bot");
+
+  const snap = await snapshot(source, 7);
+  assert.equal(snap.diffUnavailable, true);
+  assert.equal(snap.diff, "");
+  await assert.rejects(new MemoryForge(snap, "bot").diff(), DiffTooLargeError);
 });

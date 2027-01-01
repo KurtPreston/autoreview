@@ -32,6 +32,4 @@ Answer with only this JSON object, with one entry per thread below, using its ke
 
 ## Changes since {{baseSha}}
 
-```diff
 {{changes}}
-```

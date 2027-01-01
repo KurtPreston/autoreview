@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DiffTooLargeError } from "../src/forge.ts";
+import { changedFiles, diffLines } from "../src/git.ts";
 import { ACTIONS_BOT, GitHub } from "../src/github.ts";
 
 /** A recorded request, and a stub server answering by method and path. */
@@ -520,4 +522,115 @@ test("failedChecks falls back to check output text when job logs can't be read",
   const failed = await forge.failedChecks("abc");
   assert.equal(failed.length, 1);
   assert.equal(failed[0].output, "summary output");
+});
+
+test("diff falls back to paginated /files when GitHub returns 406", async () => {
+  const page1 = [
+    {
+      filename: "added.ts",
+      status: "added",
+      patch: "@@ -0,0 +1,2 @@\n+export const a = 1;\n+export const b = 2;",
+    },
+    {
+      filename: "gone.ts",
+      status: "removed",
+      patch: "@@ -1,1 +0,0 @@\n-old",
+    },
+    {
+      filename: "new name.ts",
+      previous_filename: "old name.ts",
+      status: "renamed",
+      patch: "@@ -1,1 +1,1 @@\n-before\n+after",
+    },
+    {
+      filename: "moved-only.ts",
+      previous_filename: "orig-only.ts",
+      status: "renamed",
+    },
+    {
+      filename: "huge.bin",
+      status: "modified",
+    },
+    {
+      filename: 'café "quoted".ts',
+      status: "modified",
+      patch: "@@ -1,1 +1,2 @@\n keep\n+added",
+    },
+    ...Array.from({ length: 94 }, (_, i) => ({
+      filename: `gen/file-${i}.ts`,
+      status: "modified",
+      patch: `@@ -1,1 +1,1 @@\n-old ${i}\n+new ${i}`,
+    })),
+  ];
+  const { forge } = stub({
+    "GET /repos/o/r/pulls/7": new Response(
+      JSON.stringify({ message: "Sorry, the diff exceeded the maximum number of lines (20000)" }),
+      { status: 406 },
+    ),
+    "GET /repos/o/r/pulls/7/files?per_page=100&page=1": page1,
+    "GET /repos/o/r/pulls/7/files?per_page=100&page=2": [
+      {
+        filename: "page2.ts",
+        status: "added",
+        patch: "@@ -0,0 +1,1 @@\n+tail",
+      },
+    ],
+  });
+
+  const diff = await forge.diff(7);
+  const files = new Set(changedFiles(diff));
+  for (const expected of [
+    "added.ts",
+    "gone.ts",
+    "old name.ts",
+    "new name.ts",
+    "orig-only.ts",
+    "moved-only.ts",
+    "huge.bin",
+    'café "quoted".ts',
+    "gen/file-0.ts",
+    "gen/file-93.ts",
+    "page2.ts",
+  ]) {
+    assert.ok(files.has(expected), `expected changedFiles to include ${expected}`);
+  }
+
+  const lines = diffLines(diff);
+  assert.deepEqual([...(lines.get("added.ts") ?? [])], [1, 2]);
+  assert.deepEqual([...(lines.get("new name.ts") ?? [])], [1]);
+  assert.deepEqual([...(lines.get('café "quoted".ts') ?? [])], [1, 2]);
+  assert.deepEqual([...(lines.get("page2.ts") ?? [])], [1]);
+  assert.equal(lines.has("gone.ts"), false);
+  assert.equal(lines.has("moved-only.ts"), false);
+  assert.equal(lines.has("huge.bin"), false);
+});
+
+test("diff throws DiffTooLargeError when /files returns 422 or exceeds the 3000-file cap", async () => {
+  const { forge: rejected } = stub({
+    "GET /repos/o/r/pulls/7": new Response("too large", { status: 406 }),
+    "GET /repos/o/r/pulls/7/files?per_page=100&page=1": new Response("too large", { status: 422 }),
+  });
+  await assert.rejects(rejected.diff(7), DiffTooLargeError);
+
+  const fullPage = Array.from({ length: 100 }, (_, i) => ({
+    filename: `f-${i}.ts`,
+    status: "modified",
+  }));
+  const cappedRoutes: Routes = {
+    "GET /repos/o/r/pulls/8": (call: Call) =>
+      call.accept === "application/vnd.github.diff"
+        ? new Response("too large", { status: 406 })
+        : { ...pull({ repo: { full_name: "o/r" } }), number: 8, changed_files: 3001 },
+    "GET /repos/o/r/pulls/9": (call: Call) =>
+      call.accept === "application/vnd.github.diff"
+        ? new Response("too large", { status: 406 })
+        : { ...pull({ repo: { full_name: "o/r" } }), number: 9, changed_files: 3000 },
+  };
+  for (let page = 1; page <= 30; page++) {
+    cappedRoutes[`GET /repos/o/r/pulls/8/files?per_page=100&page=${page}`] = fullPage;
+    cappedRoutes[`GET /repos/o/r/pulls/9/files?per_page=100&page=${page}`] = fullPage;
+  }
+  const { forge: capped } = stub(cappedRoutes);
+  await assert.rejects(capped.diff(8), DiffTooLargeError);
+  assert.ok((await capped.diff(9)).includes("diff --git a/f-0.ts b/f-0.ts"));
 });

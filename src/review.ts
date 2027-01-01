@@ -1,14 +1,29 @@
 /** The reviewer's passes: rechecking deferrals against new commits, and reviewing them. */
 import type { ConflictResolution } from "./conflict.ts";
 import { collectDecisions } from "./decisions.ts";
-import type { Comment, NewComment, PullRequest, Thread } from "./forge.ts";
+import { formatDiff } from "./diff.ts";
+import {
+  DiffTooLargeError,
+  type Comment,
+  type NewComment,
+  type PullRequest,
+  type Thread,
+} from "./forge.ts";
 import { changedFiles, diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
-import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
+import { common, guidanceFor, modeText, render } from "./prompts.ts";
 import type { Finding } from "./schemas.ts";
 import { opener, status } from "./status.ts";
-import { closedEarly, describe, DIFF_LIMIT, forAuthor, sameLatest, tidy } from "./threads.ts";
+import {
+  closedEarly,
+  describe,
+  DIFF_LIMIT,
+  forAuthor,
+  pullRequestDiff,
+  sameLatest,
+  tidy,
+} from "./threads.ts";
 
 const MAX_FINDINGS = 10;
 const CONFLICT_DIFF_LIMIT = DIFF_LIMIT / 2;
@@ -122,7 +137,7 @@ export async function newChanges(
   // Since the last run, only the new commits, in files the pull request changes (so a merge
   // from the base isn't reviewed as its own), plus any paths resolved in a merge conflict;
   // everything if history was rewritten
-  const whole = await run.reviewer.diff(run.number);
+  const whole = await pullRequestDiff(run, pr);
   // A restack can leave the old head readable but no longer in the branch's history.
   if (sameBase && last && /^[0-9a-f]{40,64}$/.test(last)) {
     const files = [...new Set([...changedFiles(whole), ...(resolution?.paths ?? [])])];
@@ -191,7 +206,7 @@ export async function recheck(
       )
       .join("\n\n"),
     baseSha: last,
-    changes: clip(diff, DIFF_LIMIT, `run git diff ${last}..HEAD for the rest`),
+    changes: formatDiff(diff, { limit: DIFF_LIMIT, range: `${last}..HEAD` }),
   });
   const verification = await run.agents.verify(
     task,
@@ -296,11 +311,10 @@ export async function reviewNew(
     baseSha: last ?? pr.baseSha,
     maxFindings: MAX_FINDINGS,
     conflict: conflictSection(pr, conflict),
-    diff: clip(
-      diff,
-      DIFF_LIMIT,
-      `run git diff ${last ?? pr.baseSha}${roundChanges ? ".." : "..."}HEAD for the rest`,
-    ),
+    diff: formatDiff(diff, {
+      limit: DIFF_LIMIT,
+      range: `${last ?? pr.baseSha}${roundChanges ? ".." : "..."}HEAD`,
+    }),
   });
   const review = await run.agents.review(task);
   await tidy(run);
@@ -366,7 +380,17 @@ export async function postFindings(
 
   // A review comment can only sit on a line the pull request's own diff shows, which lines
   // that only a merge from the base changed aren't, though the diff being reviewed may show them
-  const shown = findings.length > 0 ? diffLines(await run.reviewer.diff(run.number)) : new Map();
+  let shown = new Map<string, Set<number>>();
+  if (findings.length > 0) {
+    try {
+      shown = diffLines(await run.reviewer.diff(run.number));
+    } catch (error) {
+      if (!(error instanceof DiffTooLargeError)) {
+        throw error;
+      }
+      run.log("forge diff is too large; posting findings in the summary instead of inline");
+    }
+  }
   const comments: NewComment[] = [];
   const notes: string[] = [];
   const unshown: string[] = [];
@@ -450,18 +474,16 @@ function conflictSection(pr: PullRequest, conflict?: ConflictDiff): string {
   }
   const paths = conflict.paths.map((path) => `- \`${path}\``).join("\n");
   const againstHead = conflict.againstHead.trim()
-    ? `\`\`\`diff\n${clip(
-        conflict.againstHead,
-        CONFLICT_DIFF_LIMIT,
-        `run git diff ${conflict.from}..HEAD for the rest`,
-      )}\n\`\`\``
+    ? formatDiff(conflict.againstHead, {
+        limit: CONFLICT_DIFF_LIMIT,
+        range: `${conflict.from}..HEAD`,
+      })
     : "No differences (matches the pre-merge head on these paths).";
   const againstBase = conflict.againstBase.trim()
-    ? `\`\`\`diff\n${clip(
-        conflict.againstBase,
-        CONFLICT_DIFF_LIMIT,
-        `run git diff ${conflict.base}..HEAD for the rest`,
-      )}\n\`\`\``
+    ? formatDiff(conflict.againstBase, {
+        limit: CONFLICT_DIFF_LIMIT,
+        range: `${conflict.base}..HEAD`,
+      })
     : "No differences (matches the base branch on these paths).";
   return [
     "## Conflict resolution",

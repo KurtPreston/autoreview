@@ -16,7 +16,7 @@ import { newChanges, recheck, reviewHistory, reviewNew, type NewChanges } from "
 import type { FixTurn, Review, TurnScope, Verification } from "./schemas.ts";
 import { status, type Status } from "./status.ts";
 import { checkpoint, summarise } from "./summary.ts";
-import { notice } from "./threads.ts";
+import { notice, pullRequestDiff } from "./threads.ts";
 import { verifyRound } from "./verify.ts";
 
 export { copilotAgents, covering } from "./agents.ts";
@@ -245,7 +245,7 @@ async function deliberateFrom(
 
   // Add convention files found in, or listed by, the folders the pull request changes, and the
   // instruction files whose patterns match its files
-  const changed = changedFiles(await setUp.reviewer.diff(number));
+  const changed = changedFiles(await pullRequestDiff(setUp, pr));
   const folders = new FolderConfigs(checkout, setUp.configSha ?? pr.headSha, pr.headSha);
   const found = await contextFor({ dir: checkout.dir, context: config.context, changed });
   const conventions = folderContext(
@@ -414,7 +414,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
   }
   if (conflict.commit) {
     pr = { ...pr, headSha: conflict.commit };
-    await refreshGuidance(run, conflict.resolution?.paths);
+    await refreshGuidance(run, pr, conflict.resolution?.paths);
   }
 
   // Recheck what the author's new commits settle, and review them
@@ -444,7 +444,7 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
       if (!resolution && !(previous?.baseRef === pr.baseRef && lastReviewed === pr.headSha)) {
         resolution = await conflictResolution(checkout, pr.headSha);
         if (resolution) {
-          await refreshGuidance(run, resolution.paths);
+          await refreshGuidance(run, pr, resolution.paths);
         }
       }
       changes = await newChanges(run, pr, { previous, resolution });
@@ -592,10 +592,12 @@ async function runRounds(
 }
 
 /** Reload folder context and instructions after the checkout moves or recovers conflict paths. */
-async function refreshGuidance(run: Run, extraPaths: string[] = []): Promise<void> {
-  const changed = [
-    ...new Set([...changedFiles(await run.reviewer.diff(run.number)), ...extraPaths]),
-  ];
+async function refreshGuidance(
+  run: Run,
+  pr: PullRequest,
+  extraPaths: string[] = [],
+): Promise<void> {
+  const changed = [...new Set([...changedFiles(await pullRequestDiff(run, pr)), ...extraPaths])];
   const found = await contextFor({
     dir: run.checkout.dir,
     context: run.config.context,

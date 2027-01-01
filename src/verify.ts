@@ -1,10 +1,11 @@
 /** The reviewer's judgement of the fixer's answers. */
 import { collectDecisions } from "./decisions.ts";
+import { formatDiff } from "./diff.ts";
 import type { PullRequest, Thread } from "./forge.ts";
 import { diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
 import { compose, type Marker } from "./markers.ts";
-import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
+import { common, guidanceFor, modeText, render } from "./prompts.ts";
 import { holdNextRound, postFindings, reviewNew } from "./review.ts";
 import { opener, status } from "./status.ts";
 import { decisionText, describe, DIFF_LIMIT, finalNote, sameLatest, tidy } from "./threads.ts";
@@ -50,8 +51,9 @@ export async function verifyRound(
     threads: waiting
       .map((thread) => `### ${thread.key}\n\n${finalNote(run, thread)}${describe(thread)}`)
       .join("\n\n"),
-    changes:
-      clip(changes, DIFF_LIMIT, `run git diff ${start}..HEAD for the rest`) || "(no changes)",
+    changes: changes
+      ? formatDiff(changes, { limit: DIFF_LIMIT, range: `${start}..HEAD` })
+      : "```diff\n(no changes)\n```",
   });
   const verification = await run.agents.verify(
     task,

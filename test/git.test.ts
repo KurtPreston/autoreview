@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { diffStats, formatDiff } from "../src/diff.ts";
 import { changedFiles, Checkout, commentFingerprint, diffLines, seedCheckout } from "../src/git.ts";
 import { compose, plainText, readMarker } from "../src/markers.ts";
 import { spawnGroup, stopGroup, type Execution } from "../src/processes.ts";
@@ -86,6 +87,55 @@ test("changed files include those only git's extended headers name, and quoted p
     'quote".ts',
     "with space.ts",
   ]);
+  const lines = diffLines(diff);
+  assert.deepEqual([...(lines.get("café.ts") ?? [])], [1]);
+  assert.deepEqual([...(lines.get('quote".ts') ?? [])], [1]);
+});
+
+test("diffStats and formatDiff summarize truncated diffs without misreading hunk lines", () => {
+  const diff = [
+    "diff --git a/a.ts b/a.ts",
+    "--- a/a.ts",
+    "+++ b/a.ts",
+    "@@ -1,2 +1,3 @@",
+    " keep",
+    "-old",
+    "+new",
+    "+++ b/fake.ts",
+    "diff --git a/old.ts b/moved.ts",
+    "rename from old.ts",
+    "rename to moved.ts",
+    "diff --git a/large.bin b/large.bin",
+  ].join("\n");
+
+  assert.deepEqual(diffStats(diff), [
+    { path: "a.ts", previousPath: undefined, added: 2, removed: 1, hasHunks: true },
+    { path: "moved.ts", previousPath: "old.ts", added: 0, removed: 0, hasHunks: false },
+    { path: "large.bin", previousPath: undefined, added: 0, removed: 0, hasHunks: false },
+  ]);
+
+  // Short diffs keep the plain fenced block
+  assert.equal(
+    formatDiff(diff, { limit: diff.length, range: "base...HEAD" }),
+    `\`\`\`diff\n${diff}\n\`\`\``,
+  );
+
+  // Truncated diffs prepend file stats and targeted git diff instructions
+  const formatted = formatDiff(diff, { limit: 60, range: "base...HEAD" });
+  assert.match(formatted, /across 3 files, so only the first 60 characters/);
+  assert.match(formatted, /git diff base\.\.\.HEAD -- <path>/);
+  assert.match(formatted, /- `a\.ts` \(\+2\/-1\)/);
+  assert.match(formatted, /- `moved\.ts` \(renamed from `old\.ts`, no patch hunks\)/);
+  assert.match(formatted, /- `large\.bin` \(no patch hunks\)/);
+  assert.match(formatted, /run git diff base\.\.\.HEAD -- <path> to inspect remaining files/);
+
+  // Oversized file lists are capped with a pointer to git diff --stat
+  const manyFiles = Array.from(
+    { length: 1200 },
+    (_, i) => `diff --git a/dir/sub/file-${i}.ts b/dir/sub/file-${i}.ts`,
+  ).join("\n");
+  const capped = formatDiff(manyFiles, { limit: 50, range: "base...HEAD" });
+  assert.match(capped, /more files; run `git diff --stat base\.\.\.HEAD` for the full list/);
 });
 
 test("markers survive a round trip and hide from agents", () => {

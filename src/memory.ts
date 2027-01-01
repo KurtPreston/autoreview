@@ -7,7 +7,7 @@ import type {
   PullRequest,
   Thread,
 } from "./forge.ts";
-import { threadKey } from "./forge.ts";
+import { DiffTooLargeError, threadKey } from "./forge.ts";
 import type { Checkout } from "./git.ts";
 
 /** A pull request's state, held in memory. */
@@ -15,6 +15,8 @@ export interface Store {
   pr: PullRequest;
   stackParent?: Forge["stackParent"];
   diff: string;
+  /** True when the forge refused to return the diff because it is too large. */
+  diffUnavailable?: boolean;
   /** Overrides `diff`, such as to follow a dry run's local commits. */
   liveDiff?: () => Promise<string>;
   threads: Thread[];
@@ -32,6 +34,16 @@ export interface Store {
 /** Seed a store from a real forge's current state. */
 export async function snapshot(forge: Forge, number: number): Promise<Store> {
   const pr = await forge.pullRequest(number);
+  let diff = "";
+  let diffUnavailable = false;
+  try {
+    diff = await forge.diff(number);
+  } catch (error) {
+    if (!(error instanceof DiffTooLargeError)) {
+      throw error;
+    }
+    diffUnavailable = true;
+  }
   let failedChecks: Record<string, FailedCheck[]> | undefined;
   if (forge.failedChecks) {
     try {
@@ -43,7 +55,8 @@ export async function snapshot(forge: Forge, number: number): Promise<Store> {
   return {
     pr,
     stackParent: (pull) => forge.stackParent(pull),
-    diff: await forge.diff(number),
+    diff,
+    ...(diffUnavailable ? { diffUnavailable } : {}),
     threads: await forge.threads(number),
     comments: await forge.comments(number),
     reviews: await forge.reviews(number),
@@ -96,6 +109,9 @@ export class MemoryForge implements Forge {
   }
 
   async diff(): Promise<string> {
+    if (this.store.diffUnavailable) {
+      throw new DiffTooLargeError("pull request diff is too large");
+    }
     return this.store.liveDiff ? this.store.liveDiff() : this.store.diff;
   }
 

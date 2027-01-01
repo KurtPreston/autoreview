@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { unquoteGitPath } from "./diff.ts";
 import { HostExecution, runCommand, spawnGroup, stopGroup, type Execution } from "./processes.ts";
 
 const exec = promisify(execFile);
@@ -622,6 +623,11 @@ export class Checkout {
     return this.git("diff", "--no-color", `${from}..${to}`, ...(paths ? ["--", ...paths] : []));
   }
 
+  /** The pull request diff against `base` (three-dot, from their merge-base to `to`). */
+  async prDiff(base: string, to = "HEAD"): Promise<string> {
+    return this.git("diff", "--no-color", `${base}...${to}`);
+  }
+
   /** Lines around one line of a file, numbered, or a note when the file is gone. */
   async excerpt(path: string, line: number, radius = 20): Promise<string> {
     let text: string;
@@ -742,7 +748,7 @@ export function changedFiles(diff: string): string[] {
     }
     const side = /^(?:---|\+\+\+) (.+?)\t?$/.exec(text);
     if (side) {
-      const path = unquote(side[1]);
+      const path = unquoteGitPath(side[1]);
       if (/^[ab]\//.test(path)) {
         paths.add(path.slice(2));
       }
@@ -750,7 +756,7 @@ export function changedFiles(diff: string): string[] {
     }
     const moved = /^(?:rename|copy) (?:from|to) (.+)$/.exec(text);
     if (moved) {
-      paths.add(unquote(moved[1]));
+      paths.add(unquoteGitPath(moved[1]));
     }
   }
   return [...paths];
@@ -763,7 +769,7 @@ function gitHeaderPaths(rest: string): string[] {
     const match = /^("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)$/.exec(rest);
     return match
       ? [match[1], match[2]]
-          .map(unquote)
+          .map(unquoteGitPath)
           .filter((path) => /^[ab]\//.test(path))
           .map((path) => path.slice(2))
       : [];
@@ -775,31 +781,6 @@ function gitHeaderPaths(rest: string): string[] {
   const a = rest.slice(0, half);
   const b = rest.slice(half + 1);
   return a.startsWith("a/") && b.startsWith("b/") && a.slice(2) === b.slice(2) ? [a.slice(2)] : [];
-}
-
-/** A path as git writes it, decoding a C-style quoted one. */
-function unquote(path: string): string {
-  if (!(path.length >= 2 && path.startsWith('"') && path.endsWith('"'))) {
-    return path;
-  }
-  const escapes: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13 };
-  const bytes: number[] = [];
-  const chars = Array.from(path.slice(1, -1));
-  for (let i = 0; i < chars.length; i++) {
-    if (chars[i] !== "\\") {
-      bytes.push(...Buffer.from(chars[i], "utf8"));
-      continue;
-    }
-    const octal = /^[0-7]{3}/.exec(chars.slice(i + 1, i + 4).join(""));
-    if (octal) {
-      bytes.push(parseInt(octal[0], 8));
-      i += 3;
-    } else {
-      const next = chars[++i] ?? "";
-      bytes.push(...(next in escapes ? [escapes[next]] : Buffer.from(next, "utf8")));
-    }
-  }
-  return Buffer.from(bytes).toString("utf8");
 }
 
 /**
@@ -835,7 +816,7 @@ export function diffLines(diff: string, context = true): Map<string, Set<number>
 
     // A file's new path starts its section; deleted files have none
     if (text.startsWith("+++ ")) {
-      const path = text.slice(4).replace(/^b\//, "");
+      const path = unquoteGitPath(text.slice(4).replace(/\t$/, "")).replace(/^b\//, "");
       lines = path === "/dev/null" ? undefined : new Set();
       if (lines) {
         files.set(path, lines);
