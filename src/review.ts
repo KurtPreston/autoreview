@@ -1,14 +1,29 @@
 /** The reviewer's passes: rechecking deferrals against new commits, and reviewing them. */
 import type { ConflictResolution } from "./conflict.ts";
 import { collectDecisions } from "./decisions.ts";
-import type { Comment, NewComment, PullRequest, Thread } from "./forge.ts";
+import { diffStats, formatDiff } from "./diff.ts";
+import {
+  DiffTooLargeError,
+  type Comment,
+  type NewComment,
+  type PullRequest,
+  type Thread,
+} from "./forge.ts";
 import { changedFiles, diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
-import { clip, common, guidanceFor, modeText, render } from "./prompts.ts";
+import { common, guidanceFor, modeText, render } from "./prompts.ts";
 import type { Finding } from "./schemas.ts";
 import { opener, status } from "./status.ts";
-import { closedEarly, describe, DIFF_LIMIT, forAuthor, sameLatest, tidy } from "./threads.ts";
+import {
+  closedEarly,
+  describe,
+  DIFF_LIMIT,
+  forAuthor,
+  pullRequestDiff,
+  sameLatest,
+  tidy,
+} from "./threads.ts";
 
 const MAX_FINDINGS = 10;
 const CONFLICT_DIFF_LIMIT = DIFF_LIMIT / 2;
@@ -29,6 +44,8 @@ export interface ConflictDiff {
 
 export interface NewChanges {
   last?: string;
+  /** Git revision range that produced `diff`, such as `<last>..HEAD` or `<base>...HEAD`. */
+  range: string;
   diff: string;
   recheck: boolean;
   conflict?: ConflictDiff;
@@ -115,14 +132,14 @@ export async function newChanges(
     : undefined;
   const conflictFallback = conflict
     ? conflict.againstHead.trim() !== ""
-      ? conflict.againstHead
-      : conflict.againstBase
-    : "";
+      ? { diff: conflict.againstHead, range: `${conflict.from}..HEAD` }
+      : { diff: conflict.againstBase, range: `${conflict.base}..HEAD` }
+    : undefined;
 
   // Since the last run, only the new commits, in files the pull request changes (so a merge
   // from the base isn't reviewed as its own), plus any paths resolved in a merge conflict;
   // everything if history was rewritten
-  const whole = await run.reviewer.diff(run.number);
+  const whole = await pullRequestDiff(run, pr);
   // A restack can leave the old head readable but no longer in the branch's history.
   if (sameBase && last && /^[0-9a-f]{40,64}$/.test(last)) {
     const files = [...new Set([...changedFiles(whole), ...(resolution?.paths ?? [])])];
@@ -133,12 +150,18 @@ export async function newChanges(
       await run.checkout.git("merge-base", "--is-ancestor", last, pr.headSha);
       const diff = await run.checkout.diff(last, pr.headSha, files);
       if (diff.trim() !== "") {
-        return { last, diff, recheck: true, conflict };
+        return { last, range: `${last}..HEAD`, diff, recheck: true, conflict };
       }
       // A conflict resolution that kept the PR side verbatim has an empty diff from `last`,
       // so fall back to its diff against the base to ensure the resolution is still reviewed.
-      if (conflict && conflictFallback.trim() !== "") {
-        return { last, diff: conflictFallback, recheck: false, conflict };
+      if (conflict && conflictFallback && conflictFallback.diff.trim() !== "") {
+        return {
+          last,
+          range: conflictFallback.range,
+          diff: conflictFallback.diff,
+          recheck: false,
+          conflict,
+        };
       }
       return undefined;
     } catch {
@@ -146,10 +169,20 @@ export async function newChanges(
     }
   }
   if (whole.trim() !== "") {
-    return { diff: whole, recheck: !!last && last !== pr.headSha, conflict };
+    return {
+      range: `${pr.baseSha}...HEAD`,
+      diff: whole,
+      recheck: !!last && last !== pr.headSha,
+      conflict,
+    };
   }
-  if (conflict && conflictFallback.trim() !== "") {
-    return { diff: conflictFallback, recheck: !!last && last !== pr.headSha, conflict };
+  if (conflict && conflictFallback && conflictFallback.diff.trim() !== "") {
+    return {
+      range: conflictFallback.range,
+      diff: conflictFallback.diff,
+      recheck: !!last && last !== pr.headSha,
+      conflict,
+    };
   }
   return undefined;
 }
@@ -163,7 +196,12 @@ export async function newChanges(
 export async function recheck(
   run: Run,
   pr: PullRequest,
-  { last, diff, threads: initial }: { last: string; diff: string; threads?: Thread[] },
+  {
+    last,
+    range,
+    diff,
+    threads: initial,
+  }: { last?: string; range?: string; diff: string; threads?: Thread[] },
 ): Promise<void> {
   const threads = initial ?? (await collectDecisions(run, pr)).threads;
   const closed = threads.filter((t) => closedEarly(run, t) && !reopening(t, pr.headSha));
@@ -182,6 +220,8 @@ export async function recheck(
   );
 
   // Ask for a verdict on each, with the new commits
+  const baseSha = last ?? pr.baseSha;
+  const diffRange = range ?? (last ? `${last}..HEAD` : `${pr.baseSha}...HEAD`);
   const task = render("recheck", {
     common: common(pr, run.config, guidanceFor(run, "reviewer")),
     threads: deferred
@@ -190,8 +230,8 @@ export async function recheck(
           `### ${thread.key}\n\n${closed.includes(thread) ? CLOSED : ""}${describe(thread)}`,
       )
       .join("\n\n"),
-    baseSha: last,
-    changes: clip(diff, DIFF_LIMIT, `run git diff ${last}..HEAD for the rest`),
+    baseSha,
+    changes: formatDiff(diff, { limit: DIFF_LIMIT, range: diffRange }),
   });
   const verification = await run.agents.verify(
     task,
@@ -271,6 +311,7 @@ export async function reviewNew(
   pr: PullRequest,
   {
     last,
+    range,
     diff,
     conflict,
     head = pr.headSha,
@@ -279,6 +320,7 @@ export async function reviewNew(
     holdForNextRound = roundChanges,
   }: {
     last?: string;
+    range?: string;
     diff: string;
     conflict?: ConflictDiff;
     head?: string;
@@ -290,31 +332,34 @@ export async function reviewNew(
   run.log(last ? `reviewing commits since ${last.slice(0, 7)}` : "reviewing the pull request");
 
   // Ask the reviewer, then discard anything it changed by mistake
+  const displayRange = range ?? `${last ?? pr.baseSha}${roundChanges || last ? ".." : "..."}HEAD`;
   const task = render("review", {
     ...modeText(run.config),
     common: common(pr, run.config, guidanceFor(run, "reviewer")),
     baseSha: last ?? pr.baseSha,
     maxFindings: MAX_FINDINGS,
     conflict: conflictSection(pr, conflict),
-    diff: clip(
-      diff,
-      DIFF_LIMIT,
-      `run git diff ${last ?? pr.baseSha}${roundChanges ? ".." : "..."}HEAD for the rest`,
-    ),
+    diff: formatDiff(diff, {
+      limit: DIFF_LIMIT,
+      range: displayRange,
+    }),
   });
   const review = await run.agents.review(task);
   await tidy(run);
 
   // Post findings as threads, then the summary that records what was reviewed
-  const anchors = conflict
-    ? mergeAnchors(
-        diffLines(diff, !roundChanges),
-        diffLines(conflict.againstHead, !roundChanges),
-        diffLines(conflict.againstBase, !roundChanges),
-      )
-    : diffLines(diff, !roundChanges);
+  const findings = review.findings.slice(0, MAX_FINDINGS);
+  const diffRange = displayRange.replace(/(\.\.\.?)HEAD$/, `$1${head}`);
+  const sources: DiffSource[] = conflict
+    ? [
+        { diff, range: diffRange },
+        { diff: conflict.againstHead, range: `${conflict.from}..${head}` },
+        { diff: conflict.againstBase, range: `${conflict.base}..${head}` },
+      ]
+    : [{ diff, range: diffRange }];
+  const anchors = await diffAnchors(run, { findings, sources, context: !roundChanges });
   const { notes, unshown } = await postFindings(run, head, {
-    findings: review.findings.slice(0, MAX_FINDINGS),
+    findings,
     anchors,
     round,
     holdForNextRound,
@@ -366,7 +411,17 @@ export async function postFindings(
 
   // A review comment can only sit on a line the pull request's own diff shows, which lines
   // that only a merge from the base changed aren't, though the diff being reviewed may show them
-  const shown = findings.length > 0 ? diffLines(await run.reviewer.diff(run.number)) : new Map();
+  let shown = new Map<string, Set<number>>();
+  if (findings.length > 0) {
+    try {
+      shown = diffLines(await run.reviewer.diff(run.number));
+    } catch (error) {
+      if (!(error instanceof DiffTooLargeError)) {
+        throw error;
+      }
+      run.log("forge diff is too large; posting findings in the summary instead of inline");
+    }
+  }
   const comments: NewComment[] = [];
   const notes: string[] = [];
   const unshown: string[] = [];
@@ -450,18 +505,16 @@ function conflictSection(pr: PullRequest, conflict?: ConflictDiff): string {
   }
   const paths = conflict.paths.map((path) => `- \`${path}\``).join("\n");
   const againstHead = conflict.againstHead.trim()
-    ? `\`\`\`diff\n${clip(
-        conflict.againstHead,
-        CONFLICT_DIFF_LIMIT,
-        `run git diff ${conflict.from}..HEAD for the rest`,
-      )}\n\`\`\``
+    ? formatDiff(conflict.againstHead, {
+        limit: CONFLICT_DIFF_LIMIT,
+        range: `${conflict.from}..HEAD`,
+      })
     : "No differences (matches the pre-merge head on these paths).";
   const againstBase = conflict.againstBase.trim()
-    ? `\`\`\`diff\n${clip(
-        conflict.againstBase,
-        CONFLICT_DIFF_LIMIT,
-        `run git diff ${conflict.base}..HEAD for the rest`,
-      )}\n\`\`\``
+    ? formatDiff(conflict.againstBase, {
+        limit: CONFLICT_DIFF_LIMIT,
+        range: `${conflict.base}..HEAD`,
+      })
     : "No differences (matches the base branch on these paths).";
   return [
     "## Conflict resolution",
@@ -476,22 +529,98 @@ function conflictSection(pr: PullRequest, conflict?: ConflictDiff): string {
   ].join("\n\n");
 }
 
-/** Union line-number anchor maps across one or more unified diffs. */
-function mergeAnchors(...maps: Map<string, Set<number>>[]): Map<string, Set<number>> {
-  const merged = new Map<string, Set<number>>();
-  for (const map of maps) {
-    for (const [path, lines] of map) {
-      let set = merged.get(path);
-      if (!set) {
-        set = new Set();
-        merged.set(path, set);
-      }
-      for (const line of lines) {
-        set.add(line);
+/** One diff string paired with the git range that produced it. */
+export interface DiffSource {
+  diff: string;
+  range: string;
+}
+
+/**
+ * Compute anchorable new-side lines across one or more diffs. For findings whose path had its
+ * patch omitted from a bounded diff, stream a targeted local `git diff` for only those paths
+ * so line eligibility stays independent of prompt retention.
+ */
+export async function diffAnchors(
+  run: Pick<Run, "checkout" | "log">,
+  {
+    findings,
+    sources,
+    context = true,
+  }: {
+    findings: readonly Finding[];
+    sources: readonly DiffSource[];
+    context?: boolean;
+  },
+): Promise<Map<string, Set<number>>> {
+  const anchors = new Map<string, Set<number>>();
+  for (const source of sources) {
+    mergeInto(anchors, diffLines(source.diff, context));
+  }
+  if (findings.length === 0) {
+    return anchors;
+  }
+
+  for (const source of sources) {
+    const omitted = new Map<string, string | undefined>();
+    for (const stat of diffStats(source.diff)) {
+      if (stat.omitted) {
+        omitted.set(stat.path, stat.previousPath);
       }
     }
+    if (omitted.size === 0) {
+      continue;
+    }
+
+    const wanted = new Map<string, Set<number>>();
+    const paths = new Set<string>();
+    for (const finding of findings) {
+      if (!omitted.has(finding.path) || anchors.get(finding.path)?.has(finding.line)) {
+        continue;
+      }
+      let lines = wanted.get(finding.path);
+      if (!lines) {
+        lines = new Set();
+        wanted.set(finding.path, lines);
+      }
+      lines.add(finding.line);
+      paths.add(finding.path);
+      const previousPath = omitted.get(finding.path);
+      if (previousPath) {
+        paths.add(previousPath);
+      }
+    }
+    if (wanted.size === 0) {
+      continue;
+    }
+
+    try {
+      const resolved = await run.checkout.diffLines(source.range, {
+        paths: [...paths],
+        context,
+        wanted,
+      });
+      mergeInto(anchors, resolved);
+    } catch (error) {
+      run.log(
+        `couldn't verify anchors for omitted files in ${source.range}: ${(error as Error).message}`,
+      );
+    }
   }
-  return merged;
+  return anchors;
+}
+
+/** Merge line-number anchor sets from `source` into `target`. */
+function mergeInto(target: Map<string, Set<number>>, source: Map<string, Set<number>>): void {
+  for (const [path, lines] of source) {
+    let set = target.get(path);
+    if (!set) {
+      set = new Set();
+      target.set(path, set);
+    }
+    for (const line of lines) {
+      set.add(line);
+    }
+  }
 }
 
 /** Whether a reviewer comment opens or reopens work for the next round. */

@@ -15,7 +15,7 @@ import type { Outcome, Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
 import type { Answer } from "./schemas.ts";
-import { decisionText } from "./threads.ts";
+import { decisionText, pullRequestDiff } from "./threads.ts";
 
 /** Consecutive CI-fix commits autoreview will try before deferring to the author. */
 export const MAX_CI_ATTEMPTS = 2;
@@ -82,7 +82,7 @@ export async function fixCi(run: Run, pr: PullRequest, outcome: Outcome): Promis
   run.log(`fixing ${count}: ${failed.map((check) => check.name).join(", ")}`);
   await run.progress.working(`Fixing ${count}`);
   const deny = await heavyDeny(run);
-  const changed = changedFiles(await run.reviewer.diff(run.number));
+  const changed = changedFiles(await pullRequestDiff(run, pr));
   const sets = await checkSets(run, changed);
   const task = render("ci-fix", {
     ...modeText(run.config),

@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { assembleDiff, type PullFile } from "./diff.ts";
 import type {
   Comment,
   CommitStatus,
@@ -8,7 +9,13 @@ import type {
   PullRequest,
   Thread,
 } from "./forge.ts";
-import { encodeRefPath, positiveId, STATUS_CONTEXT, threadKey } from "./forge.ts";
+import {
+  DiffTooLargeError,
+  encodeRefPath,
+  positiveId,
+  STATUS_CONTEXT,
+  threadKey,
+} from "./forge.ts";
 
 /** Where a repository lives on GitHub, and who is asking. */
 export interface GitHubOptions {
@@ -42,6 +49,7 @@ interface RawPull {
   base: { ref: string; sha: string; repo: { full_name: string } };
   mergeable?: boolean | null;
   mergeable_state?: string | null;
+  changed_files?: number;
 }
 interface RawComment {
   id: number;
@@ -107,6 +115,8 @@ interface RawCombinedStatus {
 }
 
 const PAGE = 100;
+/** GitHub's `/pulls/{number}/files` endpoint caps responses at 3,000 files (30 pages of 100). */
+const MAX_FILE_PAGES = 30;
 const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "action_required"]);
 /** Maximum tail characters kept from a GitHub Actions job log. */
 const LOG_TAIL = 12_000;
@@ -209,7 +219,43 @@ export class GitHub implements Forge {
   async diff(number: number): Promise<string> {
     const path = `${this.#repo}/pulls/${number}`;
     const response = await this.#send("GET", path, { accept: "application/vnd.github.diff" });
+    if (response.status === 406) {
+      await response.body?.cancel();
+      return this.#diffFromFiles(number);
+    }
     return (await this.#check("GET", path, response)).text();
+  }
+
+  /**
+   * Reconstruct a pull request's unified diff from its paginated file list when GitHub's
+   * combined diff endpoint refuses the request as too large (HTTP 406).
+   */
+  async #diffFromFiles(number: number): Promise<string> {
+    const basePath = `${this.#repo}/pulls/${number}/files`;
+    const files: PullFile[] = [];
+    for (let page = 1; page <= MAX_FILE_PAGES; page++) {
+      const path = `${basePath}?per_page=${PAGE}&page=${page}`;
+      const response = await this.#send("GET", path);
+      if (response.status === 406 || response.status === 422) {
+        throw new DiffTooLargeError(
+          `GitHub GET ${path}: ${response.status} ${await response.text()}`,
+        );
+      }
+      const batch = (await (await this.#check("GET", path, response)).json()) as PullFile[];
+      files.push(...batch);
+      if (batch.length < PAGE) {
+        return assembleDiff(files);
+      }
+    }
+
+    // GitHub caps `/pulls/{number}/files` at 3,000 files; check whether more files exist
+    const pr = await this.#json<RawPull>("GET", `${this.#repo}/pulls/${number}`);
+    if (typeof pr.changed_files === "number" && pr.changed_files > files.length) {
+      throw new DiffTooLargeError(
+        `GitHub GET ${basePath}: pull request has ${pr.changed_files} changed files, exceeding the ${MAX_FILE_PAGES * PAGE}-file API limit`,
+      );
+    }
+    return assembleDiff(files);
   }
 
   async threads(number: number): Promise<Thread[]> {

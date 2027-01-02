@@ -1,5 +1,13 @@
 /** What the deliberation needs from a code host, independent of which one. */
 
+/** The forge refused to return a pull request's diff because it exceeds its size limit. */
+export class DiffTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DiffTooLargeError";
+  }
+}
+
 export interface PullRequest {
   number: number;
   title: string;

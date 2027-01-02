@@ -47,6 +47,4 @@ Answer with only this JSON object:
 
 {{conflict}}## The diff
 
-```diff
 {{diff}}
-```

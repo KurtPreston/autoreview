@@ -1,12 +1,37 @@
 /** Helpers for reading and posting in threads, shared by the deliberation's steps. */
 import type { Run } from "./loop.ts";
-import type { Comment, Forge, Thread } from "./forge.ts";
+import {
+  DiffTooLargeError,
+  type Comment,
+  type Forge,
+  type PullRequest,
+  type Thread,
+} from "./forge.ts";
 import { compose, plainText, readMarker, type Marker, type Role } from "./markers.ts";
 import { deferredNow, isHuman, openFinding, opener, status } from "./status.ts";
 import type { Decision } from "./schemas.ts";
 
 /** How much diff an agent's task carries before it is cut. */
 export const DIFF_LIMIT = 150_000;
+
+/**
+ * The pull request's unified diff against its base: from the forge when it can serve one, or
+ * from the local checkout when the forge refuses it as too large.
+ */
+export async function pullRequestDiff(
+  run: Pick<Run, "number" | "reviewer" | "checkout" | "log">,
+  pr: Pick<PullRequest, "baseSha" | "headSha">,
+): Promise<string> {
+  try {
+    return await run.reviewer.diff(run.number);
+  } catch (error) {
+    if (!(error instanceof DiffTooLargeError)) {
+      throw error;
+    }
+    run.log("forge diff is too large; computing pull request diff locally");
+    return run.checkout.prDiff(pr.baseSha, pr.headSha);
+  }
+}
 
 /** How many answers the fixer has given since anyone else last spoke in a thread. */
 export function exchanges(thread: Thread): number {

@@ -17,7 +17,7 @@ import type { Outcome, Run } from "./loop.ts";
 import { compose, readMarker, type Marker } from "./markers.ts";
 import { clip, common, guidanceFor, isolatedCheckoutNote, modeText, render } from "./prompts.ts";
 import type { Answer } from "./schemas.ts";
-import { decisionText } from "./threads.ts";
+import { decisionText, pullRequestDiff } from "./threads.ts";
 
 /** Consecutive conflict-resolution merge commits autoreview will try before deferring. */
 export const MAX_CONFLICT_ATTEMPTS = 2;
@@ -150,9 +150,7 @@ export async function fixConflict(
   run.log(`resolving merge conflicts against ${pr.baseRef} in ${count}: ${conflicts.join(", ")}`);
   await run.progress.working(`Resolving merge conflicts (${count})`);
   const deny = await heavyDeny(run);
-  const changed = [
-    ...new Set([...changedFiles(await run.reviewer.diff(run.number)), ...conflicts]),
-  ];
+  const changed = [...new Set([...changedFiles(await pullRequestDiff(run, pr)), ...conflicts])];
   const sets = await checkSets(run, changed);
   const base = await run.checkout.mergeBase(pr.headSha, pr.baseSha);
   const [baseCommits, headCommits] = await Promise.all([
