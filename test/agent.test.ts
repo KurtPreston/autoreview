@@ -554,6 +554,8 @@ test("agents run without the tokens the loop posts with, but Copilot keeps its o
     GITHUB_TOKEN: "workflow",
     GITEA_TOKEN: "gitea",
     AUTOREVIEW_FIXER_TOKEN: "bot",
+    AUTOREVIEW_PUSH_APP_ID: "12345",
+    AUTOREVIEW_PUSH_APP_PRIVATE_KEY: "pem",
   });
   assert.deepEqual(env, { PATH: "/bin", COPILOT_GITHUB_TOKEN: "copilot" });
 
