@@ -9,10 +9,11 @@ import { parseArgs } from "node:util";
 import { timeBudget } from "./budget.ts";
 import { loadConfig, loadConfigAt, loadConfigFile } from "./config.ts";
 import { decisionMakers } from "./decisions.ts";
-import { Checkout } from "./git.ts";
+import { Checkout, type PushAuth } from "./git.ts";
 import { forgeKind, forges } from "./forges.ts";
 import { copilotAgents, deliberate } from "./loop.ts";
 import { followCheckout, MemoryForge, snapshot, type Store } from "./memory.ts";
+import { githubAppPushAuth, PUSH_APP_ENV } from "./push-app.ts";
 import { parseRemote, type Remote } from "./remote.ts";
 import { dispatchAfterPush, ownPush } from "./trigger.ts";
 import { wakeConflicts, workflowFile } from "./wake.ts";
@@ -112,7 +113,7 @@ async function main(): Promise<void> {
     startedAt: process.env.AUTOREVIEW_STARTED_AT,
   });
   const remote = findRemote(values.repo);
-  const { reviewer, fixer, usesToken } = await forges(remote);
+  const { reviewer, fixer, usesToken: forgeUsesToken } = await forges(remote);
 
   // Listing threads only reads
   if (command === "threads") {
@@ -124,6 +125,19 @@ async function main(): Promise<void> {
     }
     return;
   }
+
+  // Parse optional GitHub App push credentials up front and strip them from process.env so
+  // neither agents nor host check commands can inherit the private key.
+  const log = (message: string) => console.error(`autoreview: ${message}`);
+  const pushAppValues = PUSH_APP_ENV.map((name) => process.env[name]?.trim()).filter(
+    (value): value is string => Boolean(value),
+  );
+  const pushAuth = githubAppPushAuth(remote, { log });
+  for (const name of PUSH_APP_ENV) {
+    delete process.env[name];
+  }
+  const usesToken = (candidate: string) =>
+    forgeUsesToken(candidate) || pushAppValues.includes(candidate);
 
   // A dry run plays the deliberation against a copy of the pull request in memory
   const dryRun = values["dry-run"];
@@ -140,8 +154,7 @@ async function main(): Promise<void> {
 
   // Fetch the head through its pull ref, which exists even if the branch is gone
   const head = await roles.reviewer.pullRequest(pr);
-  const log = (message: string) => console.error(`autoreview: ${message}`);
-  const source = new Checkout(values.checkout ?? values.repo);
+  const source = new Checkout(values.checkout ?? values.repo, undefined, { pushAuth });
   await source.git(
     "fetch",
     "--quiet",
@@ -164,6 +177,7 @@ async function main(): Promise<void> {
     baseRef: head.baseRef,
     baseSha: head.baseSha,
     devcontainer: values.devcontainer,
+    pushAuth,
   });
   // A dry run's fixes are committed but never pushed, so its diff follows the checkout
   if (store) {
@@ -230,18 +244,26 @@ async function main(): Promise<void> {
     log(JSON.stringify(outcome));
 
     // Dispatch once for the final head, never for a branch that moved under us.
+    // Skip dispatch when pushing via a GitHub App, since those pushes trigger pull_request
+    // workflows directly and a competing workflow_dispatch could cancel them.
     const pushed = outcome.commits.at(-1);
     if (outcome.stopped) {
       process.exitCode = 1;
     } else if (!dryRun && pushed) {
-      await dispatchAfterPush({
-        forge: roles.fixer,
-        pr,
-        head: pushed,
-        workflows: config.dispatch,
-        branch: head.headBranch,
-        log,
-      });
+      if (pushAuth) {
+        if (config.dispatch.length > 0) {
+          log("skipped dispatch, since push-app pushes trigger pull_request workflows directly");
+        }
+      } else {
+        await dispatchAfterPush({
+          forge: roles.fixer,
+          pr,
+          head: pushed,
+          workflows: config.dispatch,
+          branch: head.headBranch,
+          log,
+        });
+      }
     }
     if (closeError !== undefined) {
       throw closeError;
@@ -332,8 +354,9 @@ async function prepare(options: {
   baseRef: string;
   baseSha: string;
   devcontainer: boolean;
+  pushAuth?: PushAuth;
 }): Promise<{ checkout: Checkout; cleanup: () => Promise<void>; container?: DevContainer }> {
-  const { source, detachInPlace, sha, baseRef, baseSha } = options;
+  const { source, detachInPlace, sha, baseRef, baseSha, pushAuth } = options;
   await ensureBaseCommit({ source, baseRef, baseSha, sha });
   if (options.devcontainer) {
     return projectWorkspace(source, sha, baseSha);
@@ -345,7 +368,7 @@ async function prepare(options: {
   // Locally, never touch the user's own checkout
   const worktree = join(await mkdtemp(join(tmpdir(), "autoreview-checkout-")), "repo");
   await source.git("worktree", "add", "--quiet", "--detach", worktree, sha);
-  const checkout = new Checkout(worktree);
+  const checkout = new Checkout(worktree, undefined, { pushAuth });
   return {
     checkout,
     cleanup: async () => {

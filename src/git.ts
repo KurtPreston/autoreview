@@ -171,10 +171,73 @@ export async function resolveCommit(dir: string, commit: string): Promise<string
   return (await execGit(dir, "rev-parse", "--verify", `${commit}^{commit}`)).trim().toLowerCase();
 }
 
+/** Ephemeral credentials minted on demand for one git push operation. */
+export interface PushAuth {
+  /** Fallback HTTPS remote URL used when `origin` is not an HTTP(S) URL. */
+  remoteUrl?: string;
+  acquire(): Promise<{
+    username: string;
+    token: string;
+    release?: () => Promise<void>;
+  }>;
+}
+
+async function resolvePushTarget(
+  dir: string,
+  fallbackUrl?: string,
+): Promise<{ target: string; origin: string }> {
+  const configured = (await execGit(dir, "remote", "get-url", "origin")).trim();
+  const candidates = [configured, fallbackUrl].filter((value): value is string => Boolean(value));
+  for (const candidate of candidates) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        parsed.username = "";
+        parsed.password = "";
+        return { target: parsed.toString(), origin: parsed.origin };
+      }
+    } catch {
+      // Not a URL (for example an SSH remote or local path); try the fallback
+    }
+  }
+  throw new Error("Push authentication requires an HTTP(S) origin remote.");
+}
+
+function gitPushEnv(options: {
+  baseEnv: NodeJS.ProcessEnv;
+  origin: string;
+  username: string;
+  token: string;
+}): NodeJS.ProcessEnv {
+  const { baseEnv, origin, username, token } = options;
+  const env: NodeJS.ProcessEnv = { ...baseEnv, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
+  const existing = /^\d+$/.test(baseEnv.GIT_CONFIG_COUNT ?? "")
+    ? Number(baseEnv.GIT_CONFIG_COUNT)
+    : 0;
+  const basic = Buffer.from(`${username}:${token}`).toString("base64");
+  const entries: [string, string][] = [
+    ["credential.helper", ""],
+    ["http.extraheader", ""],
+    [`http.${origin}.extraheader`, ""],
+    [`http.${origin}/.extraheader`, ""],
+    [`http.${origin}/.extraheader`, `AUTHORIZATION: basic ${basic}`],
+  ];
+  for (let i = 0; i < entries.length; i++) {
+    env[`GIT_CONFIG_KEY_${existing + i}`] = entries[i][0];
+    env[`GIT_CONFIG_VALUE_${existing + i}`] = entries[i][1];
+  }
+  env.GIT_CONFIG_COUNT = String(existing + entries.length);
+  return env;
+}
+
 async function pushFrom(
   dir: string,
   branch: string,
-  { commit = "HEAD", expected }: { commit?: string; expected?: string } = {},
+  {
+    commit = "HEAD",
+    expected,
+    pushAuth,
+  }: { commit?: string; expected?: string; pushAuth?: PushAuth } = {},
 ): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
   const sha = await resolveCommit(dir, commit);
@@ -190,6 +253,24 @@ async function pushFrom(
       throw new Error("Refusing a non-fast-forward push.");
     }
   }
+
+  // Acquire ephemeral credentials when configured, keeping .git/config untouched
+  let remote = "origin";
+  let env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
+  let release: (() => Promise<void>) | undefined;
+  if (pushAuth) {
+    const resolved = await resolvePushTarget(dir, pushAuth.remoteUrl);
+    const credentials = await pushAuth.acquire();
+    remote = resolved.target;
+    env = gitPushEnv({
+      baseEnv: process.env,
+      origin: resolved.origin,
+      username: credentials.username,
+      token: credentials.token,
+    });
+    release = credentials.release;
+  }
+
   try {
     // `--force-with-lease=<ref>:<lease>` confirms the remote branch still exists at `lease`
     // and atomically guards the server update against intervening rewinds, advances, or deletion;
@@ -202,10 +283,10 @@ async function pushFrom(
         "push",
         "--porcelain",
         `--force-with-lease=${ref}:${lease}`,
-        "origin",
+        remote,
         `${sha}:${ref}`,
       ],
-      { env: { ...process.env, LC_ALL: "C" } },
+      { env },
     );
     return true;
   } catch (error) {
@@ -219,10 +300,14 @@ async function pushFrom(
     }
 
     // A server-side hook can refuse a fast-forward, or lose a race with another writer.
-    const remote = await execGit(dir, "ls-remote", "--refs", "origin", ref).catch(() => {
+    const { stdout: remoteRefs } = await exec(
+      "git",
+      ["-C", dir, "ls-remote", "--refs", remote, ref],
+      { env, maxBuffer: 64 * 1024 * 1024 },
+    ).catch(() => {
       throw new Error("Could not verify the remote branch after a rejected push.");
     });
-    const exact = remote
+    const exact = remoteRefs
       .split("\n")
       .find((line) => line.endsWith(`\t${ref}`))
       ?.split("\t", 1)[0]
@@ -235,6 +320,8 @@ async function pushFrom(
       );
     }
     throw new Error("Git rejected the push but the remote branch has not moved.");
+  } finally {
+    await release?.();
   }
 }
 
@@ -291,6 +378,8 @@ export interface CheckoutOptions {
   seed?: typeof seedCheckout;
   /** Remove a disposable checkout instead of resetting it in place when a run stops early. */
   dispose?: () => Promise<void>;
+  /** Ephemeral credentials minted on demand when pushing from this checkout. */
+  pushAuth?: PushAuth;
 }
 
 interface PendingIsolation {
@@ -306,6 +395,7 @@ export class Checkout {
   readonly #pendingIsolations = new Set<PendingIsolation>();
   readonly #replacedDirs = new Set<string>();
   readonly #seed: typeof seedCheckout;
+  readonly #pushAuth?: PushAuth;
   #dir: string;
   #epoch = 0;
   #closing?: Promise<void>;
@@ -322,6 +412,7 @@ export class Checkout {
     this.#dir = dir;
     this.execution = execution;
     this.#seed = options.seed ?? seedCheckout;
+    this.#pushAuth = options.pushAuth;
     this.dispose = options.dispose;
   }
 
@@ -689,9 +780,13 @@ export class Checkout {
         resolve(this.#dir),
         sha,
       );
-      return pushFrom(this.#sourceDir, branch, { commit: sha, expected });
+      return pushFrom(this.#sourceDir, branch, {
+        commit: sha,
+        expected,
+        pushAuth: this.#pushAuth,
+      });
     }
-    return pushFrom(this.#dir, branch, { commit, expected });
+    return pushFrom(this.#dir, branch, { commit, expected, pushAuth: this.#pushAuth });
   }
 
   /** The diff between two commits, optionally only in some paths. */

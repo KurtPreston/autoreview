@@ -19,6 +19,17 @@ inputs:
   fixer-token:
     description: Token of the fixer bot account, which also pushes fixes.
     default: ""
+  push-app-id:
+    description: >-
+      Optional GitHub App ID (or client ID) used only to push fixer commits on GitHub. With
+      push-app-private-key, autoreview mints a short-lived contents:write token per push so fixer
+      commits trigger native pull_request workflows while comments and statuses stay on token.
+      Skips config.dispatch when set.
+    default: ""
+  push-app-private-key:
+    description: >-
+      PEM-encoded RSA private key for push-app-id. Must be set together with push-app-id.
+    default: ""
   decision-makers:
     description: Comma-separated human logins whose decisions carry the same weight as the PR author's.
     default: ""
@@ -137,6 +148,8 @@ runs:
         AUTOREVIEW_COPILOT_VERSION: ${{ inputs.copilot-version }}
         AUTOREVIEW_REVIEWER_TOKEN: ${{ inputs.reviewer-token }}
         AUTOREVIEW_FIXER_TOKEN: ${{ inputs.fixer-token }}
+        AUTOREVIEW_PUSH_APP_ID: ${{ inputs.push-app-id }}
+        AUTOREVIEW_PUSH_APP_PRIVATE_KEY: ${{ inputs.push-app-private-key }}
         AUTOREVIEW_DECISION_MAKERS: ${{ inputs.decision-makers }}
         GITEA_TOKEN: ${{ inputs.token }}
         GITHUB_TOKEN: ${{ inputs.token }}
