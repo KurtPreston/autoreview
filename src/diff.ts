@@ -24,7 +24,7 @@ export interface FileDiffStat {
 
 /** Cap on the changed-files list included above a truncated diff in prompts. */
 const FILE_LIST_LIMIT = 30_000;
-const HUNK_RE = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+const HUNK_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const OMITTED_RE = /^patch omitted(?: \(\+(\d+)\/-(\d+)\))?$/;
 
 function formatOmitted(added = 0, removed = 0): string {
@@ -225,7 +225,7 @@ export class BoundedDiffCollector {
     const hunk = HUNK_RE.exec(line);
     if (hunk) {
       this.#oldLeft = Number(hunk[1] ?? 1);
-      this.#newLeft = Number(hunk[2] ?? 1);
+      this.#newLeft = Number(hunk[3] ?? 1);
       this.#inPatch = true;
       this.#pushPatchLine(line);
       return;
@@ -266,14 +266,107 @@ export class BoundedDiffCollector {
     if (!this.#hasFile) {
       return;
     }
-    this.#out.push(...this.#headers);
+    this.#out.push(this.#headers.join("\n"));
     if (this.#omitted) {
       this.#out.push(formatOmitted(this.#added, this.#removed));
     } else if (this.#patch.length > 0) {
-      this.#out.push(...this.#patch);
+      this.#out.push(this.#patch.join("\n"));
       this.#keptPatchChars += this.#patchChars;
     }
   }
+}
+
+/**
+ * Stream lines from a unified diff and record new-side line numbers shown in hunks.
+ * When `wanted` is provided, only those line numbers per path are retained.
+ */
+export class DiffLinesCollector {
+  readonly files = new Map<string, Set<number>>();
+  readonly #context: boolean;
+  readonly #wanted?: ReadonlyMap<string, ReadonlySet<number>>;
+  #path?: string;
+  #lines?: Set<number>;
+  #next = 0;
+  #oldLeft = 0;
+  #newLeft = 0;
+
+  constructor(context = true, wanted?: ReadonlyMap<string, ReadonlySet<number>>) {
+    this.#context = context;
+    this.#wanted = wanted;
+  }
+
+  /** Whether we are inside a hunk where only the leading line marker matters. */
+  inHunk(): boolean {
+    return this.#oldLeft > 0 || this.#newLeft > 0;
+  }
+
+  push(text: string): void {
+    // Inside a hunk, count new-side lines: added and context lines advance, removed ones don't
+    if (this.#oldLeft > 0 || this.#newLeft > 0) {
+      if (text.startsWith("+")) {
+        this.#record(this.#next);
+        this.#next++;
+        this.#newLeft--;
+      } else if (text.startsWith("-")) {
+        this.#oldLeft--;
+      } else if (text.startsWith(" ") || text === "") {
+        if (this.#context) {
+          this.#record(this.#next);
+        }
+        this.#next++;
+        this.#oldLeft--;
+        this.#newLeft--;
+      }
+      return;
+    }
+
+    // A file's new path starts its section; deleted files have none
+    if (text.startsWith("+++ ")) {
+      const path = unquoteGitPath(text.slice(4).replace(/\t$/, "")).replace(/^b\//, "");
+      this.#path = path === "/dev/null" ? undefined : path;
+      this.#lines = undefined;
+      if (this.#path && !this.#wanted) {
+        this.#lines = this.files.get(this.#path) ?? new Set();
+        this.files.set(this.#path, this.#lines);
+      }
+      return;
+    }
+
+    // A hunk header gives the new side's first line and both sides' lengths
+    const hunk = HUNK_RE.exec(text);
+    if (hunk) {
+      this.#oldLeft = Number(hunk[1] ?? 1);
+      this.#next = Number(hunk[2]);
+      this.#newLeft = Number(hunk[3] ?? 1);
+    }
+  }
+
+  #record(line: number): void {
+    if (!this.#path) {
+      return;
+    }
+    if (this.#wanted && !this.#wanted.get(this.#path)?.has(line)) {
+      return;
+    }
+    if (!this.#lines) {
+      this.#lines = this.files.get(this.#path) ?? new Set();
+      this.files.set(this.#path, this.#lines);
+    }
+    this.#lines.add(line);
+  }
+}
+
+/**
+ * The lines of each file's new side that a unified diff shows: added lines,
+ * and with `context` also unchanged lines inside hunks. Reviews can only
+ * anchor comments to these.
+ */
+export function diffLines(diff: string, context = true): Map<string, Set<number>> {
+  const collector = new DiffLinesCollector(context);
+  for (const text of diff.split("\n")) {
+    collector.push(text);
+  }
+  return collector.files;
 }
 
 /** Per-file additions, deletions, and rename metadata parsed from a unified diff. */
@@ -307,7 +400,7 @@ export function diffStats(diff: string): FileDiffStat[] {
     const hunk = HUNK_RE.exec(text);
     if (hunk) {
       oldLeft = Number(hunk[1] ?? 1);
-      newLeft = Number(hunk[2] ?? 1);
+      newLeft = Number(hunk[3] ?? 1);
       if (current) {
         current.hasHunks = true;
       }

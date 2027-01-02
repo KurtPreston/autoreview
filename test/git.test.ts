@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
-import { assembleDiff, diffStats, formatDiff } from "../src/diff.ts";
+import { assembleDiff, BoundedDiffCollector, diffStats, formatDiff } from "../src/diff.ts";
 import { changedFiles, Checkout, commentFingerprint, diffLines, seedCheckout } from "../src/git.ts";
 import { compose, plainText, readMarker } from "../src/markers.ts";
 import { spawnGroup, stopGroup, type Execution } from "../src/processes.ts";
@@ -267,6 +267,51 @@ test("prDiff streams bounded patches while keeping complete file discovery and s
   assert.match(formatted, /Patches were omitted for 1 file below/);
   assert.match(formatted, /- `a-huge\.ts` \(\+20\/-0, patch omitted\)/);
   assert.match(formatted, new RegExp(`git diff ${base}\\.\\.\\.HEAD -- <path>`));
+});
+
+test("BoundedDiffCollector retains a file with 200,000 short lines within budget without overflowing arguments", () => {
+  const count = 200_000;
+  const collector = new BoundedDiffCollector(1024 * 1024);
+  collector.push("diff --git a/many.txt b/many.txt");
+  collector.push("--- /dev/null");
+  collector.push("+++ b/many.txt");
+  collector.push(`@@ -0,0 +1,${count} @@`);
+  for (let i = 0; i < count; i++) {
+    collector.push("+x");
+  }
+  const diff = collector.finish();
+  assert.deepEqual(diffStats(diff), [
+    {
+      path: "many.txt",
+      previousPath: undefined,
+      added: count,
+      removed: 0,
+      hasHunks: true,
+      omitted: false,
+    },
+  ]);
+});
+
+test("streaming git diffs work with a relative checkout directory", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "autoreview-rel-"));
+  execFileSync("git", ["init", "--quiet", dir]);
+  const checkout = new Checkout(relative(process.cwd(), dir));
+  await checkout.git("config", "user.name", "Test");
+  await checkout.git("config", "user.email", "test@example.com");
+  writeFileSync(join(dir, "a.ts"), "export const v = 1;\n");
+  await checkout.git("add", "-A");
+  await checkout.git("commit", "--quiet", "-m", "Base");
+  const base = await checkout.head();
+
+  writeFileSync(join(dir, "a.ts"), "export const v = 2;\nexport const w = 3;\n");
+  await checkout.git("add", "-A");
+  await checkout.git("commit", "--quiet", "-m", "Change");
+  const head = await checkout.head();
+
+  assert.match(await checkout.diff(base, head), /\+export const w = 3;/);
+  assert.match(await checkout.prDiff(base, head), /\+export const w = 3;/);
+  const lines = await checkout.diffLines(`${base}..${head}`, { paths: ["a.ts"], context: false });
+  assert.deepEqual([...(lines.get("a.ts") ?? [])], [1, 2]);
 });
 
 test("markers survive a round trip and hide from agents", () => {

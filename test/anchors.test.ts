@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DiffTooLargeError } from "../src/forge.ts";
+import { compose } from "../src/markers.ts";
 import { MemoryForge, snapshot } from "../src/memory.ts";
 import type { Answer } from "../src/schemas.ts";
 import {
@@ -224,4 +225,145 @@ test("recheck uses a three-dot range after a restack and a two-dot range on incr
 
   assert.equal(verifyTasks.length, 2);
   assert.match(verifyTasks[1], new RegExp(`git diff ${restacked}\\.\\.HEAD -- <path>`));
+});
+
+test("findings on round changes omitted from the bounded diff still anchor inline", async () => {
+  const bigChunk = `${"export const pad = '0123456789012345678901234567890123456789';\n".repeat(14_000)}`;
+  const midChunk = `${"export const mid = '0123456789012345678901234567890123456789';\n".repeat(3_500)}`;
+
+  // 1. verifyRound: fixer commits >1 MiB across two files so b-mid.ts is omitted from Checkout.diff
+  let verifyPrompt = "";
+  const s = setup(
+    {
+      fix: [
+        (dir): Answer => {
+          writeFileSync(join(dir, "a-big.ts"), bigChunk);
+          writeFileSync(
+            join(dir, "b-mid.ts"),
+            `// kept from base\nexport const bug = true;\n${midChunk}`,
+          );
+          return { action: "fix", body: "Updated files.", commit: "Update files" };
+        },
+        reply,
+      ],
+      verify: [
+        (keys, task) => {
+          verifyPrompt = task;
+          return {
+            ...verdict("resolved")(keys),
+            findings: [
+              {
+                path: "b-mid.ts",
+                line: 2,
+                severity: "major",
+                body: "Added bug on omitted file.",
+                forAuthor: false,
+              },
+              {
+                path: "b-mid.ts",
+                line: 1,
+                severity: "major",
+                body: "Unchanged context line should still be dropped.",
+                forAuthor: false,
+              },
+            ],
+          };
+        },
+        verdict("resolved"),
+      ],
+    },
+    { seed: seedFinding },
+  );
+
+  // Seed b-mid.ts line 1 before the fix round so line 1 is unchanged while line 2 is added
+  git(s.work, "checkout", "--quiet", "main");
+  writeFileSync(join(s.work, "b-mid.ts"), "// kept from base\n");
+  git(s.work, "add", "b-mid.ts");
+  git(s.work, "commit", "--quiet", "-m", "Add b-mid base");
+  git(s.work, "push", "--quiet", "origin", "main");
+  git(s.work, "checkout", "--quiet", "ferns");
+  git(s.work, "merge", "--quiet", "--no-edit", "main");
+  git(s.work, "push", "--quiet", "origin", "ferns");
+  git(s.work, "checkout", "--quiet", "--detach");
+  s.store.pr.baseSha = git(s.work, "rev-parse", "main");
+  s.store.pr.headSha = git(s.work, "rev-parse", "HEAD");
+  s.store.liveDiff = async () => git(s.origin, "diff", "main...ferns", "--", "a.ts", "b-mid.ts");
+
+  await s.run();
+  assert.match(verifyPrompt, /- `b-mid\.ts` \([^)]*patch omitted\)/);
+  assert.ok(s.store.threads.some((t) => t.key === "b-mid.ts:+2"));
+  assert.equal(
+    s.store.threads.some((t) => t.key === "b-mid.ts:+1"),
+    false,
+  );
+
+  // 2. round-only reviewNew (resuming an unverified commit): finding on omitted round file survives
+  const r = setup(
+    {
+      review: [
+        {
+          summary: "Found issue in omitted round file.",
+          findings: [
+            {
+              path: "b-mid.ts",
+              line: 2,
+              severity: "major",
+              body: "Unverified round bug.",
+              forAuthor: true,
+            },
+            {
+              path: "b-mid.ts",
+              line: 1,
+              severity: "major",
+              body: "Unchanged line outside round.",
+              forAuthor: true,
+            },
+          ],
+        },
+      ],
+    },
+    { config: { defer: "blocking" } },
+  );
+  git(r.work, "checkout", "--quiet", "main");
+  writeFileSync(join(r.work, "b-mid.ts"), "// kept from base\n");
+  git(r.work, "add", "b-mid.ts");
+  git(r.work, "commit", "--quiet", "-m", "Add b-mid base");
+  git(r.work, "push", "--quiet", "origin", "main");
+  git(r.work, "checkout", "--quiet", "ferns");
+  git(r.work, "merge", "--quiet", "--no-edit", "main");
+  const reviewedHead = git(r.work, "rev-parse", "HEAD");
+  writeFileSync(join(r.work, "a-big.ts"), bigChunk);
+  writeFileSync(
+    join(r.work, "b-mid.ts"),
+    `// kept from base\nexport const bug = true;\n${midChunk}`,
+  );
+  git(r.work, "add", "a-big.ts", "b-mid.ts");
+  git(r.work, "commit", "--quiet", "-m", "Large round commit");
+  git(r.work, "push", "--quiet", "origin", "ferns");
+  git(r.work, "checkout", "--quiet", "--detach");
+  r.store.pr.baseSha = git(r.work, "rev-parse", "main");
+  r.store.pr.headSha = git(r.work, "rev-parse", "HEAD");
+  r.store.diff = git(r.origin, "diff", "main...ferns", "--", "a.ts", "b-mid.ts");
+  r.store.comments.push({
+    id: 50,
+    author: "reviewer-bot",
+    bot: true,
+    createdAt: "2026-01-01T00:00:00Z",
+    body: compose("**Autoreview**", "Paused.", {
+      role: "reviewer",
+      kind: "checkpoint",
+      head: r.store.pr.headSha,
+      baseRef: r.store.pr.baseRef,
+      reviewedHead,
+      round: 1,
+    }),
+  });
+
+  await r.run();
+  assert.match(r.reviews[0], /- `b-mid\.ts` \([^)]*patch omitted\)/);
+  assert.ok(r.store.threads.some((t) => t.key === "b-mid.ts:+2"));
+  assert.equal(
+    r.store.threads.some((t) => t.key === "b-mid.ts:+1"),
+    false,
+  );
 });

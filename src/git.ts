@@ -5,10 +5,10 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { BoundedDiffCollector, changedFiles, unquoteGitPath } from "./diff.ts";
+import { BoundedDiffCollector, changedFiles, diffLines, DiffLinesCollector } from "./diff.ts";
 import { HostExecution, runCommand, spawnGroup, stopGroup, type Execution } from "./processes.ts";
 
-export { changedFiles };
+export { changedFiles, diffLines };
 
 const exec = promisify(execFile);
 /** Default cap on patch characters retained when streaming a local `git diff`. */
@@ -45,17 +45,16 @@ async function execGit(dir: string, ...args: string[]): Promise<string> {
   return stdout;
 }
 
-/**
- * Stream `git diff --no-color` line-by-line without an `execFile` buffer limit, keeping
- * complete file headers for file discovery and bounding retained patch text to `maxChars`.
- */
-async function streamGitDiff(
+/** Stream stdout from a git command line-by-line without an `execFile` buffer limit. */
+async function streamGitLines(
   dir: string,
   args: string[],
-  maxChars = DEFAULT_DIFF_BUDGET,
-): Promise<string> {
-  const child = spawnGroup("git", ["-C", dir, "diff", "--no-color", ...args], { cwd: dir });
-  const collector = new BoundedDiffCollector(maxChars);
+  {
+    onLine,
+    canSkipTail = () => false,
+  }: { onLine: (line: string) => void; canSkipTail?: (lineLength: number) => boolean },
+): Promise<void> {
+  const child = spawnGroup("git", args, { cwd: dir });
   let remainder = "";
   let stderr = "";
 
@@ -65,20 +64,18 @@ async function streamGitDiff(
     while (nl !== -1) {
       const line =
         start === 0
-          ? collector.skippingHunkLine() && remainder.length >= 16
+          ? canSkipTail(remainder.length + nl) && remainder.length >= 16
             ? remainder
             : remainder + chunk.slice(0, nl)
           : chunk.slice(start, nl);
       remainder = "";
-      collector.push(line);
+      onLine(line);
       start = nl + 1;
       nl = chunk.indexOf("\n", start);
     }
     if (start < chunk.length) {
       const tail = chunk.slice(start);
-      if (collector.omitIfHunkExceeds(remainder.length + tail.length)) {
-        remainder = (remainder + tail.slice(0, Math.max(0, 16 - remainder.length))).slice(0, 16);
-      } else if (collector.skippingHunkLine()) {
+      if (canSkipTail(remainder.length + tail.length)) {
         if (remainder.length < 16) {
           remainder += tail.slice(0, 16 - remainder.length);
         }
@@ -96,11 +93,27 @@ async function streamGitDiff(
     child.once("close", resolve);
   });
   if (code !== 0) {
-    throw new Error(`git diff failed: ${stderr.trim()}`);
+    throw new Error(`git ${args[0]} failed: ${stderr.trim()}`);
   }
   if (remainder.length > 0) {
-    collector.push(remainder);
+    onLine(remainder);
   }
+}
+
+/**
+ * Stream `git diff --no-color` line-by-line without an `execFile` buffer limit, keeping
+ * complete file headers for file discovery and bounding retained patch text to `maxChars`.
+ */
+async function streamGitDiff(
+  dir: string,
+  args: string[],
+  maxChars = DEFAULT_DIFF_BUDGET,
+): Promise<string> {
+  const collector = new BoundedDiffCollector(maxChars);
+  await streamGitLines(dir, ["diff", "--no-color", ...args], {
+    onLine: (line) => collector.push(line),
+    canSkipTail: (len) => collector.skippingHunkLine() || collector.omitIfHunkExceeds(len),
+  });
   return collector.finish();
 }
 
@@ -110,7 +123,7 @@ async function runGit(dir: string, args: string[], signal?: AbortSignal): Promis
     return execGit(dir, ...args);
   }
   signal.throwIfAborted();
-  const child = spawnGroup("git", ["-C", dir, ...args], { cwd: dir });
+  const child = spawnGroup("git", args, { cwd: dir });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (data) => (stdout += data));
@@ -691,6 +704,38 @@ export class Checkout {
     return streamGitDiff(this.#dir, [`${base}...${to}`], options?.maxChars);
   }
 
+  /**
+   * The new-side line numbers shown by `git diff <range>` for `paths`, streamed without a
+   * buffer limit. When `wanted` is given, only those line numbers per path are retained.
+   */
+  async diffLines(
+    range: string,
+    {
+      paths,
+      context = true,
+      wanted,
+    }: {
+      paths?: string[];
+      context?: boolean;
+      wanted?: ReadonlyMap<string, ReadonlySet<number>>;
+    } = {},
+  ): Promise<Map<string, Set<number>>> {
+    const collector = new DiffLinesCollector(context, wanted);
+    const args = [
+      "--literal-pathspecs",
+      "diff",
+      "--no-color",
+      ...(context ? [] : ["-U0"]),
+      range,
+      ...(paths && paths.length > 0 ? ["--", ...paths] : []),
+    ];
+    await streamGitLines(this.#dir, args, {
+      onLine: (line) => collector.push(line),
+      canSkipTail: () => collector.inHunk(),
+    });
+    return collector.files;
+  }
+
   /** Lines around one line of a file, numbered, or a note when the file is gone. */
   async excerpt(path: string, line: number, radius = 20): Promise<string> {
     let text: string;
@@ -772,56 +817,4 @@ export class Checkout {
 
 function tail(text: string, limit = 4000): string {
   return text.length > limit ? `…${text.slice(-limit)}` : text;
-}
-
-/**
- * The lines of each file's new side that a unified diff shows: added lines,
- * and with `context` also unchanged lines inside hunks. Reviews can only
- * anchor comments to these.
- */
-export function diffLines(diff: string, context = true): Map<string, Set<number>> {
-  const files = new Map<string, Set<number>>();
-  let lines: Set<number> | undefined;
-  let next = 0;
-  let oldLeft = 0;
-  let newLeft = 0;
-  for (const text of diff.split("\n")) {
-    // Inside a hunk, count new-side lines: added and context lines advance, removed ones don't
-    if (oldLeft > 0 || newLeft > 0) {
-      if (text.startsWith("+")) {
-        lines?.add(next);
-        next++;
-        newLeft--;
-      } else if (text.startsWith("-")) {
-        oldLeft--;
-      } else if (text.startsWith(" ") || text === "") {
-        if (context) {
-          lines?.add(next);
-        }
-        next++;
-        oldLeft--;
-        newLeft--;
-      }
-      continue;
-    }
-
-    // A file's new path starts its section; deleted files have none
-    if (text.startsWith("+++ ")) {
-      const path = unquoteGitPath(text.slice(4).replace(/\t$/, "")).replace(/^b\//, "");
-      lines = path === "/dev/null" ? undefined : new Set();
-      if (lines) {
-        files.set(path, lines);
-      }
-      continue;
-    }
-
-    // A hunk header gives the new side's first line and both sides' lengths
-    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text);
-    if (hunk) {
-      oldLeft = Number(hunk[1] ?? 1);
-      next = Number(hunk[2]);
-      newLeft = Number(hunk[3] ?? 1);
-    }
-  }
-  return files;
 }

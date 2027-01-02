@@ -2,11 +2,10 @@
 import { collectDecisions } from "./decisions.ts";
 import { formatDiff } from "./diff.ts";
 import type { PullRequest, Thread } from "./forge.ts";
-import { diffLines } from "./git.ts";
 import type { Run } from "./loop.ts";
 import { compose, type Marker } from "./markers.ts";
 import { common, guidanceFor, modeText, render } from "./prompts.ts";
-import { holdNextRound, postFindings, reviewNew } from "./review.ts";
+import { diffAnchors, holdNextRound, postFindings, reviewNew } from "./review.ts";
 import { opener, status } from "./status.ts";
 import { decisionText, describe, DIFF_LIMIT, finalNote, sameLatest, tidy } from "./threads.ts";
 
@@ -101,9 +100,14 @@ export async function verifyRound(
 
   // New findings may only sit on lines this round added; those the pull request's own diff
   // doesn't show, such as a line a fix restored to the base's, become notes for the author
+  const anchors = await diffAnchors(run, {
+    findings: verification.findings,
+    sources: [{ diff: changes, range: `${start}..${end}` }],
+    context: false,
+  });
   const { notes, unshown, posted } = await postFindings(run, end, {
     findings: verification.findings,
-    anchors: diffLines(changes, false),
+    anchors,
     round: round + 1,
   });
   if (before && (createdNextRound || posted > 0)) {

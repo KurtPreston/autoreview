@@ -1,7 +1,7 @@
 /** The reviewer's passes: rechecking deferrals against new commits, and reviewing them. */
 import type { ConflictResolution } from "./conflict.ts";
 import { collectDecisions } from "./decisions.ts";
-import { formatDiff } from "./diff.ts";
+import { diffStats, formatDiff } from "./diff.ts";
 import {
   DiffTooLargeError,
   type Comment,
@@ -332,6 +332,7 @@ export async function reviewNew(
   run.log(last ? `reviewing commits since ${last.slice(0, 7)}` : "reviewing the pull request");
 
   // Ask the reviewer, then discard anything it changed by mistake
+  const displayRange = range ?? `${last ?? pr.baseSha}${roundChanges || last ? ".." : "..."}HEAD`;
   const task = render("review", {
     ...modeText(run.config),
     common: common(pr, run.config, guidanceFor(run, "reviewer")),
@@ -340,22 +341,25 @@ export async function reviewNew(
     conflict: conflictSection(pr, conflict),
     diff: formatDiff(diff, {
       limit: DIFF_LIMIT,
-      range: range ?? `${last ?? pr.baseSha}${roundChanges || last ? ".." : "..."}HEAD`,
+      range: displayRange,
     }),
   });
   const review = await run.agents.review(task);
   await tidy(run);
 
   // Post findings as threads, then the summary that records what was reviewed
-  const anchors = conflict
-    ? mergeAnchors(
-        diffLines(diff, !roundChanges),
-        diffLines(conflict.againstHead, !roundChanges),
-        diffLines(conflict.againstBase, !roundChanges),
-      )
-    : diffLines(diff, !roundChanges);
+  const findings = review.findings.slice(0, MAX_FINDINGS);
+  const diffRange = displayRange.replace(/(\.\.\.?)HEAD$/, `$1${head}`);
+  const sources: DiffSource[] = conflict
+    ? [
+        { diff, range: diffRange },
+        { diff: conflict.againstHead, range: `${conflict.from}..${head}` },
+        { diff: conflict.againstBase, range: `${conflict.base}..${head}` },
+      ]
+    : [{ diff, range: diffRange }];
+  const anchors = await diffAnchors(run, { findings, sources, context: !roundChanges });
   const { notes, unshown } = await postFindings(run, head, {
-    findings: review.findings.slice(0, MAX_FINDINGS),
+    findings,
     anchors,
     round,
     holdForNextRound,
@@ -525,22 +529,98 @@ function conflictSection(pr: PullRequest, conflict?: ConflictDiff): string {
   ].join("\n\n");
 }
 
-/** Union line-number anchor maps across one or more unified diffs. */
-function mergeAnchors(...maps: Map<string, Set<number>>[]): Map<string, Set<number>> {
-  const merged = new Map<string, Set<number>>();
-  for (const map of maps) {
-    for (const [path, lines] of map) {
-      let set = merged.get(path);
-      if (!set) {
-        set = new Set();
-        merged.set(path, set);
-      }
-      for (const line of lines) {
-        set.add(line);
+/** One diff string paired with the git range that produced it. */
+export interface DiffSource {
+  diff: string;
+  range: string;
+}
+
+/**
+ * Compute anchorable new-side lines across one or more diffs. For findings whose path had its
+ * patch omitted from a bounded diff, stream a targeted local `git diff` for only those paths
+ * so line eligibility stays independent of prompt retention.
+ */
+export async function diffAnchors(
+  run: Pick<Run, "checkout" | "log">,
+  {
+    findings,
+    sources,
+    context = true,
+  }: {
+    findings: readonly Finding[];
+    sources: readonly DiffSource[];
+    context?: boolean;
+  },
+): Promise<Map<string, Set<number>>> {
+  const anchors = new Map<string, Set<number>>();
+  for (const source of sources) {
+    mergeInto(anchors, diffLines(source.diff, context));
+  }
+  if (findings.length === 0) {
+    return anchors;
+  }
+
+  for (const source of sources) {
+    const omitted = new Map<string, string | undefined>();
+    for (const stat of diffStats(source.diff)) {
+      if (stat.omitted) {
+        omitted.set(stat.path, stat.previousPath);
       }
     }
+    if (omitted.size === 0) {
+      continue;
+    }
+
+    const wanted = new Map<string, Set<number>>();
+    const paths = new Set<string>();
+    for (const finding of findings) {
+      if (!omitted.has(finding.path) || anchors.get(finding.path)?.has(finding.line)) {
+        continue;
+      }
+      let lines = wanted.get(finding.path);
+      if (!lines) {
+        lines = new Set();
+        wanted.set(finding.path, lines);
+      }
+      lines.add(finding.line);
+      paths.add(finding.path);
+      const previousPath = omitted.get(finding.path);
+      if (previousPath) {
+        paths.add(previousPath);
+      }
+    }
+    if (wanted.size === 0) {
+      continue;
+    }
+
+    try {
+      const resolved = await run.checkout.diffLines(source.range, {
+        paths: [...paths],
+        context,
+        wanted,
+      });
+      mergeInto(anchors, resolved);
+    } catch (error) {
+      run.log(
+        `couldn't verify anchors for omitted files in ${source.range}: ${(error as Error).message}`,
+      );
+    }
   }
-  return merged;
+  return anchors;
+}
+
+/** Merge line-number anchor sets from `source` into `target`. */
+function mergeInto(target: Map<string, Set<number>>, source: Map<string, Set<number>>): void {
+  for (const [path, lines] of source) {
+    let set = target.get(path);
+    if (!set) {
+      set = new Set();
+      target.set(path, set);
+    }
+    for (const line of lines) {
+      set.add(line);
+    }
+  }
 }
 
 /** Whether a reviewer comment opens or reopens work for the next round. */
