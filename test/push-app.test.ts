@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { Checkout, type PushAuth } from "../src/git.ts";
+import { forges } from "../src/forges.ts";
 import { appJwt, githubAppPushAuth } from "../src/push-app.ts";
 import type { Remote } from "../src/remote.ts";
 import { git, repository } from "./harness.ts";
@@ -56,14 +57,24 @@ function verifyJwt(token: string): {
 /** Serve a bare Git repository over smart HTTP via `git-http-backend`, validating Authorization. */
 async function startGitHttpServer(options: {
   bareDir: string;
+  /** Optional public URL path (e.g. "/o/r.git") mapped to `bareDir`. */
+  repoPath?: string;
   acceptAuth: (authorization: string | undefined, request: IncomingMessage) => boolean;
-}): Promise<{ url: string; authHeaders: (string | undefined)[] }> {
-  const { bareDir, acceptAuth } = options;
+}): Promise<{ origin: string; url: string; authHeaders: (string | undefined)[] }> {
+  const { bareDir, repoPath, acceptAuth } = options;
   execFileSync("git", ["--git-dir", bareDir, "config", "http.receivepack", "true"]);
   const authHeaders: (string | undefined)[] = [];
+  const bareName = bareDir.split("/").at(-1)!;
+  const publicPrefix = repoPath ?? `/${bareName}`;
 
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
-    const auth = request.headers.authorization;
+    const auths: string[] = [];
+    for (let i = 0; i < request.rawHeaders.length; i += 2) {
+      if (request.rawHeaders[i].toLowerCase() === "authorization") {
+        auths.push(request.rawHeaders[i + 1]);
+      }
+    }
+    const auth = auths.length === 1 ? auths[0] : undefined;
     authHeaders.push(auth);
     if (!acceptAuth(auth, request)) {
       response.writeHead(401, { "WWW-Authenticate": 'Basic realm="git"' }).end("Unauthorized");
@@ -71,12 +82,15 @@ async function startGitHttpServer(options: {
     }
 
     const parsed = new URL(request.url ?? "/", "http://127.0.0.1");
+    const pathInfo = parsed.pathname.startsWith(publicPrefix)
+      ? `/${bareName}${parsed.pathname.slice(publicPrefix.length)}`
+      : parsed.pathname;
     const child = spawn(GIT_HTTP_BACKEND, [], {
       env: {
         ...process.env,
         GIT_PROJECT_ROOT: dirname(bareDir),
         GIT_HTTP_EXPORT_ALL: "1",
-        PATH_INFO: parsed.pathname,
+        PATH_INFO: pathInfo,
         QUERY_STRING: parsed.search.slice(1),
         REQUEST_METHOD: request.method ?? "GET",
         CONTENT_TYPE: request.headers["content-type"] ?? "",
@@ -114,8 +128,8 @@ async function startGitHttpServer(options: {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   servers.push(server);
   const { port } = server.address() as AddressInfo;
-  const name = bareDir.split("/").at(-1);
-  return { url: `http://127.0.0.1:${port}/${name}`, authHeaders };
+  const origin = `http://127.0.0.1:${port}`;
+  return { origin, url: `${origin}${publicPrefix}`, authHeaders };
 }
 
 test("appJwt creates a verifiable RS256 JWT with bounded lifetime", () => {
@@ -128,11 +142,13 @@ test("appJwt creates a verifiable RS256 JWT with bounded lifetime", () => {
   assert.equal(decoded.exp, 1_700_000_540);
 });
 
-test("githubAppPushAuth validates configuration and fails fast", () => {
-  assert.equal(githubAppPushAuth(GITHUB_REMOTE, { env: {} }), undefined);
+test("githubAppPushAuth validates configuration and fails fast", async () => {
+  const api = "https://api.github.com";
+  assert.equal(githubAppPushAuth(GITHUB_REMOTE, { api, env: {} }), undefined);
   assert.throws(
     () =>
       githubAppPushAuth(GITHUB_REMOTE, {
+        api,
         env: { AUTOREVIEW_PUSH_APP_ID: "123" },
       }),
     /both push-app-id and push-app-private-key must be set together/,
@@ -140,27 +156,29 @@ test("githubAppPushAuth validates configuration and fails fast", () => {
   assert.throws(
     () =>
       githubAppPushAuth(GITHUB_REMOTE, {
+        api,
         env: { AUTOREVIEW_PUSH_APP_PRIVATE_KEY: RSA_PRIVATE_KEY },
       }),
     /both push-app-id and push-app-private-key must be set together/,
   );
-  assert.throws(
-    () =>
-      githubAppPushAuth(
-        { url: "https://gitea.example", owner: "o", repo: "r" },
-        {
-          env: {
-            GITEA_ACTIONS: "true",
-            AUTOREVIEW_PUSH_APP_ID: "123",
-            AUTOREVIEW_PUSH_APP_PRIVATE_KEY: RSA_PRIVATE_KEY,
-          },
+  await assert.rejects(
+    forges(
+      { url: "https://gitea.example", owner: "o", repo: "r" },
+      {
+        env: {
+          GITEA_ACTIONS: "true",
+          GITEA_TOKEN: "gitea-token",
+          AUTOREVIEW_PUSH_APP_ID: "123",
+          AUTOREVIEW_PUSH_APP_PRIVATE_KEY: RSA_PRIVATE_KEY,
         },
-      ),
+      },
+    ),
     /only supported on GitHub/,
   );
   assert.throws(
     () =>
       githubAppPushAuth(GITHUB_REMOTE, {
+        api,
         env: {
           AUTOREVIEW_PUSH_APP_ID: "123 456",
           AUTOREVIEW_PUSH_APP_PRIVATE_KEY: RSA_PRIVATE_KEY,
@@ -171,6 +189,7 @@ test("githubAppPushAuth validates configuration and fails fast", () => {
   assert.throws(
     () =>
       githubAppPushAuth(GITHUB_REMOTE, {
+        api,
         env: {
           AUTOREVIEW_PUSH_APP_ID: "123",
           AUTOREVIEW_PUSH_APP_PRIVATE_KEY: "not-a-pem",
@@ -181,6 +200,7 @@ test("githubAppPushAuth validates configuration and fails fast", () => {
   assert.throws(
     () =>
       githubAppPushAuth(GITHUB_REMOTE, {
+        api,
         env: {
           AUTOREVIEW_PUSH_APP_ID: "123",
           AUTOREVIEW_PUSH_APP_PRIVATE_KEY: EC_PRIVATE_KEY,
@@ -230,10 +250,9 @@ test("githubAppPushAuth mints repo-scoped contents:write tokens, caches installa
   const masked: string[] = [];
   const logs: string[] = [];
   const pushAuth = githubAppPushAuth(GITHUB_REMOTE, {
+    api,
     env: {
       GITHUB_ACTIONS: "true",
-      GITHUB_API_URL: api,
-      GITHUB_GRAPHQL_URL: `${api}/graphql`,
       AUTOREVIEW_PUSH_APP_ID: "999",
       AUTOREVIEW_PUSH_APP_PRIVATE_KEY: RSA_PRIVATE_KEY,
     },
@@ -265,9 +284,8 @@ test("githubAppPushAuth mints repo-scoped contents:write tokens, caches installa
 
 test("githubAppPushAuth surfaces API errors cleanly without leaking private key material", async () => {
   const pushAuth = githubAppPushAuth(GITHUB_REMOTE, {
+    api: "https://api.github.com",
     env: {
-      GITHUB_API_URL: "https://api.github.com",
-      GITHUB_GRAPHQL_URL: "https://api.github.com/graphql",
       AUTOREVIEW_PUSH_APP_ID: "999",
       AUTOREVIEW_PUSH_APP_PRIVATE_KEY: RSA_PRIVATE_KEY,
     },
@@ -292,11 +310,13 @@ test("Checkout.push authenticates over HTTP with pushAuth, overrides stale confi
     acceptAuth: (auth) => auth?.toLowerCase() === expectedHeader.toLowerCase(),
   });
 
-  // Configure origin with an old credential and stale extraheader, just like CI checkouts
+  // Configure origin with an old credential and stale host- and repo-scoped extraheaders
   const parsed = new URL(url);
   const oldOriginUrl = `http://old-user:old-secret@${parsed.host}${parsed.pathname}`;
   git(work, "remote", "set-url", "origin", oldOriginUrl);
   git(work, "config", `http.${parsed.origin}/.extraheader`, "AUTHORIZATION: basic T0xE");
+  git(work, "config", `http.${url}.extraheader`, "AUTHORIZATION: basic T0xEX1BBVEg=");
+  git(work, "config", `http.${url}/.extraheader`, "AUTHORIZATION: basic T0xEX1BBVEhfU0xBU0g=");
 
   let acquires = 0;
   let releases = 0;
@@ -338,12 +358,56 @@ test("Checkout.push authenticates over HTTP with pushAuth, overrides stale confi
   assert.equal(releases, 2);
 });
 
+test("Checkout.push prefers pushAuth.remoteUrl over a different origin fetch URL", async () => {
+  const { origin, work } = repository();
+  const minted = "ghs_authoritative_target_token";
+  const expectedHeader = `basic ${Buffer.from(`x-access-token:${minted}`).toString("base64")}`;
+  const canonical = await startGitHttpServer({
+    bareDir: origin,
+    repoPath: "/o/r.git",
+    acceptAuth: (auth) => auth?.toLowerCase() === expectedHeader.toLowerCase(),
+  });
+
+  // Stand up a separate HTTP mirror server that must receive neither the push nor the token
+  const mirrorRequests: string[] = [];
+  const mirror = createServer((request, response) => {
+    mirrorRequests.push(`${request.method} ${request.url} ${request.headers.authorization ?? ""}`);
+    response.writeHead(500).end("mirror should not be contacted");
+  });
+  await new Promise<void>((resolve) => mirror.listen(0, "127.0.0.1", resolve));
+  servers.push(mirror);
+  const mirrorUrl = `http://127.0.0.1:${(mirror.address() as AddressInfo).port}/o/r.git`;
+  git(work, "remote", "set-url", "origin", mirrorUrl);
+
+  const pushAuth: PushAuth = {
+    remoteUrl: canonical.url,
+    async acquire() {
+      return { username: "x-access-token", token: minted };
+    },
+  };
+  const checkout = new Checkout(work, undefined, { pushAuth });
+  const start = await checkout.head();
+  writeFileSync(join(work, "canonical.txt"), "sent to canonical target\n");
+  const next = await checkout.commitAll("Canonical target push");
+  assert.ok(next);
+
+  assert.equal(await checkout.push("ferns", { commit: next, expected: start }), true);
+  assert.equal(git(origin, "rev-parse", "ferns"), next);
+  assert.equal(git(work, "remote", "get-url", "origin"), mirrorUrl);
+  assert.deepEqual(mirrorRequests, []);
+  assert.ok(canonical.authHeaders.length > 0);
+  assert.ok(
+    canonical.authHeaders.every((header) => header?.toLowerCase() === expectedHeader.toLowerCase()),
+  );
+});
+
 test("CLI pushes via GitHub App, keeps API writes on GITHUB_TOKEN, strips key from checks, and skips dispatch", async () => {
   const { origin, work } = repository();
   const minted = "ghs_cli_app_token";
   const expectedGitAuth = `basic ${Buffer.from(`x-access-token:${minted}`).toString("base64")}`;
   const gitServer = await startGitHttpServer({
     bareDir: origin,
+    repoPath: "/o/r.git",
     acceptAuth: (auth, request) => {
       // Allow GITHUB_TOKEN for reads (fetch) and require the App token for receive-pack (push)
       const isPush = request.url?.includes("git-receive-pack") || request.method === "POST";
@@ -536,7 +600,7 @@ test("CLI pushes via GitHub App, keeps API writes on GITHUB_TOKEN, strips key fr
       ...process.env,
       GITHUB_ACTIONS: "true",
       GITEA_ACTIONS: "",
-      GITHUB_SERVER_URL: "https://github.com",
+      GITHUB_SERVER_URL: gitServer.origin,
       GITHUB_REPOSITORY: "o/r",
       GITHUB_API_URL: api,
       GITHUB_GRAPHQL_URL: `${api}/graphql`,

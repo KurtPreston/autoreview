@@ -13,7 +13,6 @@ import { Checkout, type PushAuth } from "./git.ts";
 import { forgeKind, forges } from "./forges.ts";
 import { copilotAgents, deliberate } from "./loop.ts";
 import { followCheckout, MemoryForge, snapshot, type Store } from "./memory.ts";
-import { githubAppPushAuth, PUSH_APP_ENV } from "./push-app.ts";
 import { parseRemote, type Remote } from "./remote.ts";
 import { dispatchAfterPush, ownPush } from "./trigger.ts";
 import { wakeConflicts, workflowFile } from "./wake.ts";
@@ -112,8 +111,13 @@ async function main(): Promise<void> {
     workMinutes: values["work-minutes"],
     startedAt: process.env.AUTOREVIEW_STARTED_AT,
   });
+  const log = (message: string) => console.error(`autoreview: ${message}`);
   const remote = findRemote(values.repo);
-  const { reviewer, fixer, usesToken: forgeUsesToken } = await forges(remote);
+  const { reviewer, fixer, pushAuth, pushAuthEnv, usesToken } = await forges(remote, { log });
+  // Strip push-credential env vars immediately so neither agents nor host checks can inherit them.
+  for (const name of pushAuthEnv) {
+    delete process.env[name];
+  }
 
   // Listing threads only reads
   if (command === "threads") {
@@ -125,19 +129,6 @@ async function main(): Promise<void> {
     }
     return;
   }
-
-  // Parse optional GitHub App push credentials up front and strip them from process.env so
-  // neither agents nor host check commands can inherit the private key.
-  const log = (message: string) => console.error(`autoreview: ${message}`);
-  const pushAppValues = PUSH_APP_ENV.map((name) => process.env[name]?.trim()).filter(
-    (value): value is string => Boolean(value),
-  );
-  const pushAuth = githubAppPushAuth(remote, { log });
-  for (const name of PUSH_APP_ENV) {
-    delete process.env[name];
-  }
-  const usesToken = (candidate: string) =>
-    forgeUsesToken(candidate) || pushAppValues.includes(candidate);
 
   // A dry run plays the deliberation against a copy of the pull request in memory
   const dryRun = values["dry-run"];

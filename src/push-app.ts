@@ -1,6 +1,5 @@
 /** On-demand GitHub App installation tokens used exclusively for pushing fixer commits. */
 import { createPrivateKey, createSign, type KeyObject } from "node:crypto";
-import { forgeKind, githubApi } from "./forges.ts";
 import type { PushAuth } from "./git.ts";
 import type { Remote } from "./remote.ts";
 
@@ -12,6 +11,8 @@ const TOKEN_TIMEOUT_MS = 30_000;
 const REVOKE_TIMEOUT_MS = 15_000;
 
 export interface PushAppOptions {
+  /** GitHub REST API root (for example `https://api.github.com`). */
+  api: string;
   env?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
   now?: () => number;
@@ -40,13 +41,10 @@ export function appJwt(
 
 /**
  * Configure on-demand GitHub App push credentials from the environment, or return `undefined`
- * when neither push-app variable is set. Fails fast on partial config, non-GitHub forges, or
- * malformed keys so misconfiguration surfaces at startup instead of after deliberation.
+ * when neither push-app variable is set. Fails fast on partial config or malformed keys so
+ * misconfiguration surfaces at startup instead of after deliberation.
  */
-export function githubAppPushAuth(
-  remote: Remote,
-  options: PushAppOptions = {},
-): PushAuth | undefined {
+export function githubAppPushAuth(remote: Remote, options: PushAppOptions): PushAuth | undefined {
   const env = options.env ?? process.env;
   const appId = env.AUTOREVIEW_PUSH_APP_ID?.trim() ?? "";
   const rawKey = env.AUTOREVIEW_PUSH_APP_PRIVATE_KEY?.trim() ?? "";
@@ -54,15 +52,13 @@ export function githubAppPushAuth(
     return undefined;
   } else if (!appId || !rawKey) {
     throw new Error("both push-app-id and push-app-private-key must be set together");
-  } else if (forgeKind(remote, env) !== "github") {
-    throw new Error("push-app-id and push-app-private-key are only supported on GitHub");
   } else if (/\s/.test(appId)) {
     throw new Error("push-app-id must not contain whitespace");
   }
 
   // Validate the PEM private key up front and ensure it can sign RS256 JWTs
   const privateKey = parseRsaPrivateKey(rawKey);
-  const { api } = githubApi(remote, env);
+  const { api } = options;
   const http = options.fetch ?? fetch;
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const mask =
@@ -115,7 +111,7 @@ export function githubAppPushAuth(
   }
 
   return {
-    remoteUrl: `${remote.url}/${remote.owner}/${remote.repo}.git`,
+    remoteUrl: `${remote.url.replace(/\/+$/, "")}/${remote.owner}/${remote.repo}.git`,
     async acquire() {
       // Mint a fresh installation token scoped solely to contents:write on this repository
       const jwt = appJwt(appId, privateKey, now());

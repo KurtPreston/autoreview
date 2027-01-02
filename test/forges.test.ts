@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { test } from "node:test";
 import { forgeKind, forges, githubApi } from "../src/forges.ts";
 import { Gitea } from "../src/gitea.ts";
@@ -7,6 +8,11 @@ import { GitHub } from "../src/github.ts";
 const github = { url: "https://github.com", owner: "o", repo: "r" };
 const gitea = { url: "https://git.example", owner: "o", repo: "r" };
 const noGh = () => undefined;
+const { privateKey: rsaPrivateKey } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
 
 test("the forge follows the CI, then the host, unless overridden", () => {
   assert.equal(forgeKind(github, {}), "github");
@@ -64,4 +70,37 @@ test("on Gitea one GITEA_TOKEN posts as both roles", async () => {
   assert.ok(roles.reviewer instanceof Gitea);
   assert.equal(roles.reviewer.options.token, "t");
   assert.equal(roles.reviewer, roles.fixer);
+  assert.equal(roles.pushAuth, undefined);
+});
+
+test("forges exposes GitHub pushAuth, accounts for its credentials in usesToken, and rejects it on Gitea", async () => {
+  const roles = await forges(github, {
+    env: {
+      GITHUB_TOKEN: "w",
+      AUTOREVIEW_PUSH_APP_ID: "4242",
+      AUTOREVIEW_PUSH_APP_PRIVATE_KEY: rsaPrivateKey,
+    },
+    ghToken: noGh,
+  });
+  assert.ok(roles.pushAuth);
+  assert.equal(roles.pushAuth.remoteUrl, "https://github.com/o/r.git");
+  assert.deepEqual(roles.pushAuthEnv, [
+    "AUTOREVIEW_PUSH_APP_ID",
+    "AUTOREVIEW_PUSH_APP_PRIVATE_KEY",
+  ]);
+  assert.equal(roles.usesToken("w"), true);
+  assert.equal(roles.usesToken("4242"), true);
+  assert.equal(roles.usesToken(rsaPrivateKey.trim()), true);
+  assert.equal(roles.usesToken("separate-copilot-token"), false);
+
+  await assert.rejects(
+    forges(gitea, {
+      env: {
+        GITEA_TOKEN: "t",
+        AUTOREVIEW_PUSH_APP_ID: "4242",
+        AUTOREVIEW_PUSH_APP_PRIVATE_KEY: rsaPrivateKey,
+      },
+    }),
+    /only supported on GitHub/,
+  );
 });

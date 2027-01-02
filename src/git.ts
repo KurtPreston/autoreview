@@ -173,7 +173,7 @@ export async function resolveCommit(dir: string, commit: string): Promise<string
 
 /** Ephemeral credentials minted on demand for one git push operation. */
 export interface PushAuth {
-  /** Fallback HTTPS remote URL used when `origin` is not an HTTP(S) URL. */
+  /** Authoritative HTTP(S) remote URL to push to; falls back to `origin` when omitted. */
   remoteUrl?: string;
   acquire(): Promise<{
     username: string;
@@ -184,43 +184,51 @@ export interface PushAuth {
 
 async function resolvePushTarget(
   dir: string,
-  fallbackUrl?: string,
+  remoteUrl?: string,
 ): Promise<{ target: string; origin: string }> {
-  const configured = (await execGit(dir, "remote", "get-url", "origin")).trim();
-  const candidates = [configured, fallbackUrl].filter((value): value is string => Boolean(value));
-  for (const candidate of candidates) {
-    try {
-      const parsed = new URL(candidate);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        parsed.username = "";
-        parsed.password = "";
-        return { target: parsed.toString(), origin: parsed.origin };
-      }
-    } catch {
-      // Not a URL (for example an SSH remote or local path); try the fallback
+  const candidate =
+    remoteUrl !== undefined
+      ? remoteUrl.trim()
+      : (await execGit(dir, "remote", "get-url", "--push", "origin")).trim();
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      parsed.username = "";
+      parsed.password = "";
+      return { target: parsed.toString(), origin: parsed.origin };
     }
+  } catch {
+    // Not a valid HTTP(S) URL; handled below
   }
-  throw new Error("Push authentication requires an HTTP(S) origin remote.");
+  throw new Error(
+    remoteUrl !== undefined
+      ? "Push authentication requires an HTTP(S) remote URL."
+      : "Push authentication requires an HTTP(S) origin remote.",
+  );
 }
 
 function gitPushEnv(options: {
   baseEnv: NodeJS.ProcessEnv;
   origin: string;
+  target: string;
   username: string;
   token: string;
 }): NodeJS.ProcessEnv {
-  const { baseEnv, origin, username, token } = options;
+  const { baseEnv, origin, target, username, token } = options;
   const env: NodeJS.ProcessEnv = { ...baseEnv, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
   const existing = /^\d+$/.test(baseEnv.GIT_CONFIG_COUNT ?? "")
     ? Number(baseEnv.GIT_CONFIG_COUNT)
     : 0;
   const basic = Buffer.from(`${username}:${token}`).toString("base64");
+  const scoped = target.replace(/\/+$/, "");
   const entries: [string, string][] = [
     ["credential.helper", ""],
     ["http.extraheader", ""],
     [`http.${origin}.extraheader`, ""],
     [`http.${origin}/.extraheader`, ""],
-    [`http.${origin}/.extraheader`, `AUTHORIZATION: basic ${basic}`],
+    [`http.${scoped}.extraheader`, ""],
+    [`http.${scoped}/.extraheader`, ""],
+    [`http.${scoped}.extraheader`, `AUTHORIZATION: basic ${basic}`],
   ];
   for (let i = 0; i < entries.length; i++) {
     env[`GIT_CONFIG_KEY_${existing + i}`] = entries[i][0];
@@ -265,6 +273,7 @@ async function pushFrom(
     env = gitPushEnv({
       baseEnv: process.env,
       origin: resolved.origin,
+      target: resolved.target,
       username: credentials.username,
       token: credentials.token,
     });
