@@ -44,6 +44,8 @@ export interface ConflictDiff {
 
 export interface NewChanges {
   last?: string;
+  /** Git revision range that produced `diff`, such as `<last>..HEAD` or `<base>...HEAD`. */
+  range: string;
   diff: string;
   recheck: boolean;
   conflict?: ConflictDiff;
@@ -130,9 +132,9 @@ export async function newChanges(
     : undefined;
   const conflictFallback = conflict
     ? conflict.againstHead.trim() !== ""
-      ? conflict.againstHead
-      : conflict.againstBase
-    : "";
+      ? { diff: conflict.againstHead, range: `${conflict.from}..HEAD` }
+      : { diff: conflict.againstBase, range: `${conflict.base}..HEAD` }
+    : undefined;
 
   // Since the last run, only the new commits, in files the pull request changes (so a merge
   // from the base isn't reviewed as its own), plus any paths resolved in a merge conflict;
@@ -148,12 +150,18 @@ export async function newChanges(
       await run.checkout.git("merge-base", "--is-ancestor", last, pr.headSha);
       const diff = await run.checkout.diff(last, pr.headSha, files);
       if (diff.trim() !== "") {
-        return { last, diff, recheck: true, conflict };
+        return { last, range: `${last}..HEAD`, diff, recheck: true, conflict };
       }
       // A conflict resolution that kept the PR side verbatim has an empty diff from `last`,
       // so fall back to its diff against the base to ensure the resolution is still reviewed.
-      if (conflict && conflictFallback.trim() !== "") {
-        return { last, diff: conflictFallback, recheck: false, conflict };
+      if (conflict && conflictFallback && conflictFallback.diff.trim() !== "") {
+        return {
+          last,
+          range: conflictFallback.range,
+          diff: conflictFallback.diff,
+          recheck: false,
+          conflict,
+        };
       }
       return undefined;
     } catch {
@@ -161,10 +169,20 @@ export async function newChanges(
     }
   }
   if (whole.trim() !== "") {
-    return { diff: whole, recheck: !!last && last !== pr.headSha, conflict };
+    return {
+      range: `${pr.baseSha}...HEAD`,
+      diff: whole,
+      recheck: !!last && last !== pr.headSha,
+      conflict,
+    };
   }
-  if (conflict && conflictFallback.trim() !== "") {
-    return { diff: conflictFallback, recheck: !!last && last !== pr.headSha, conflict };
+  if (conflict && conflictFallback && conflictFallback.diff.trim() !== "") {
+    return {
+      range: conflictFallback.range,
+      diff: conflictFallback.diff,
+      recheck: !!last && last !== pr.headSha,
+      conflict,
+    };
   }
   return undefined;
 }
@@ -178,7 +196,12 @@ export async function newChanges(
 export async function recheck(
   run: Run,
   pr: PullRequest,
-  { last, diff, threads: initial }: { last: string; diff: string; threads?: Thread[] },
+  {
+    last,
+    range,
+    diff,
+    threads: initial,
+  }: { last?: string; range?: string; diff: string; threads?: Thread[] },
 ): Promise<void> {
   const threads = initial ?? (await collectDecisions(run, pr)).threads;
   const closed = threads.filter((t) => closedEarly(run, t) && !reopening(t, pr.headSha));
@@ -197,6 +220,8 @@ export async function recheck(
   );
 
   // Ask for a verdict on each, with the new commits
+  const baseSha = last ?? pr.baseSha;
+  const diffRange = range ?? (last ? `${last}..HEAD` : `${pr.baseSha}...HEAD`);
   const task = render("recheck", {
     common: common(pr, run.config, guidanceFor(run, "reviewer")),
     threads: deferred
@@ -205,8 +230,8 @@ export async function recheck(
           `### ${thread.key}\n\n${closed.includes(thread) ? CLOSED : ""}${describe(thread)}`,
       )
       .join("\n\n"),
-    baseSha: last,
-    changes: formatDiff(diff, { limit: DIFF_LIMIT, range: `${last}..HEAD` }),
+    baseSha,
+    changes: formatDiff(diff, { limit: DIFF_LIMIT, range: diffRange }),
   });
   const verification = await run.agents.verify(
     task,
@@ -286,6 +311,7 @@ export async function reviewNew(
   pr: PullRequest,
   {
     last,
+    range,
     diff,
     conflict,
     head = pr.headSha,
@@ -294,6 +320,7 @@ export async function reviewNew(
     holdForNextRound = roundChanges,
   }: {
     last?: string;
+    range?: string;
     diff: string;
     conflict?: ConflictDiff;
     head?: string;
@@ -313,7 +340,7 @@ export async function reviewNew(
     conflict: conflictSection(pr, conflict),
     diff: formatDiff(diff, {
       limit: DIFF_LIMIT,
-      range: `${last ?? pr.baseSha}${roundChanges ? ".." : "..."}HEAD`,
+      range: range ?? `${last ?? pr.baseSha}${roundChanges || last ? ".." : "..."}HEAD`,
     }),
   });
   const review = await run.agents.review(task);

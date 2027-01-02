@@ -5,10 +5,14 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { unquoteGitPath } from "./diff.ts";
+import { BoundedDiffCollector, changedFiles, unquoteGitPath } from "./diff.ts";
 import { HostExecution, runCommand, spawnGroup, stopGroup, type Execution } from "./processes.ts";
 
+export { changedFiles };
+
 const exec = promisify(execFile);
+/** Default cap on patch characters retained when streaming a local `git diff`. */
+const DEFAULT_DIFF_BUDGET = 1024 * 1024;
 
 /** Marks autoreview's own commits, whichever identity pushed them. */
 export const TRAILER = { key: "Autoreview", value: "fixer" };
@@ -39,6 +43,65 @@ async function execGit(dir: string, ...args: string[]): Promise<string> {
     maxBuffer: 64 * 1024 * 1024,
   });
   return stdout;
+}
+
+/**
+ * Stream `git diff --no-color` line-by-line without an `execFile` buffer limit, keeping
+ * complete file headers for file discovery and bounding retained patch text to `maxChars`.
+ */
+async function streamGitDiff(
+  dir: string,
+  args: string[],
+  maxChars = DEFAULT_DIFF_BUDGET,
+): Promise<string> {
+  const child = spawnGroup("git", ["-C", dir, "diff", "--no-color", ...args], { cwd: dir });
+  const collector = new BoundedDiffCollector(maxChars);
+  let remainder = "";
+  let stderr = "";
+
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    let start = 0;
+    let nl = chunk.indexOf("\n");
+    while (nl !== -1) {
+      const line =
+        start === 0
+          ? collector.skippingHunkLine() && remainder.length >= 16
+            ? remainder
+            : remainder + chunk.slice(0, nl)
+          : chunk.slice(start, nl);
+      remainder = "";
+      collector.push(line);
+      start = nl + 1;
+      nl = chunk.indexOf("\n", start);
+    }
+    if (start < chunk.length) {
+      const tail = chunk.slice(start);
+      if (collector.omitIfHunkExceeds(remainder.length + tail.length)) {
+        remainder = (remainder + tail.slice(0, Math.max(0, 16 - remainder.length))).slice(0, 16);
+      } else if (collector.skippingHunkLine()) {
+        if (remainder.length < 16) {
+          remainder += tail.slice(0, 16 - remainder.length);
+        }
+      } else {
+        remainder += tail;
+      }
+    }
+  });
+  child.stderr.setEncoding("utf8").on("data", (data: string) => {
+    stderr = (stderr + data).slice(-4000);
+  });
+
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
+  if (code !== 0) {
+    throw new Error(`git diff failed: ${stderr.trim()}`);
+  }
+  if (remainder.length > 0) {
+    collector.push(remainder);
+  }
+  return collector.finish();
 }
 
 /** Run git in its own process group so an abort signal stops git and its helpers before returning. */
@@ -620,12 +683,12 @@ export class Checkout {
 
   /** The diff between two commits, optionally only in some paths. */
   async diff(from: string, to: string, paths?: string[]): Promise<string> {
-    return this.git("diff", "--no-color", `${from}..${to}`, ...(paths ? ["--", ...paths] : []));
+    return streamGitDiff(this.#dir, [`${from}..${to}`, ...(paths ? ["--", ...paths] : [])]);
   }
 
   /** The pull request diff against `base` (three-dot, from their merge-base to `to`). */
-  async prDiff(base: string, to = "HEAD"): Promise<string> {
-    return this.git("diff", "--no-color", `${base}...${to}`);
+  async prDiff(base: string, to = "HEAD", options?: { maxChars?: number }): Promise<string> {
+    return streamGitDiff(this.#dir, [`${base}...${to}`], options?.maxChars);
   }
 
   /** Lines around one line of a file, numbered, or a note when the file is gone. */
@@ -709,78 +772,6 @@ export class Checkout {
 
 function tail(text: string, limit = 4000): string {
   return text.length > limit ? `…${text.slice(-limit)}` : text;
-}
-
-/**
- * Every path a unified diff touches, on either side, including renames, copies, and binary,
- * mode-only or empty changes, which only git's extended headers name.
- */
-export function changedFiles(diff: string): string[] {
-  const paths = new Set<string>();
-  let oldLeft = 0;
-  let newLeft = 0;
-  for (const text of diff.split("\n")) {
-    // Skip hunk bodies, whose lines can look like headers
-    if (oldLeft > 0 || newLeft > 0) {
-      if (text.startsWith("+")) {
-        newLeft--;
-      } else if (text.startsWith("-")) {
-        oldLeft--;
-      } else if (text.startsWith(" ") || text === "") {
-        oldLeft--;
-        newLeft--;
-      }
-      continue;
-    }
-    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(text);
-    if (hunk) {
-      oldLeft = Number(hunk[1] ?? 1);
-      newLeft = Number(hunk[2] ?? 1);
-      continue;
-    }
-
-    // `diff --git a/x b/x` names files that have no `---` and `+++` lines
-    if (text.startsWith("diff --git ")) {
-      for (const path of gitHeaderPaths(text.slice("diff --git ".length))) {
-        paths.add(path);
-      }
-      continue;
-    }
-    const side = /^(?:---|\+\+\+) (.+?)\t?$/.exec(text);
-    if (side) {
-      const path = unquoteGitPath(side[1]);
-      if (/^[ab]\//.test(path)) {
-        paths.add(path.slice(2));
-      }
-      continue;
-    }
-    const moved = /^(?:rename|copy) (?:from|to) (.+)$/.exec(text);
-    if (moved) {
-      paths.add(unquoteGitPath(moved[1]));
-    }
-  }
-  return [...paths];
-}
-
-/** The paths in a `diff --git` header, when they can be told apart. */
-function gitHeaderPaths(rest: string): string[] {
-  // Quoted paths are unambiguous
-  if (rest.startsWith('"') || rest.endsWith('"')) {
-    const match = /^("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)$/.exec(rest);
-    return match
-      ? [match[1], match[2]]
-          .map(unquoteGitPath)
-          .filter((path) => /^[ab]\//.test(path))
-          .map((path) => path.slice(2))
-      : [];
-  }
-
-  // Unquoted paths may hold spaces, so only the same path on both sides is certain; renames
-  // and copies name theirs again in their own headers
-  const half = (rest.length - 1) / 2;
-  const a = rest.slice(0, half);
-  const b = rest.slice(half + 1);
-  return a.startsWith("a/") && b.startsWith("b/") && a.slice(2) === b.slice(2) ? [a.slice(2)] : [];
 }
 
 /**

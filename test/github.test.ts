@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { diffStats } from "../src/diff.ts";
 import { DiffTooLargeError } from "../src/forge.ts";
 import { changedFiles, diffLines } from "../src/git.ts";
 import { ACTIONS_BOT, GitHub } from "../src/github.ts";
@@ -552,11 +553,18 @@ test("diff falls back to paginated /files when GitHub returns 406", async () => 
       status: "modified",
     },
     {
+      filename: "oversized.ts",
+      status: "added",
+      additions: 25_000,
+      deletions: 0,
+      changes: 25_000,
+    },
+    {
       filename: 'café "quoted".ts',
       status: "modified",
       patch: "@@ -1,1 +1,2 @@\n keep\n+added",
     },
-    ...Array.from({ length: 94 }, (_, i) => ({
+    ...Array.from({ length: 93 }, (_, i) => ({
       filename: `gen/file-${i}.ts`,
       status: "modified",
       patch: `@@ -1,1 +1,1 @@\n-old ${i}\n+new ${i}`,
@@ -587,9 +595,10 @@ test("diff falls back to paginated /files when GitHub returns 406", async () => 
     "orig-only.ts",
     "moved-only.ts",
     "huge.bin",
+    "oversized.ts",
     'café "quoted".ts',
     "gen/file-0.ts",
-    "gen/file-93.ts",
+    "gen/file-92.ts",
     "page2.ts",
   ]) {
     assert.ok(files.has(expected), `expected changedFiles to include ${expected}`);
@@ -603,6 +612,21 @@ test("diff falls back to paginated /files when GitHub returns 406", async () => 
   assert.equal(lines.has("gone.ts"), false);
   assert.equal(lines.has("moved-only.ts"), false);
   assert.equal(lines.has("huge.bin"), false);
+  assert.equal(lines.has("oversized.ts"), false);
+
+  const stats = diffStats(diff);
+  assert.deepEqual(
+    stats.find((s) => s.path === "oversized.ts"),
+    {
+      path: "oversized.ts",
+      previousPath: undefined,
+      added: 25_000,
+      removed: 0,
+      hasHunks: false,
+      omitted: true,
+    },
+  );
+  assert.equal(stats.find((s) => s.path === "moved-only.ts")?.omitted, false);
 });
 
 test("diff throws DiffTooLargeError when /files returns 422 or exceeds the 3000-file cap", async () => {

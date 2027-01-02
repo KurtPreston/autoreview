@@ -170,3 +170,58 @@ test("snapshot records diffUnavailable when the forge refuses a large diff", asy
   assert.equal(snap.diff, "");
   await assert.rejects(new MemoryForge(snap, "bot").diff(), DiffTooLargeError);
 });
+
+test("recheck uses a three-dot range after a restack and a two-dot range on incremental commits", async () => {
+  const verifyTasks: string[] = [];
+  const s = setup(
+    {
+      review: [
+        { summary: "Defer to author.", findings: [{ ...finding, forAuthor: true }] },
+        { summary: "Still fine.", findings: [] },
+        { summary: "Done.", findings: [] },
+      ],
+      verify: [
+        (keys, task) => {
+          verifyTasks.push(task);
+          return verdict("defer")(keys);
+        },
+        (keys, task) => {
+          verifyTasks.push(task);
+          return verdict("resolved")(keys);
+        },
+      ],
+    },
+    { config: { defer: "blocking" } },
+  );
+  await s.run();
+
+  // After a restack (rewritten head), newChanges falls back to the three-dot PR diff
+  git(s.work, "checkout", "--quiet", "ferns");
+  writeFileSync(join(s.work, "a.ts"), "export function grow(n) {\n  return n * 3;\n}\n");
+  git(s.work, "commit", "--quiet", "--amend", "-am", "Restacked");
+  git(s.work, "checkout", "--quiet", "--detach");
+  const restacked = git(s.work, "rev-parse", "HEAD");
+  s.store.pr.headSha = restacked;
+  s.store.diff = `${git(s.work, "diff", "main...HEAD")}diff --git a/big.ts b/big.ts\npatch omitted (+25000/-0)\n`;
+  await s.run();
+
+  assert.equal(verifyTasks.length, 1);
+  assert.match(verifyTasks[0], new RegExp(`git diff ${s.store.pr.baseSha}\\.\\.\\.HEAD -- <path>`));
+  assert.doesNotMatch(
+    verifyTasks[0],
+    new RegExp(`git diff ${s.store.pr.baseSha}\\.\\.HEAD -- <path>`),
+  );
+
+  // On an incremental commit, recheck uses the two-dot range from the previous reviewed head
+  git(s.work, "checkout", "--quiet", "ferns");
+  writeFileSync(join(s.work, "big.ts"), `${"export const x = 1;\n".repeat(10_000)}`);
+  git(s.work, "add", "big.ts");
+  git(s.work, "commit", "--quiet", "-m", "Add big file");
+  git(s.work, "checkout", "--quiet", "--detach");
+  s.store.pr.headSha = git(s.work, "rev-parse", "HEAD");
+  s.store.diff = git(s.work, "diff", "main...HEAD");
+  await s.run();
+
+  assert.equal(verifyTasks.length, 2);
+  assert.match(verifyTasks[1], new RegExp(`git diff ${restacked}\\.\\.HEAD -- <path>`));
+});

@@ -436,7 +436,12 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     if (reviewUnverified && resume?.reviewedHead) {
       const diff = await checkout.diff(resume.reviewedHead, pr.headSha);
       if (diff.trim() !== "") {
-        changes = { last: resume.reviewedHead, diff, recheck: false };
+        changes = {
+          last: resume.reviewedHead,
+          range: `${resume.reviewedHead}..HEAD`,
+          diff,
+          recheck: false,
+        };
       }
     } else if (!resume?.reviewedHead) {
       let resolution = conflict.resolution;
@@ -451,7 +456,12 @@ async function deliberateRounds(run: Run, pr: PullRequest, outcome: Outcome): Pr
     }
   }
   if (changes?.recheck) {
-    await recheck(run, pr, { last: changes.last ?? pr.baseSha, diff: changes.diff, threads });
+    await recheck(run, pr, {
+      last: changes.last,
+      range: changes.range,
+      diff: changes.diff,
+      threads,
+    });
     await refresh();
   }
   const unverifiedRound = reviewUnverified ? (resume?.round ?? 1) : undefined;

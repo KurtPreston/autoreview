@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { diffStats, formatDiff } from "../src/diff.ts";
+import { assembleDiff, diffStats, formatDiff } from "../src/diff.ts";
 import { changedFiles, Checkout, commentFingerprint, diffLines, seedCheckout } from "../src/git.ts";
 import { compose, plainText, readMarker } from "../src/markers.ts";
 import { spawnGroup, stopGroup, type Execution } from "../src/processes.ts";
@@ -109,9 +109,23 @@ test("diffStats and formatDiff summarize truncated diffs without misreading hunk
   ].join("\n");
 
   assert.deepEqual(diffStats(diff), [
-    { path: "a.ts", previousPath: undefined, added: 2, removed: 1, hasHunks: true },
-    { path: "moved.ts", previousPath: "old.ts", added: 0, removed: 0, hasHunks: false },
-    { path: "large.bin", previousPath: undefined, added: 0, removed: 0, hasHunks: false },
+    { path: "a.ts", previousPath: undefined, added: 2, removed: 1, hasHunks: true, omitted: false },
+    {
+      path: "moved.ts",
+      previousPath: "old.ts",
+      added: 0,
+      removed: 0,
+      hasHunks: false,
+      omitted: false,
+    },
+    {
+      path: "large.bin",
+      previousPath: undefined,
+      added: 0,
+      removed: 0,
+      hasHunks: false,
+      omitted: false,
+    },
   ]);
 
   // Short diffs keep the plain fenced block
@@ -136,6 +150,123 @@ test("diffStats and formatDiff summarize truncated diffs without misreading hunk
   ).join("\n");
   const capped = formatDiff(manyFiles, { limit: 50, range: "base...HEAD" });
   assert.match(capped, /more files; run `git diff --stat base\.\.\.HEAD` for the full list/);
+});
+
+test("short reconstructed diffs with omitted patches direct local inspection without anchoring", () => {
+  const diff = assembleDiff([
+    {
+      filename: "huge.ts",
+      status: "added",
+      additions: 25_000,
+      deletions: 0,
+      changes: 25_000,
+    },
+    {
+      filename: "moved.ts",
+      previous_filename: "orig.ts",
+      status: "renamed",
+      additions: 0,
+      deletions: 0,
+      changes: 0,
+    },
+  ]);
+
+  assert.ok(diff.length < 1_000);
+  assert.deepEqual(changedFiles(diff).sort(), ["huge.ts", "moved.ts", "orig.ts"]);
+  assert.deepEqual(diffStats(diff), [
+    {
+      path: "huge.ts",
+      previousPath: undefined,
+      added: 25_000,
+      removed: 0,
+      hasHunks: false,
+      omitted: true,
+    },
+    {
+      path: "moved.ts",
+      previousPath: "orig.ts",
+      added: 0,
+      removed: 0,
+      hasHunks: false,
+      omitted: false,
+    },
+  ]);
+  assert.equal(diffLines(diff).size, 0);
+
+  // Even when the reconstructed diff fits comfortably under the prompt limit, omitted files are flagged
+  const formatted = formatDiff(diff, { limit: 150_000, range: "base...HEAD" });
+  assert.match(formatted, /Patches were omitted for 1 file below/);
+  assert.match(formatted, /git diff base\.\.\.HEAD -- <path>/);
+  assert.match(formatted, /- `huge\.ts` \(\+25000\/-0, patch omitted\)/);
+  assert.doesNotMatch(formatted, /- `moved\.ts`/);
+});
+
+test("prDiff streams bounded patches while keeping complete file discovery and stats", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "autoreview-prdiff-"));
+  execFileSync("git", ["init", "--quiet", dir]);
+  const checkout = new Checkout(dir);
+  await checkout.git("config", "user.name", "Test");
+  await checkout.git("config", "user.email", "test@example.com");
+  writeFileSync(join(dir, "moved.txt"), "same\n");
+  writeFileSync(join(dir, "small.ts"), "export const v = 1;\n");
+  await checkout.git("add", "-A");
+  await checkout.git("commit", "--quiet", "-m", "Base");
+  const base = await checkout.head();
+
+  // Add an oversized file (with a single long line and a fake header line), a small file, a rename,
+  // and a binary file so the budget drops only the oversized file's patch
+  writeFileSync(
+    join(dir, "a-huge.ts"),
+    [
+      `export const blob = "${"x".repeat(400)}";`,
+      "diff --git a/fake.ts b/fake.ts",
+      ...Array.from({ length: 18 }, (_, i) => `export const n${i} = ${i};`),
+    ].join("\n") + "\n",
+  );
+  writeFileSync(join(dir, "small.ts"), "export const v = 2;\n");
+  await checkout.git("mv", "moved.txt", "renamed.txt");
+  writeFileSync(join(dir, "data.bin"), Buffer.from([0, 1, 2, 3]));
+  await checkout.git("add", "-A");
+  await checkout.git("commit", "--quiet", "-m", "Big change");
+
+  const bounded = await checkout.prDiff(base, "HEAD", { maxChars: 200 });
+  assert.deepEqual(changedFiles(bounded).sort(), [
+    "a-huge.ts",
+    "data.bin",
+    "moved.txt",
+    "renamed.txt",
+    "small.ts",
+  ]);
+  const stats = diffStats(bounded);
+  const huge = stats.find((s) => s.path === "a-huge.ts");
+  const small = stats.find((s) => s.path === "small.ts");
+  assert.deepEqual(huge, {
+    path: "a-huge.ts",
+    previousPath: undefined,
+    added: 20,
+    removed: 0,
+    hasHunks: false,
+    omitted: true,
+  });
+  assert.deepEqual(small, {
+    path: "small.ts",
+    previousPath: undefined,
+    added: 1,
+    removed: 1,
+    hasHunks: true,
+    omitted: false,
+  });
+
+  // Omitted files cannot be anchored inline, while kept files still can
+  const lines = diffLines(bounded);
+  assert.equal(lines.has("a-huge.ts"), false);
+  assert.deepEqual([...(lines.get("small.ts") ?? [])], [1]);
+
+  // Even though the bounded diff is short, formatDiff still directs local inspection for a-huge.ts
+  const formatted = formatDiff(bounded, { limit: 150_000, range: `${base}...HEAD` });
+  assert.match(formatted, /Patches were omitted for 1 file below/);
+  assert.match(formatted, /- `a-huge\.ts` \(\+20\/-0, patch omitted\)/);
+  assert.match(formatted, new RegExp(`git diff ${base}\\.\\.\\.HEAD -- <path>`));
 });
 
 test("markers survive a round trip and hide from agents", () => {

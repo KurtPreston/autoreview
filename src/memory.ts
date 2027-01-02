@@ -76,7 +76,7 @@ export function followCheckout(store: Store, checkout: Checkout): void {
       return store.diff;
     }
     try {
-      return await checkout.git("diff", "--no-color", `${baseSha}...HEAD`);
+      return await checkout.prDiff(baseSha, "HEAD");
     } catch {
       return store.diff;
     }
